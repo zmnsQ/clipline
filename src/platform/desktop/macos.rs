@@ -2,7 +2,10 @@ use super::*;
 use block2::RcBlock;
 use egui::{pos2, vec2};
 use objc2::{MainThreadMarker, Message, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSScreen, NSView, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventMask, NSEventType, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior as Behavior,
+};
 use objc2_foundation::NSTimer;
 use std::{
     cell::{Cell, RefCell},
@@ -82,14 +85,48 @@ thread_local! {
     static OVERLAYS: RefCell<Vec<Weak<Tracking>>> = const { RefCell::new(Vec::new()) };
 }
 
+// Release the registry borrow before calling AppKit. Ordering a window
+// can synchronously run event callbacks or recreate a viewport.
+fn desktop_overlays() -> Vec<Rc<Tracking>> {
+    OVERLAYS.with_borrow(|all| {
+        all.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|t| !t.reference)
+            .collect()
+    })
+}
+
+pub(crate) fn wake_desktop() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if app.isHidden() {
+        app.unhideWithoutActivation();
+    }
+    for overlay in desktop_overlays() {
+        if let Some(guard) = &overlay.screenshot {
+            guard.dismiss();
+        }
+        overlay.sync();
+        let window = &overlay.window;
+        // Idle dimming is drawn into the line, never NSWindow.alphaValue.
+        if window.alphaValue() <= 0. {
+            window.setAlphaValue(1.);
+        }
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        if !window.isVisible() || !window.isOnActiveSpace() {
+            window.orderFront(None);
+        }
+        overlay.ctx.request_repaint_of(overlay.id);
+    }
+}
+
 impl HitTest {
     pub(crate) fn outgoing_drag(active: bool) {
-        for tracking in OVERLAYS.with_borrow(|all| {
-            all.iter()
-                .filter_map(Weak::upgrade)
-                .filter(|t| !t.reference)
-                .collect::<Vec<_>>()
-        }) {
+        for tracking in desktop_overlays() {
             tracking.local_grab.set(false);
             tracking.outgoing.set(active);
             tracking.sync();
@@ -149,6 +186,7 @@ struct Monitors {
     tokens: Vec<Retained<AnyObject>>,
     fallback: Option<Retained<NSTimer>>,
     shadow: bool,
+    behavior: Option<Behavior>,
 }
 
 impl Monitors {
@@ -157,11 +195,20 @@ impl Monitors {
         let window = view.window()?;
         let shadow = window.hasShadow();
         window.setHasShadow(false);
+        // Keep desktop surfaces in place during Show Desktop. Bringing them
+        // forward explicitly should work in the user's current Space.
+        let behavior = (!reference).then(|| {
+            let previous = window.collectionBehavior();
+            window.setCollectionBehavior(
+                Behavior::MoveToActiveSpace | Behavior::Stationary | Behavior::IgnoresCycle,
+            );
+            previous
+        });
         let tracking = Rc::new(Tracking {
             ctx: ctx.clone(),
             id: ctx.viewport_id(),
             reference,
-            screenshot: (!reference).then(|| screenshot::Guard::attach(&window)),
+            screenshot: (!reference).then(screenshot::Guard::attach),
             view,
             window,
             areas: RefCell::default(),
@@ -233,6 +280,7 @@ impl Monitors {
             tokens,
             fallback,
             shadow,
+            behavior,
         })
     }
 }
@@ -262,6 +310,9 @@ impl Drop for Monitors {
         self.tracking
             .window
             .setIgnoresMouseEvents(self.tracking.id != egui::ViewportId::ROOT);
+        if let Some(behavior) = self.behavior {
+            self.tracking.window.setCollectionBehavior(behavior);
+        }
         self.tracking.window.setHasShadow(self.shadow);
     }
 }

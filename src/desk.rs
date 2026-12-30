@@ -74,6 +74,8 @@ pub(super) struct Desk {
     page: usize,
     folded: bool,
     summon: summon::Summon,
+    #[cfg(any(target_os = "macos", test))]
+    revealing_desktop: bool,
     picker: bool,
     perch_options: bool,
     system_options: bool,
@@ -224,7 +226,24 @@ impl Desk {
         let raise = self
             .summon
             .sync(active, data.desktop_on_top, ctx.input(|i| i.focused));
-        let separate = layers::pet_level(data, self.summon.active(), self.picker).is_some();
+        #[cfg(target_os = "macos")]
+        if active && (raise || self.saved.is_none()) {
+            // A minimized library can become the root desktop. On an explicit
+            // summon also restore an existing companion and re-apply geometry.
+            ctx.send_viewport_cmd(View::Minimized(false));
+            if raise {
+                desktop::wake_desktop();
+                ctx.send_viewport_cmd(View::Visible(true));
+                self.refresh_level = true;
+                self.surface_height = 0.;
+                self.check_at = 0.;
+            }
+        }
+        #[cfg(any(target_os = "macos", test))]
+        if !self.summon.active() {
+            self.revealing_desktop = false;
+        }
+        let separate = self.companion_level(data).is_some();
         if self.separate != separate {
             self.separate = separate;
             self.check_at = 0.;
@@ -375,6 +394,12 @@ impl App {
         }
         if self.store.data.immersive != active && self.change(|s| s.immersive = active) {
             self.desk.reveal_latest();
+            #[cfg(target_os = "macos")]
+            if active {
+                // Explicit entry only. Restoring an existing session on
+                // startup must not take focus away from another app.
+                self.desk.reveal_desktop();
+            }
             self.tools.toast = None;
             ctx.memory_mut(|m| m.surrender_focus(Id::new("search")));
             ctx.request_repaint_of(ViewportId::ROOT);
@@ -783,11 +808,7 @@ impl App {
             self.operate(op);
             ctx.request_repaint();
         }
-        if let Some(level) = layers::pet_level(
-            &self.store.data,
-            self.desk.summon.active(),
-            self.desk.picker,
-        ) {
+        if let Some(level) = self.desk.companion_level(&self.store.data) {
             self.pet_surface(&ctx, frame, level, pet_pos, hovering, target);
             if level == WindowLevel::AlwaysOnBottom && !self.desk.editing {
                 self.desk.toolbar.yield_buttons(&mut hits, &ctx);

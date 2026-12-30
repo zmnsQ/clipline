@@ -147,7 +147,16 @@ impl App {
         use platform::Action::*;
         match action {
             Show => self.open_library(ctx, false),
-            Summon => self.summon_line(ctx),
+            Summon => {
+                self.summon_line(ctx);
+                // The system menu is also the recovery route when neither
+                // desktop surface is reachable. Leave an open editor alone.
+                #[cfg(target_os = "macos")]
+                if self.store.data.immersive && self.selection.is_none() && !self.editing_desktop()
+                {
+                    self.desk.reveal_desktop();
+                }
+            }
             Capture => self.capture(ctx, frame),
             Monitor => self.monitor(),
             Desktop => {

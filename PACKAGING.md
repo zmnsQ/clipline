@@ -6,9 +6,9 @@
 
 | 平台 | 选择的 ZIP 文件 | 打开方式 |
 | --- | --- | --- |
-| Windows 10 / 11，x64 | `Clipline-1.11.5-win32-x64.zip` | 完整解压，进入 `Clipline` 文件夹，双击 `Clipline.exe`。 |
-| macOS 11 及以上，Apple 芯片 | `Clipline-1.11.5-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
-| macOS 11 及以上，Intel 芯片 | `Clipline-1.11.5-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| Windows 10 / 11，x64 | `Clipline-1.11.6-win32-x64.zip` | 完整解压，进入 `Clipline` 文件夹，双击 `Clipline.exe`。 |
+| macOS 11 及以上，Apple 芯片 | `Clipline-1.11.6-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| macOS 11 及以上，Intel 芯片 | `Clipline-1.11.6-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
 
 Windows 测试包没有发布者签名，macOS 测试包使用临时签名，未经 Apple Developer ID 签名和公证。系统可能提示无法验证开发者或阻止启动。请先核实来源。如果系统策略不允许打开，可以从源码在本机编译。
 

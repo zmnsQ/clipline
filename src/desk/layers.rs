@@ -19,6 +19,21 @@ pub(super) fn pet_level(data: &Library, summoned: bool, picker: bool) -> Option<
 }
 
 impl Desk {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reveal_desktop(&mut self) {
+        self.revealing_desktop = true;
+        self.summon = summon::Summon::Requested;
+    }
+
+    pub(super) fn companion_level(&self, data: &Library) -> Option<WindowLevel> {
+        let line_only = self.summon.active();
+        #[cfg(any(target_os = "macos", test))]
+        let line_only = line_only && !self.revealing_desktop;
+        // On manual entry, keep two unpinned surfaces together at normal
+        // level until the first focus loss. Different pins still win.
+        pet_level(data, line_only, self.picker)
+    }
+
     pub(crate) fn pet_window_open(&self) -> bool {
         self.pet_window.is_some()
     }
@@ -197,6 +212,32 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_desktop_entry_shows_both_then_restores_their_original_levels() {
+        let mut data = Library::default();
+        data.immersive = true;
+        let mut desk = Desk::default();
+        assert!(!desk.summon.active());
+        desk.reveal_desktop();
+        assert!(desk.summon.sync(true, false, false));
+        desk.summon.sync(true, false, true);
+        assert_eq!(
+            workspace::level(&data, true, desk.summon.active()),
+            WindowLevel::Normal
+        );
+        assert_eq!(desk.companion_level(&data), None);
+        data.pet_on_top = true;
+        assert_eq!(desk.companion_level(&data), Some(WindowLevel::AlwaysOnTop));
+        data.pet_on_top = false;
+        desk.summon.sync(true, false, false);
+        assert_eq!(
+            workspace::level(&data, true, desk.summon.active()),
+            WindowLevel::AlwaysOnBottom
+        );
+        assert_eq!(desk.companion_level(&data), None);
+        assert!(!data.desktop_on_top && !data.pet_on_top);
+    }
 
     #[test]
     fn pet_and_line_use_only_their_own_pin_and_share_matching_levels() {

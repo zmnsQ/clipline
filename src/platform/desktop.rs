@@ -3,12 +3,15 @@
 use egui::{Context, Pos2, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+#[cfg(any(target_os = "macos", test))]
+mod picker;
+
 #[cfg_attr(windows, path = "desktop/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
 #[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
 mod native;
 #[cfg(target_os = "macos")]
-pub(crate) use native::offered_drop;
+pub(crate) use native::{offered_drop, wake_desktop};
 
 fn handle(frame: &eframe::Frame) -> Option<RawWindowHandle> {
     Some(frame.window_handle().ok()?.as_raw())
