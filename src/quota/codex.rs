@@ -3,9 +3,15 @@
 use super::{Limits, Reading};
 use serde_json::{Value, json};
 
-pub(super) fn read(now: u64) -> Option<Limits> {
-    let output = super::run_codex(requests().as_bytes())?;
-    parse(&output, now)
+mod subscription;
+pub(super) use subscription::{Account, Details};
+
+pub(super) fn read(home: &std::path::Path, now: u64) -> (Option<Limits>, Account) {
+    let output = super::run_codex(requests().as_bytes());
+    if let Some(result) = output.as_deref().and_then(reply) {
+        return from_result(&result, now);
+    }
+    subscription::usage(home, now).unwrap_or_default()
 }
 
 fn requests() -> String {
@@ -26,7 +32,12 @@ fn requests() -> String {
     format!("{init}\n{ready}\n{read}\n")
 }
 
+#[cfg(test)]
 fn parse(output: &[u8], now: u64) -> Option<Limits> {
+    from_result(&reply(output)?, now).0
+}
+
+fn reply(output: &[u8]) -> Option<Value> {
     for line in output.split(|b| *b == b'\n') {
         let Ok(reply) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -42,18 +53,26 @@ fn parse(output: &[u8], now: u64) -> Option<Limits> {
         if id != Some(2) {
             continue;
         }
-        let result = &reply["result"];
-        // Never pick an arbitrary model-specific bucket from the map.
-        let limits = result["rateLimitsByLimitId"]
-            .get("codex")
-            .filter(|v| v.is_object())
-            .unwrap_or(&result["rateLimits"]);
-        return Limits::pair(
-            window(&limits["primary"], now, "主额度"),
-            window(&limits["secondary"], now, "次额度"),
-        );
+        return reply.get("result").filter(|v| v.is_object()).cloned();
     }
     None
+}
+
+fn from_result(result: &Value, now: u64) -> (Option<Limits>, Account) {
+    let account = Account::from_result(result);
+    // Never pick an arbitrary model-specific bucket from the map.
+    let limits = result["rateLimitsByLimitId"]
+        .get("codex")
+        .filter(|v| v.is_object())
+        .unwrap_or(&result["rateLimits"]);
+    let mut pair = Limits::pair(
+        window(&limits["primary"], now, "主额度"),
+        window(&limits["secondary"], now, "次额度"),
+    );
+    if let Some(value) = &mut pair {
+        value.source = account.source;
+    }
+    (pair, account)
 }
 
 fn window(value: &Value, now: u64, fallback: &str) -> Option<Reading> {

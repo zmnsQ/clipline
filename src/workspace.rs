@@ -417,6 +417,10 @@ impl App {
                 ctx.send_viewport_cmd(View::Visible(true));
             }
         }
+        let library_open = !active || self.windows.present_library();
+        #[cfg(target_os = "macos")]
+        let library_open = library_open && !self.windows.hidden;
+        self.trim_previews(library_open);
         self.desk
             .sync(ctx, frame, &self.store.data, self.windows.desktop.busy());
         if active {
@@ -425,7 +429,7 @@ impl App {
             let keep_settings = self.windows.mounted
                 && matches!(
                     self.tools.dialog,
-                    Some(Dialog::Settings | Dialog::Rendering)
+                    Some(Dialog::Settings | Dialog::Rendering | Dialog::PetSettings(_))
                 )
                 && !self.desk.pet_window_open()
                 && self.store.data.pet_on_top != self.store.data.desktop_on_top;

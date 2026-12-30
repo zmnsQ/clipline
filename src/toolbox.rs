@@ -3,6 +3,8 @@ mod clean;
 mod icons;
 pub(crate) mod lid;
 mod panel;
+mod pomodoro;
+pub(crate) use pomodoro::tomato;
 mod update;
 
 use crate::{
@@ -24,6 +26,9 @@ pub(crate) struct Toolbox {
     hidden: Option<icons::Guard>,
     lid: lid::Session,
     confirm_lid: bool,
+    pomodoro_page: bool,
+    pub(crate) wellness_page: bool,
+    timer: pomodoro::Timer,
     overlay: Option<Overlay>,
     error: Option<String>,
 }
@@ -46,14 +51,43 @@ impl Toolbox {
         matches!(self.overlay, Some(Overlay::Update { .. }))
     }
     pub(crate) fn active(&self) -> bool {
-        self.hidden.is_some() || self.overlay.is_some() || self.lid.active()
+        self.hidden.is_some() || self.overlay.is_some() || self.lid.active() || self.timer.active()
+    }
+    pub(crate) fn open_wellness(&mut self) {
+        self.close_panel();
+        self.panel = true;
+        self.wellness_page = true;
     }
     pub(crate) fn close_panel(&mut self) {
         if self.panel {
             self.error = None;
         }
         self.panel = false;
+        self.wellness_page = false;
+        self.pomodoro_page = false;
         self.confirm_lid = false;
+    }
+    pub(crate) fn back_to_tools(&mut self) -> bool {
+        let nested = self.panel && (self.pomodoro_page || self.confirm_lid || self.wellness_page);
+        self.wellness_page = false;
+        self.pomodoro_page = false;
+        self.confirm_lid = false;
+        nested
+    }
+    // Leaving the desktop restores system utilities. A running or paused
+    // focus session belongs to the app, not to any particular viewport.
+    pub(crate) fn leave_desktop(&mut self) {
+        if self.panel
+            || self.hidden.is_some()
+            || self.lid.active()
+            || self.overlay.is_some()
+            || self.error.is_some()
+        {
+            *self = Self {
+                timer: std::mem::take(&mut self.timer),
+                ..Self::default()
+            };
+        }
     }
     pub(crate) fn dismiss(&mut self) {
         self.overlay = None;

@@ -210,7 +210,39 @@ fn glyph(p: &Painter, c: Pos2, i: usize) {
 }
 
 impl App {
-    pub(super) fn system_picker(&mut self, ui: &Ui, p: &Painter, r: Rect) {
+    pub(super) fn media_picker(&mut self, ui: &Ui, p: &Painter, r: Rect, enabled: bool) {
+        let data = &self.store.data;
+        let (show, choice, light) = self.desk.playback.settings(
+            ui,
+            p,
+            r,
+            data.media_enabled,
+            data.media_style,
+            data.media_light,
+        );
+        if enabled
+            && (show != data.media_enabled
+                || choice != data.media_style
+                || light != data.media_light)
+        {
+            self.change(|s| {
+                s.media_enabled = show;
+                s.media_style = choice;
+                s.media_light = light;
+            });
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+    }
+    pub(super) fn system_picker(&mut self, ui: &Ui, p: &Painter, r: Rect, editable: bool) -> bool {
+        let on = self.store.data.media_enabled;
+        let style = self.store.data.media_style;
+        let (toggle, open) = crate::media::Playback::header(ui, p, r, on, style);
+        if editable && (toggle || open) {
+            if toggle {
+                self.change(|s| s.media_enabled = !on);
+            }
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
         label(p, r.left_top() + vec2(49., 29.), "系统状态", 17., INK);
         let sample = self.desk.usage;
         for (i, (title, desc, value)) in [
@@ -286,7 +318,7 @@ impl App {
                         col,
                     );
                     if res.clicked()
-                        && self.desk.picker
+                        && editable
                         && self.change(|d| d.metric_numbers[field] = !enabled)
                     {
                         ui.ctx().request_repaint_of(ViewportId::ROOT);
@@ -295,7 +327,7 @@ impl App {
             }
             crate::dialogs::setting_switch(p, &row, hit.right_center() - vec2(39., 0.), on, hot);
             if (row.clicked() || tapped)
-                && self.desk.picker
+                && editable
                 && self.change(|d| {
                     d.pet_metrics[i] = !on;
                     if i == 2 && !on && !d.metric_numbers[2] && !d.metric_numbers[3] {
@@ -317,28 +349,14 @@ impl App {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        if (slider.is_pointer_button_down_on()
-            || slider.clicked()
-            || slider.dragged()
-            || slider.drag_stopped())
-            && let Some(pos) = slider
-                .interact_pointer_pos()
-                .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+        if editable
+            && let Some(value) = self.desk.slide_opacity(&slider, track, self.tools.desktop)
+            && value != self.store.data.metric_opacity
         {
-            let x = ((pos.x - track.left()) / track.width()).clamp(0., 1.);
-            self.desk.metric_preview = Some((15. + 85. * x).round() as u8);
-            ui.ctx().request_repaint();
-        }
-        let opacity = self
-            .desk
-            .metric_preview
-            .unwrap_or(self.store.data.metric_opacity)
-            .clamp(15, 100);
-        if self.desk.metric_preview.is_some() && !ui.input(|i| i.pointer.primary_down()) {
-            self.desk.metric_preview = None;
-            self.change(|s| s.metric_opacity = opacity);
+            self.change(|s| s.metric_opacity = value);
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
+        let opacity = self.desk.metric_opacity(&self.store.data);
         let x = track.left() + track.width() * (opacity - 15) as f32 / 85.;
         p.rect_filled(track, 2, EDGE);
         p.rect_filled(
@@ -355,12 +373,86 @@ impl App {
             bold(13.),
             BLUE,
         );
+        open && editable
+    }
+}
+
+impl Desk {
+    fn slide_opacity(&mut self, slider: &Response, track: Rect, desktop: bool) -> Option<u8> {
+        let ctx = &slider.ctx;
+        let held = slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down());
+        let released = slider.clicked_by(PointerButton::Primary)
+            || slider.drag_stopped_by(PointerButton::Primary);
+        let value = slider
+            .interact_pointer_pos()
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+            .map(|pos| remap_clamp(pos.x, track.x_range(), 15.0..=100.0).round() as u8);
+        let previous = self.metric_preview;
+        if held && !released {
+            self.metric_preview = value.map(|v| (desktop, v));
+        } else if matches!(previous, Some((owner, _)) if owner == desktop) {
+            self.metric_preview = None;
+        }
+        if previous != self.metric_preview {
+            ctx.request_repaint();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        if released { value } else { None }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn library_opacity_previews_live_until_its_own_release() {
+        let ctx = Context::default();
+        let mut data = Library::default();
+        let mut desk = Desk::default();
+        let mut frame = |event| {
+            let mut save = None;
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let track = rect(100., 39., 170., 2.);
+                        let slider = ui.interact(
+                            track.expand(10.),
+                            ui.id().with("library"),
+                            Sense::click_and_drag(),
+                        );
+                        save = desk.slide_opacity(&slider, track, false);
+                        let other = track.translate(vec2(0., 50.));
+                        let pet = ui.interact(
+                            other.expand(10.),
+                            ui.id().with("pet"),
+                            Sense::click_and_drag(),
+                        );
+                        assert!(desk.slide_opacity(&pet, other, true).is_none());
+                    });
+                },
+            );
+            if let Some(value) = save {
+                data.metric_opacity = value;
+            }
+            (save, desk.metric_opacity(&data))
+        };
+        let button = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 40.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(Event::PointerMoved(pos2(270., 40.))), (None, 100));
+        assert_eq!(frame(button(270., true)), (None, 100));
+        assert_eq!(frame(Event::PointerMoved(pos2(170., 40.))), (None, 50));
+        assert_eq!(frame(Event::PointerMoved(pos2(60., 40.))), (None, 15));
+        assert_eq!(frame(button(60., false)), (Some(15), 15));
+    }
+
     #[test]
     fn rates_hide_independently_without_losing_cpu_bars() {
         let on = [true; 3];

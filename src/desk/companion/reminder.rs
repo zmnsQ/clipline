@@ -1,13 +1,63 @@
-//! Quota changes get one short, local reaction. They never take focus or
-//! replace a delivery, a game, a menu, or a sleeping pet's pose.
+//! Timers, wellness reminders and quotas share one short, local reaction.
+//! Never take focus or interrupt a delivery, game or menu.
 use super::*;
-use crate::quota::{Alert, AlertKind};
+use crate::quota::AlertKind;
 
 const DURATION: f32 = 5.4;
 const HEIGHT: f32 = 56.;
 
+#[derive(Clone, Copy)]
+enum Source {
+    Quota { provider: usize, kind: AlertKind },
+    Pomodoro,
+    Wellness(usize),
+}
+
+impl Source {
+    fn allowed(self, quotas_ready: bool, data: &Library) -> bool {
+        match self {
+            Self::Quota { provider, .. } => {
+                quotas_ready && data.pet_quotas.get(provider) == Some(&true)
+            }
+            Self::Pomodoro => true,
+            Self::Wellness(index) => data.reminders.enabled.get(index) == Some(&true),
+        }
+    }
+
+    fn style(self) -> (Color32, Option<&'static str>) {
+        let (provider, kind) = match self {
+            Self::Pomodoro => return (rgb(0xc34a40), None),
+            Self::Wellness(index) => {
+                let color = match index {
+                    0 => 0x1376aa, // water
+                    1 => 0x087967, // movement
+                    2 => 0x3964b9, // cold snap
+                    3 => 0x5759ae, // rain
+                    4 => 0xc03e32, // severe weather
+                    _ => 0xb15c1a, // sunset
+                };
+                return (rgb(color), None);
+            }
+            Self::Quota { provider, kind } => (provider, kind),
+        };
+        let (color, symbol) = match kind {
+            AlertKind::Low => (rgb(0xb55312), "circle-alert"),
+            AlertKind::Soon | AlertKind::Scheduled => (rgb(0x345fbf), "clock-3"),
+            AlertKind::Completed => (rgb(0x067669), "star-filled"),
+            AlertKind::Refilled => (rgb(0x057866), "check"),
+        };
+        // All ChatGPT and Codex messages stay monochrome.
+        (
+            if provider == 0 { rgb(0x161616) } else { color },
+            Some(symbol),
+        )
+    }
+}
+
 pub(in crate::desk) struct Reminder {
-    alert: Alert,
+    source: Source,
+    title: String,
+    text: String,
     start: f64,
     pub(in crate::desk) bounds: Rect,
 }
@@ -33,16 +83,28 @@ impl Reminder {
         let attention = pulse(t, 0., 1.12);
         let glance = pulse(t, 0.12, 0.64);
         let bob = pulse(t, 0.16, 0.52);
-        match self.alert.kind {
-            AlertKind::Low => {
+        match self.source {
+            Source::Wellness(4)
+            | Source::Quota {
+                kind: AlertKind::Low,
+                ..
+            } => {
                 pose.look += vec2(-0.7 * attention, 0.94 * glance);
                 pose.wag -= 1.55 * attention;
             }
-            AlertKind::Soon | AlertKind::Scheduled => {
+            Source::Wellness(_)
+            | Source::Quota {
+                kind: AlertKind::Soon | AlertKind::Scheduled,
+                ..
+            } => {
                 pose.look += vec2(0.65 * attention, -0.91 * glance);
                 pose.welcome = pose.welcome.max(0.62 * bob);
             }
-            AlertKind::Refilled | AlertKind::Completed => {
+            Source::Pomodoro
+            | Source::Quota {
+                kind: AlertKind::Refilled | AlertKind::Completed,
+                ..
+            } => {
                 pose.cheer = pose.cheer.max(0.61 * bob + 0.25 * pulse(t, 0.69, 0.35));
                 pose.wag += (t * 12.).sin() * attention;
             }
@@ -53,36 +115,57 @@ impl Reminder {
 impl App {
     pub(super) fn update_reminder(&mut self, ui: &Ui, pet: Pos2, busy: bool) {
         let data = &self.store.data;
-        if !data.quota_alerts || !data.pet_quotas.contains(&true) {
-            self.desk.reminder = None;
+        let quotas_enabled = data.quota_alerts && data.pet_quotas.contains(&true);
+        if !quotas_enabled {
             self.quotas.clear_alerts();
-            return;
         }
         let now = self.clock;
         if busy {
             self.desk.reminder = None;
             return;
         }
-        if self
-            .desk
-            .reminder
-            .as_ref()
-            .is_some_and(|v| !data.pet_quotas[v.alert.provider] || now - v.start >= DURATION as f64)
-        {
+        // Quota changes wait until the pet wakes. The timer and personal
+        // reminders can wake it, but still wait for a free bubble.
+        let quotas_ready = quotas_enabled
+            && matches!(
+                self.desk.life.pose.frame,
+                pet::Frame::Sit | pet::Frame::Look(_)
+            );
+        if self.desk.reminder.as_ref().is_some_and(|v| {
+            !v.source.allowed(quotas_ready, data) || now - v.start >= DURATION as f64
+        }) {
             self.desk.reminder = None;
         }
-        if self.desk.reminder.is_none()
-            && let Some(alert) = self.quotas.take_alert(history::now())
-        {
+        if self.desk.reminder.is_none() {
+            let (source, title, text) = if let Some(timer) = self.toolbox.take_pomodoro_notice() {
+                (Source::Pomodoro, timer.title, timer.text)
+            } else if !self.toolbox.simulating()
+                && let Some(notice) = self.desk.wellness.take_notice()
+                && Source::Wellness(notice.index).allowed(quotas_ready, data)
+            {
+                (Source::Wellness(notice.index), notice.title, notice.text)
+            } else if quotas_ready && let Some(alert) = self.quotas.take_alert(history::now()) {
+                (
+                    Source::Quota {
+                        provider: alert.provider,
+                        kind: alert.kind,
+                    },
+                    alert.title,
+                    alert.text,
+                )
+            } else {
+                return;
+            };
             self.desk.reminder = Some(Reminder {
-                alert,
+                source,
+                title,
+                text,
                 start: now,
                 bounds: Rect::NOTHING,
             });
         }
         if let Some(note) = &mut self.desk.reminder {
             let label_width = note
-                .alert
                 .text
                 .lines()
                 .map(|line| {
@@ -94,11 +177,11 @@ impl App {
                 .fold(0., f32::max);
             let title = ui
                 .painter()
-                .layout_no_wrap(note.alert.title.clone(), bold(12.), INK);
+                .layout_no_wrap(note.title.clone(), bold(12.), INK);
             let width = (label_width + 31.)
                 .max(title.size().x + 71.)
                 .clamp(205., 384.);
-            let height = if note.alert.text.contains('\n') {
+            let height = if note.text.contains('\n') {
                 HEIGHT + 21.
             } else {
                 HEIGHT
@@ -138,24 +221,19 @@ impl App {
         let r = note.bounds.translate(vec2(0., lift));
         let mut p = ui.painter().clone();
         p.multiply_opacity(alpha);
-        let (ink, symbol) = match note.alert.kind {
-            AlertKind::Low => (rgb(0xb55312), "circle-alert"),
-            AlertKind::Soon | AlertKind::Scheduled => (rgb(0x345fbf), "clock-3"),
-            AlertKind::Completed => (rgb(0x067669), "star-filled"),
-            AlertKind::Refilled => (rgb(0x057866), "check"),
-        };
-        // Keep all ChatGPT and Codex states in the same monochrome family.
-        let ink = if note.alert.provider == 0 {
-            rgb(0x161616)
-        } else {
-            ink
+        let source = note.source;
+        let (ink, symbol) = source.style();
+        let tip = match source {
+            Source::Pomodoro => "打开番茄钟",
+            Source::Wellness(_) => "提醒设置",
+            Source::Quota { .. } => "查看 AI 额度",
         };
         let mut open = r;
         open.max.x -= 32.;
-        let show = area(ui, "quota-reminder", open, "查看 AI 额度");
+        let show = area(ui, ("pet-reminder", tip), open, tip);
         let close = area(
             ui,
-            "close-quota-reminder",
+            ("close-pet-reminder", tip),
             center(r.right() - 16., r.top() + 16., 29., 29.),
             "关闭",
         );
@@ -189,12 +267,18 @@ impl App {
         p.rect_filled(r, 15, fill);
         p.add(Shape::convex_polygon(pointer.to_vec(), fill, Stroke::NONE));
         let c = r.left_top() + vec2(20., 17.);
-        p.circle_filled(c, 9., mix(WHITE, ink, 0.11));
-        icon(&p, symbol, c, 13., ink);
+        if let Some(symbol) = symbol {
+            p.circle_filled(c, 9., mix(WHITE, ink, 0.11));
+            icon(&p, symbol, c, 13., ink);
+        } else if let Source::Wellness(index) = source {
+            crate::wellness::glyph(&p, c, index, 1.);
+        } else {
+            crate::toolbox::tomato(&p, c, 0.75, hot);
+        }
         p.text(
             c + vec2(15., 0.),
             Align2::LEFT_CENTER,
-            &note.alert.title,
+            &note.title,
             bold(12.),
             ink,
         );
@@ -205,7 +289,7 @@ impl App {
             14.,
             if close.hovered() { INK } else { DIM },
         );
-        for (index, line) in note.alert.text.lines().enumerate() {
+        for (index, line) in note.text.lines().enumerate() {
             let (size, color) = if index == 0 { (14., INK) } else { (13., SUB) };
             let body = short(&p, line, font(size), r.width() - 26.);
             label(
@@ -220,7 +304,12 @@ impl App {
             self.desk.reminder = None;
             if show.clicked() {
                 self.desk.picker = true;
-                self.quotas.panel = true;
+                self.quotas.panel = matches!(source, Source::Quota { .. });
+                match source {
+                    Source::Pomodoro => self.toolbox.open_pomodoro(),
+                    Source::Wellness(_) => self.toolbox.open_wellness(),
+                    Source::Quota { .. } => (),
+                }
                 self.desk.perch_options = false;
                 self.desk.system_options = false;
             }
@@ -232,6 +321,56 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timer_bubbles_ignore_quota_settings_and_use_their_own_artwork() {
+        let timer = Source::Pomodoro;
+        let codex = Source::Quota {
+            provider: 0,
+            kind: AlertKind::Completed,
+        };
+        let mut data = Library::default();
+        assert!(timer.allowed(false, &data));
+        assert!(timer.style().1.is_none());
+        assert!(!codex.allowed(true, &data));
+        data.pet_quotas[0] = true;
+        assert!(!codex.allowed(false, &data));
+        assert!(codex.allowed(true, &data));
+        assert_eq!(codex.style(), (rgb(0x161616), Some("star-filled")));
+    }
+
+    #[test]
+    fn wellness_reminders_follow_only_their_own_switch() {
+        let mut data = Library::default();
+        for index in 0..6 {
+            data.reminders.enabled.fill(false);
+            data.reminders.enabled[index] = true;
+            let source = Source::Wellness(index);
+            assert!(source.allowed(false, &data));
+            assert!(source.style().1.is_none());
+            assert!(!Source::Wellness((index + 1) % 6).allowed(true, &data));
+            data.reminders.enabled[index] = false;
+            assert!(!source.allowed(true, &data));
+        }
+        assert!(!Source::Wellness(6).allowed(true, &data));
+    }
+
+    #[test]
+    fn a_finished_timer_gets_one_brief_celebration() {
+        let note = Reminder {
+            source: Source::Pomodoro,
+            title: String::new(),
+            text: String::new(),
+            start: 42.,
+            bounds: Rect::NOTHING,
+        };
+        let mut pose = pet::Pose::default();
+        note.react(&mut pose, 42.4);
+        assert!(pose.cheer > 0.5);
+        let mut idle = pet::Pose::default();
+        note.react(&mut idle, 43.2);
+        assert_eq!((idle.cheer, idle.wag), (0., 0.));
+    }
+
     #[test]
     fn messages_do_not_cover_the_pet_or_its_meters_at_screen_edges() {
         for size in [vec2(800., 316.), vec2(1920., 1080.)] {

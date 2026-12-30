@@ -1,7 +1,18 @@
 use super::*;
 
 impl Toolbox {
-    pub(crate) fn picker(&mut self, ui: &Ui, p: &Painter, r: Rect, enabled: bool) -> bool {
+    pub(crate) fn picker(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        r: Rect,
+        enabled: bool,
+        minutes: &mut [u8; 3],
+    ) -> bool {
+        if self.pomodoro_page {
+            self.timer.picker(ui, p, r, enabled, minutes);
+            return false;
+        }
         let at = |x, y| r.min + vec2(x, y);
         let ctx = ui.ctx();
         let title = if self.confirm_lid {
@@ -42,8 +53,22 @@ impl Toolbox {
             }
             return false;
         }
-        let sleep = center(at(355., 28.).x, at(0., 28.).y, 129., 32.);
-        let power = area(ui, "sleep-display", sleep, "");
+        if self.timer.entry(ui, p, at(176., 28.), minutes) && enabled {
+            self.open_pomodoro();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        let wellness = Rect::from_center_size(at(297., 28.), vec2(94., 32.));
+        let item = area(ui, "life-reminders", wellness, "");
+        let over = hover(ctx, item.id.with("hot"), item.hovered());
+        p.rect_filled(wellness, 12, mix(rgb(0xfff3dd), rgb(0xffe7bd), over));
+        crate::wellness::bell(p, at(268., 28.), over);
+        label(p, at(281., 28.), "生活提醒", 13., rgb(0xa65a0e));
+        if item.clicked() && enabled {
+            self.open_wellness();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        let sleep = Rect::from_center_size(at(386., 28.), vec2(74., 32.));
+        let power = area(ui, "sleep-display", sleep, "让屏幕休眠");
         let h = hover(ctx, power.id.with("over"), power.hovered());
         p.rect_filled(sleep, 12, mix(rgb(0xeceaff), rgb(0xe1dcff), h));
         let moon = sleep.left_center() + vec2(20., 0.);
@@ -55,7 +80,7 @@ impl Toolbox {
             mix(rgb(0xeceaff), rgb(0xe1dcff), h),
         );
         p.circle_filled(moon + vec2(5., -4. - h), 1.5, violet);
-        label(p, moon + vec2(15., 0.), "让屏幕休眠", 14., violet);
+        label(p, moon + vec2(15., 0.), "息屏", 13.5, violet);
         if power.clicked() && enabled {
             self.error = display_off().err();
             return self.error.is_none();

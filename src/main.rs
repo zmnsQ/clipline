@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod art;
+mod autostart;
 mod card;
 mod editor;
 mod graphics;
 mod history;
+mod media;
 mod motion;
 mod platform;
 mod shortcuts;
+mod wellness;
 use art::*;
 mod board;
 mod desk;
@@ -96,6 +99,8 @@ enum Tab {
     Stars,
 }
 enum Dialog {
+    Welcome,
+    PetSettings(usize),
     Rendering,
     Settings,
     Shortcuts(dialogs::BindingsPanel),
@@ -116,6 +121,7 @@ enum Remove {
     All,
 }
 struct App {
+    autostart: bool,
     toolbox: toolbox::Toolbox,
     web: web::Pages,
     graphics: graphics::Info,
@@ -149,7 +155,9 @@ impl App {
         let art = Art::new(ctx);
         let platform = platform::Platform::new(ctx, store.data.shortcuts);
         platform.set_monitoring(store.data.monitoring);
+        let welcome = store.data.first_launch && !store.data.immersive;
         Self {
+            autostart: autostart::enabled(),
             toolbox: toolbox::Toolbox::default(),
             web: web::Pages::default(),
             art,
@@ -167,7 +175,10 @@ impl App {
             windows: Windows::default(),
             pins: reference::Pins::default(),
             quotas: quota::Quotas::default(),
-            tools: Tools::default(),
+            tools: Tools {
+                dialog: welcome.then_some(Dialog::Welcome),
+                ..Default::default()
+            },
             tab: Tab::All,
             query: String::new(),
             selection: None,
@@ -176,6 +187,12 @@ impl App {
             focus: None,
             reset_scroll: false,
             follow_focus: false,
+        }
+    }
+    fn toggle_autostart(&mut self) {
+        match autostart::set(!self.autostart) {
+            Ok(()) => self.autostart = autostart::enabled(),
+            Err(e) => self.error(e),
         }
     }
     fn apply_shortcuts(&mut self, new: shortcuts::Shortcuts) -> Result<(), String> {
@@ -534,6 +551,31 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.clock = ctx.input(|i| i.time);
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
+        self.toolbox.tick_pomodoro(
+            ctx,
+            self.store.data.immersive || matches!(self.tools.dialog, Some(Dialog::PetSettings(6))),
+        );
+        self.desk.wellness.sync(ctx, &self.store.data.reminders);
+        self.desk.playback.sync(
+            ctx,
+            self.store.data.media_enabled
+                && (self.store.data.immersive
+                    || matches!(self.tools.dialog, Some(Dialog::PetSettings(4)))),
+        );
+        if !self.store.data.immersive
+            && self.windows.capture.is_none()
+            && self.selection.is_none()
+            && let Some(note) = self.desk.wellness.take_notice()
+        {
+            self.message(format!("{} · {}", note.title, note.text));
+        }
+        if !self.store.data.immersive
+            && self.windows.capture.is_none()
+            && self.selection.is_none()
+            && let Some(note) = self.toolbox.take_pomodoro_notice()
+        {
+            self.message(format!("{} · {}", note.title, note.text));
+        }
         self.views(ctx, frame);
         self.web.show(
             ctx,
@@ -544,7 +586,7 @@ impl eframe::App for App {
         if self.store.data.immersive && self.windows.capture.is_none() && self.selection.is_none() {
             self.toolbox.show(ctx, self.desk.work_rect(ctx));
         } else if !self.store.data.immersive {
-            self.toolbox.reset();
+            self.toolbox.leave_desktop();
         } else {
             self.toolbox.dismiss();
         }

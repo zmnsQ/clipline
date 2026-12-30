@@ -8,7 +8,11 @@ use egui::*;
 mod attachment;
 mod bindings;
 mod card_menu;
+mod rail_opacity;
 mod rendering;
+mod settings;
+use rail_opacity::rope_slider;
+mod welcome;
 pub(super) use attachment::Placement;
 pub(crate) use bindings::BindingsPanel;
 
@@ -64,9 +68,11 @@ impl App {
             return;
         };
         let tag = match &dialog {
-            Dialog::Settings => "settings",
-            Dialog::Rendering => "rendering",
-            Dialog::Shortcuts(_) => "shortcuts",
+            Dialog::Welcome => "welcome",
+            Dialog::PetSettings(_)
+            | Dialog::Settings
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => "settings",
             Dialog::Write { .. } => "write",
             Dialog::Remove(_) => "delete",
             Dialog::CardMenu(_) => "card-menu",
@@ -109,6 +115,9 @@ impl App {
         let closing = transition.closing_from.is_some();
         let alpha = if animate { transition.opacity(now) } else { 1. };
         if closing && (!animate || alpha <= 0.) {
+            if matches!(dialog, Dialog::Welcome) {
+                welcome::reset_welcome(ctx);
+            }
             ctx.data_mut(|d| d.remove::<Transition>(state));
             ctx.request_repaint();
             return;
@@ -203,6 +212,10 @@ impl App {
             };
             (modal.inner, dismissed)
         };
+        if matches!(dialog, Dialog::Welcome) && (close || dismissed) && self.store.data.first_launch
+        {
+            self.change(|s| s.first_launch = false);
+        }
         if self.tools.editor.is_some() {
             ctx.data_mut(|d| d.remove::<Transition>(state));
             ctx.request_repaint();
@@ -213,6 +226,9 @@ impl App {
         } else if !closing && (close || dismissed) {
             ctx.request_repaint();
             if !animate || alpha <= 0. {
+                if matches!(dialog, Dialog::Welcome) {
+                    welcome::reset_welcome(ctx);
+                }
                 ctx.data_mut(|d| d.remove::<Transition>(state));
                 return;
             }
@@ -235,13 +251,23 @@ impl App {
         let mut close = false;
         let img = matches!(&*dialog,Dialog::Detail(id) if self.store.data.find(*id).is_some_and(|i|i.kind.image()));
         let w = match dialog {
+            Dialog::Welcome => 650.,
+            Dialog::PetSettings(_)
+            | Dialog::Settings
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => 728.,
             Dialog::Remove(_) => 386.,
             Dialog::Detail(_) if img => (ctx.screen_rect().width() - 146.).min(940.),
             _ => 510.,
         };
         let h = match dialog {
+            Dialog::Welcome => 472.,
+
             Dialog::Remove(_) => 164.,
-            Dialog::Settings | Dialog::Rendering | Dialog::Shortcuts(_) => 516.,
+            Dialog::PetSettings(_)
+            | Dialog::Settings
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => 516.,
             Dialog::Write { .. } => 366.,
             Dialog::Detail(_) if img => (ctx.screen_rect().height() - 140.).min(704.),
             Dialog::Detail(_) | Dialog::CardMenu(_) => 358.,
@@ -253,10 +279,20 @@ impl App {
         let y = r.top();
         let p = ui.painter().clone();
         let heading = match &*dialog {
+            Dialog::Welcome => {
+                if let Some(enter) = self.welcome(ui, r) {
+                    if enter {
+                        self.switch_mode(ctx, true);
+                    }
+                    return true;
+                }
+                return false;
+            }
+            Dialog::PetSettings(_)
+            | Dialog::Settings
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => return self.preferences(ui, r, dialog),
             Dialog::CardMenu(id) => return self.card_menu(ui, r, *id),
-            Dialog::Settings => "设置",
-            Dialog::Rendering => "渲染信息",
-            Dialog::Shortcuts(_) => "快捷键",
             Dialog::Write { edit, .. } => {
                 if edit.is_some() {
                     "编辑内容"
@@ -297,8 +333,11 @@ impl App {
             },
         };
         let (glyph, tint) = match &*dialog {
-            Dialog::Settings => ("settings-2", BLUE),
-            Dialog::Rendering | Dialog::Shortcuts(_) => ("chevron-left", BLUE),
+            Dialog::Welcome
+            | Dialog::Settings
+            | Dialog::PetSettings(_)
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => unreachable!(),
             Dialog::Write { .. } => ("square-pen", BLUE),
             Dialog::Remove(_) => ("trash-2", RED),
             Dialog::Detail(id) | Dialog::CardMenu(id) => self
@@ -324,22 +363,11 @@ impl App {
             close = true;
         }
         match dialog {
-            Dialog::Settings => self.settings(ui, r),
-            Dialog::Rendering => {
-                if area(ui, "back-to-settings", badge, "返回设置").clicked() {
-                    self.tools.dialog = Some(Dialog::Settings);
-                } else {
-                    self.rendering_settings(ui, r);
-                }
-            }
-            Dialog::Shortcuts(panel) => {
-                if area(ui, "back-to-settings", badge, "返回设置").clicked() {
-                    self.platform.recording(false);
-                    self.tools.dialog = Some(Dialog::Settings);
-                } else {
-                    self.shortcut_settings(ui, r, panel);
-                }
-            }
+            Dialog::Welcome => unreachable!(),
+            Dialog::PetSettings(_)
+            | Dialog::Settings
+            | Dialog::Rendering
+            | Dialog::Shortcuts(_) => unreachable!(),
             Dialog::Write {
                 edit,
                 text,
@@ -840,176 +868,6 @@ impl App {
         }
         false
     }
-
-    fn settings(&mut self, ui: &Ui, r: Rect) {
-        let ctx = ui.ctx();
-        let p = ui.painter();
-        let x = r.left();
-        let y = r.top();
-        let right = r.right();
-        label(
-            p,
-            pos2(x + 101., y + 19.),
-            concat!("Clipline  ·  ", env!("CARGO_PKG_VERSION")),
-            13.,
-            DIM,
-        );
-        if bindings::link(
-            ui,
-            "to-shortcuts",
-            center(right - 112., y + 18., 108., 34.),
-            "keyboard",
-            "快捷键",
-        ) {
-            self.tools.dialog = Some(Dialog::Shortcuts(BindingsPanel::default()));
-        }
-        p.hline(x..=right, y + 51., Stroke::new(1_f32, EDGE));
-        let entries = [
-            (
-                80.,
-                "clipboard",
-                "监听剪贴板",
-                "自动保存之后复制的文字、链接和图片",
-                self.store.data.monitoring,
-            ),
-            (
-                144.,
-                "pin",
-                "主窗口置顶",
-                "桌宠和晾衣绳可在桌宠右键菜单中分别置顶",
-                self.store.data.on_top,
-            ),
-            (
-                208.,
-                "mouse-pointer-click",
-                "减少动态效果",
-                "关闭桌宠互动动画、悬停和切换动画",
-                self.store.data.reduce_motion,
-            ),
-            (
-                272.,
-                "mouse-pointer-2",
-                "桌宠互动动画",
-                if self.store.data.reduce_motion {
-                    "已暂停 · 关闭减少动态效果后生效"
-                } else {
-                    "原地伸懒腰、打盹，迎接拖入的文件"
-                },
-                !self.store.data.pet_still,
-            ),
-        ];
-        for (i, (offset, glyph, title, desc, active)) in entries.into_iter().enumerate() {
-            let cy = y + offset;
-            let hit = center(r.center().x, cy, r.width() + 16., 47.);
-            let row = area(ui, ("toggle", glyph), hit, "");
-            if row.clicked() {
-                match i {
-                    0 => self.monitor(),
-                    1 => self.on_top(ctx),
-                    2 => {
-                        self.change(|s| s.reduce_motion = !active);
-                    }
-                    _ => {
-                        self.change(|s| s.pet_still = active);
-                    }
-                }
-                ctx.request_repaint();
-            }
-            let over = hover(ctx, row.id.with("over"), row.hovered());
-            p.rect_filled(hit, 12, rgb(0xf5f8fd).gamma_multiply(over));
-            icon(p, glyph, pos2(x + 17., cy), 20., mix(SUB, BLUE, over));
-            label(p, pos2(x + 46., cy - 10.), title, 16., INK);
-            label(p, pos2(x + 46., cy + 11.), desc, 13.5, DIM);
-            setting_switch(p, &row, pos2(right - 24., cy), active, over);
-        }
-
-        if let Some(percent) = rope_slider(ui, pos2(x, y + 324.), self.store.data.rope_percent)
-            && self.change(|s| s.rope_percent = percent)
-        {
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-
-        let info = rect(x, y + 356., r.width(), 106.);
-        p.rect_filled(info, 15, rgb(0xf5f8fc));
-        icon(p, "hard-drive", pos2(x + 26., info.top() + 20.), 18., SUB);
-        label(p, pos2(x + 44., info.top() + 20.), "本地存储", 15., INK);
-        let items = &self.store.data.items;
-        let stars = items.iter().filter(|item| item.star).count();
-        p.text(
-            pos2(right - 17., info.top() + 20.),
-            Align2::RIGHT_CENTER,
-            format!("共 {} 条  ·  收藏 {} 条", items.len(), stars),
-            font(13.),
-            DIM,
-        );
-        label(
-            p,
-            pos2(x + 17., info.top() + 45.),
-            "本机保留最近 200 条记录，收藏和便利贴不受限制。",
-            13.5,
-            SUB,
-        );
-        label(
-            p,
-            pos2(x + 17., info.top() + 66.),
-            "桌面模式开启时，关闭主窗口后仍会继续运行。",
-            13.5,
-            SUB,
-        );
-        icon(
-            p,
-            "circle-alert",
-            pos2(x + 25., info.top() + 87.),
-            15.,
-            rgb(0xc4872c),
-        );
-        label(
-            p,
-            pos2(x + 39., info.top() + 87.),
-            "记录未加密，复制密码等敏感信息前请暂停监听。",
-            13.5,
-            SUB,
-        );
-
-        let samples = items.iter().any(|item| item.sample);
-        let status_x = if samples { x + 140. } else { x };
-        if rendering::link(
-            ui,
-            rect(status_x, r.bottom() - 39., 140., 39.),
-            self.graphics.acceleration,
-        ) {
-            self.tools.dialog = Some(Dialog::Rendering);
-        }
-        if samples
-            && button(
-                ui,
-                rect(x, r.bottom() - 39., 128., 39.),
-                "",
-                "移除示例内容",
-                WHITE,
-            )
-        {
-            self.tools.dialog = Some(Dialog::Remove(Remove::Samples));
-        }
-        if !items.is_empty() {
-            let clear = rect(right - 144., r.bottom() - 39., 144., 39.);
-            let response = area(ui, "clear-history", clear, "");
-            let over = hover(ctx, response.id, response.hovered());
-            let tint = mix(SUB, RED, over);
-            p.rect_filled(clear, 10, mix(WHITE, rgb(0xffefee), over));
-            p.rect_stroke(
-                clear,
-                10,
-                Stroke::new(1_f32, mix(EDGE, rgb(0xffc8c6), over)),
-                StrokeKind::Inside,
-            );
-            icon(p, "trash-2", clear.center() - vec2(46., 0.), 17., tint);
-            label(p, clear.center() - vec2(29., 0.), "清空全部记录", 15., tint);
-            if response.clicked() {
-                self.tools.dialog = Some(Dialog::Remove(Remove::All));
-            }
-        }
-    }
 }
 
 pub(crate) fn setting_switch(p: &Painter, row: &Response, c: Pos2, active: bool, over: f32) {
@@ -1032,115 +890,13 @@ pub(crate) fn setting_switch(p: &Painter, row: &Response, c: Pos2, active: bool,
     p.circle_filled(knob, size, WHITE);
 }
 
-/// The knob previews the gesture locally. Commit once on release so dragging
-/// never rewrites the clipboard history or reflows both windows per frame.
-fn rope_slider(ui: &Ui, origin: Pos2, saved: u16) -> Option<u16> {
-    const STEP: u16 = 5;
-    let ctx = ui.ctx();
-    let p = ui.painter();
-    let x = origin.x;
-    let y = origin.y;
-    let rail = rect(x + 186., y - 3., 216., 6.);
-    let slider = ui
-        .interact(
-            rail.expand2(vec2(12., 16.)),
-            ui.id().with("rope-size"),
-            Sense::click_and_drag(),
-        )
-        .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let reset_box = center(x + 464., y, 84., 34.);
-    let reset = area(ui, "reset-rope-size", reset_box, "恢复为 100%");
-    let mut value = saved.clamp(Library::ROPE_MIN, Library::ROPE_MAX);
-    let release =
-        slider.clicked_by(PointerButton::Primary) || slider.drag_stopped_by(PointerButton::Primary);
-    if release {
-        slider.request_focus();
-    }
-    if slider.has_focus() {
-        ctx.memory_mut(|memory| {
-            memory.set_focus_lock_filter(
-                slider.id,
-                EventFilter {
-                    horizontal_arrows: true,
-                    ..Default::default()
-                },
-            )
-        });
-    }
-    let held = slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down());
-    let mut commit = release;
-    if reset.clicked() {
-        value = 100;
-        commit = true;
-    } else if held || release {
-        if let Some(pos) = slider
-            .interact_pointer_pos()
-            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
-        {
-            let fraction = remap_clamp(pos.x, rail.x_range(), 0.0..=1.0);
-            let steps = (Library::ROPE_MAX - Library::ROPE_MIN) / STEP;
-            value = Library::ROPE_MIN + STEP * (fraction * f32::from(steps)).round() as u16;
-        }
-    } else if slider.has_focus() {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-            value = (value - STEP).max(Library::ROPE_MIN);
-            commit = true;
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-            value = (value + STEP).min(Library::ROPE_MAX);
-            commit = true;
+impl App {
+    pub(crate) fn rope_size(&mut self, ui: &Ui, origin: Pos2, width: f32) {
+        if let Some(percent) = rope_slider(ui, origin, width, &mut self.store.data) {
+            self.change(|s| s.rope_percent = percent);
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
     }
-    let hot = hover(
-        ctx,
-        slider.id.with("over"),
-        held || slider.hovered() || slider.has_focus(),
-    );
-    icon(p, "maximize", pos2(x + 17., y), 19., mix(SUB, BLUE, hot));
-    label(p, pos2(x + 46., y - 10.), "晾衣绳大小", 16., INK);
-    label(p, pos2(x + 46., y + 11.), "桌面与主窗口同步", 13.5, DIM);
-    let point = |n: u16| {
-        let t = f32::from(n - Library::ROPE_MIN) / f32::from(Library::ROPE_MAX - Library::ROPE_MIN);
-        pos2(lerp(rail.x_range(), t), y)
-    };
-    let thumb = point(value);
-    p.rect_filled(rail, 3, rgb(0xe3ebf7));
-    if value > Library::ROPE_MIN {
-        p.rect_filled(
-            Rect::from_min_max(rail.min, pos2(thumb.x, rail.bottom())),
-            3,
-            BLUE,
-        );
-    }
-    p.circle_filled(
-        point(100),
-        2.,
-        if value > 100 { WHITE } else { rgb(0x92a6c2) },
-    );
-    p.circle_filled(thumb, 15., BLUE.gamma_multiply(0.12 * hot));
-    p.circle_filled(thumb + vec2(0., 1.5), 10., Color32::from_black_alpha(21));
-    p.circle_filled(thumb, 9. + hot, BLUE);
-    p.circle_filled(thumb, 6. + hot, WHITE);
-    let over = hover(
-        ctx,
-        reset.id.with("over"),
-        reset.hovered() || reset.has_focus(),
-    );
-    p.rect_filled(reset_box, 10, mix(FAINT, rgb(0xd5e6ff), over));
-    centered(
-        p,
-        reset_box.center() - vec2(10., 0.),
-        &format!("{value}%"),
-        14.,
-        BLUE,
-    );
-    icon(
-        p,
-        "rotate-ccw",
-        reset_box.center() + vec2(26., 0.),
-        15. + over,
-        BLUE,
-    );
-    (commit && saved != value).then_some(value)
 }
 
 fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
@@ -1209,7 +965,7 @@ mod tests {
     #[test]
     fn rope_size_drags_commit_once_and_the_percent_resets() {
         let ctx = Context::default();
-        let mut saved = 100;
+        let mut data = Library::default();
         let mut frame = |event| {
             let mut change = None;
             let _ = ctx.run(
@@ -1219,14 +975,14 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        change = rope_slider(ui, pos2(0., 40.), saved);
+                        change = rope_slider(ui, pos2(0., 40.), 510., &mut data);
                     });
                 },
             );
             if let Some(value) = change {
-                saved = value;
+                data.rope_percent = value;
             }
-            change
+            (change, data.rope_scale())
         };
         let pointer = |x| Event::PointerMoved(pos2(x, 40.));
         let button = |x, pressed| Event::PointerButton {
@@ -1235,14 +991,14 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        assert_eq!(frame(pointer(279.)), None);
-        assert_eq!(frame(button(279., true)), None);
-        assert_eq!(frame(pointer(390.)), None);
-        assert_eq!(frame(pointer(525.)), None);
-        assert_eq!(frame(button(525., false)), Some(140));
-        assert_eq!(frame(pointer(231.)), None);
-        assert_eq!(frame(button(231., true)), None);
-        assert_eq!(frame(button(231., false)), Some(85));
+        assert_eq!(frame(pointer(279.)), (None, 1.));
+        assert_eq!(frame(button(279., true)), (None, 1.));
+        assert_eq!(frame(pointer(390.)), (None, 1.36));
+        assert_eq!(frame(pointer(525.)), (None, 1.40));
+        assert_eq!(frame(button(525., false)), (Some(140), 1.40));
+        assert_eq!(frame(pointer(231.)), (None, 1.40));
+        assert_eq!(frame(button(231., true)), (None, 0.85));
+        assert_eq!(frame(button(231., false)), (Some(85), 0.85));
         let key = |key| Event::Key {
             key,
             physical_key: None,
@@ -1250,11 +1006,11 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        assert_eq!(frame(key(Key::ArrowRight)), Some(90));
-        assert_eq!(frame(key(Key::ArrowLeft)), Some(85));
-        assert_eq!(frame(pointer(464.)), None);
-        assert_eq!(frame(button(464., true)), None);
-        assert_eq!(frame(button(464., false)), Some(100));
+        assert_eq!(frame(key(Key::ArrowRight)), (Some(90), 0.90));
+        assert_eq!(frame(key(Key::ArrowLeft)), (Some(85), 0.85));
+        assert_eq!(frame(pointer(464.)), (None, 0.85));
+        assert_eq!(frame(button(464., true)), (None, 0.85));
+        assert_eq!(frame(button(464., false)), (Some(100), 1.));
     }
 
     #[test]

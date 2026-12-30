@@ -84,7 +84,148 @@ impl Grid {
     }
 }
 
+fn header_actions(w: f32, left: f32, end: f32, cy: f32) -> (Rect, Rect, Rect) {
+    let width = remap_clamp(w, 850.0..=1000., 188.0..=205.);
+    let entry = rect(left, cy - 22., width, 44.);
+    let shot = center(end - 259., cy, 94., 40.);
+    let between = shot.left() - entry.right();
+    let sw = (w * 0.327).min(510.).min(between - 30.).max(98.);
+    let search = center(entry.right() + between * 0.5, cy, sw, 41.);
+    (entry, search, shot)
+}
+
+// A single rounded mesh shares the rest of the toolbar's texture atlas.
+fn entry_background(p: &Painter, r: Rect, start: Color32, end: Color32) {
+    let mut mesh = Mesh::default();
+    let edge = Rotation {
+        origin: r.center(),
+        angle: 0.,
+    }
+    .polygon(r, 16.);
+    for (i, point) in edge.into_iter().enumerate() {
+        let uv = (point - r.min) / r.size();
+        mesh.colored_vertex(point, mix(start, end, 0.82 * uv.x + 0.18 * uv.y));
+        if i >= 2 {
+            mesh.add_triangle(0, i as u32 - 1, i as u32);
+        }
+    }
+    p.add(Shape::mesh(mesh));
+    p.rect_stroke(r, 16, Stroke::new(1_f32, white(44)), StrokeKind::Inside);
+}
+
+fn glint(p: &Painter, c: Pos2, radius: f32, color: Color32) {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(c, color);
+    for i in 0..8 {
+        let tip = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+        let scale = if i % 2 == 0 { 1. } else { 0.32 };
+        mesh.colored_vertex(c + tip * radius * scale, color);
+        mesh.add_triangle(0, i + 1, (i + 1) % 8 + 1);
+    }
+    p.add(Shape::mesh(mesh));
+}
+
 impl App {
+    /// Reused in the header, onboarding and preferences. Keep a single hit
+    /// rectangle even as the ears pop above the button and the peg swings.
+    pub(crate) fn desktop_entry(&self, ui: &Ui, bounds: Rect) -> bool {
+        let active = self.store.data.immersive;
+        let title = if active {
+            "收起桌宠与晾衣绳"
+        } else {
+            "唤出桌宠与晾衣绳"
+        };
+        let hint = if active {
+            "从桌面收起桌宠和晾衣绳，保留所有卡片"
+        } else {
+            "在桌面顶部挂起晾衣绳，让桌宠帮你收文件"
+        };
+        let tap = area(
+            ui,
+            "enter-desktop",
+            bounds,
+            &self.shortcut_hint(Shortcut::Desktop, hint),
+        );
+        let ctx = ui.ctx();
+        let p = ui.painter();
+        let over = tap.hovered() || tap.has_focus();
+        let hot = hover(ctx, tap.id.with("hover"), over);
+        let down = motion::fade(
+            ctx,
+            tap.id.with("press"),
+            tap.is_pointer_button_down_on(),
+            0.08,
+        );
+        let on = motion::fade(ctx, tap.id.with("on"), active, 0.22);
+        let start = mix(rgb(0x5886fc), rgb(0x259f96), on);
+        let end = mix(rgb(0x443ac7), rgb(0x085e60), on);
+        let shade = hot * 0.075 + down * 0.1;
+        let (lift, sway) = if motion::enabled(ctx) {
+            // The paw follows the faster button lift, then settles. The
+            // delayed motion reverses smoothly and stops repainting at rest.
+            let follow = motion::fade(ctx, tap.id.with("follow"), over, 0.38);
+            (hot - down * 1.8, hot - follow)
+        } else {
+            (0., 0.)
+        };
+        let face = bounds.translate(vec2(0., -lift));
+        p.add(
+            Shadow {
+                offset: [0, 3],
+                blur: 11,
+                spread: 0,
+                color: end.gamma_multiply((0.17 + hot * 0.09) * (1. - down)),
+            }
+            .as_shape(face, 16),
+        );
+        entry_background(p, face, mix(start, INK, shade), mix(end, INK, shade));
+        let at = |x, y| face.min + vec2(x, y);
+        let pet = face.left_center() + vec2(29., -sway * 2.3);
+        pet::paint(
+            p,
+            self.store.data.pet,
+            pet,
+            face.height() * 1.08,
+            pet::Pose {
+                welcome: 1.,
+                wag: sway * 2.5,
+                look: vec2(0.3 + lift * 0.35, -lift * 0.3),
+                ..Default::default()
+            },
+        );
+        let cord = |t: f32| {
+            at(
+                4. + 55. * t,
+                face.height() - 11. + (6. + sway * 2.) * 4. * t * (1. - t),
+            )
+        };
+        let path = (0..=12).map(|i| cord(i as f32 / 12.)).collect();
+        p.add(Shape::line(path, Stroke::new(1.5_f32, rgb(0xffddac))));
+        let hook = cord(0.85);
+        Rotation {
+            origin: hook,
+            angle: 0.18 - sway * 0.47,
+        }
+        .quad(
+            p,
+            &self.art.peg,
+            Rect::from_center_size(hook - vec2(0., 2.), vec2(7.4, 18.5)),
+            rect(0., 0., 1., 1.),
+            WHITE,
+        );
+        glint(p, at(8., 12.), 2.8 + sway, white(235));
+        glint(p, at(53., 9.), 4. + 1.6 * sway, rgb(0xffedb1));
+        let size = remap_clamp(face.width(), 188.0..=205., 14.5..=15.8);
+        p.text(
+            face.center() + vec2(24., 0.),
+            Align2::CENTER_CENTER,
+            title,
+            bold(size),
+            WHITE,
+        );
+        tap.clicked()
+    }
+
     pub fn board(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let screen = ui.max_rect();
         let w = screen.width();
@@ -492,76 +633,35 @@ impl App {
             h,
             Stroke::new(1_f32, Color32::from_rgba_unmultiplied(65, 100, 139, 23)),
         );
-        image(&p, &self.art.logo, center(side + 20., cy, 40., 40.));
-        p.text(
-            pos2(side + 50., cy - 1.),
-            Align2::LEFT_CENTER,
-            "Clipline",
-            bold(25.),
-            rgb(0x1a253b),
-        );
-        let search = w * if w < 1000. { 0.43 } else { 0.465 };
-        let sw = (w * 0.327)
-            .min(510.)
-            .min((end - 329. - search) * 2.)
-            .max(167.);
-        let left = side + 161.;
-        let roomy = search - sw * 0.5 - left > 126.;
-        let label_w = if roomy { 116. } else { 38. };
-        let badge = center(left + label_w * 0.5, cy, label_w, 38.);
-        let tap = area(
-            ui,
-            "enter-desktop",
-            badge,
-            &self.shortcut_hint(
-                Shortcut::Desktop,
-                if self.store.data.immersive {
-                    "关闭桌面模式"
-                } else {
-                    "开启桌面模式"
-                },
-            ),
-        );
-        let glow = hover(ui.ctx(), tap.id.with("hover"), tap.hovered());
-        let active = self.store.data.immersive;
-        p.rect_filled(
-            badge,
-            12,
-            if active {
-                mix(BLUE, rgb(0x2863db), glow)
-            } else {
-                mix(rgb(0xeaf2ff), rgb(0xd9e8ff), glow)
-            },
-        );
-        pet::paint(
+        // Reserve the desktop action and the right toolbar first. At the
+        // minimum window width, shorten the search hint instead of hiding
+        // the only label that tells new users how to enter desktop mode.
+        let brand = egui::remap_clamp(w, 850.0..=950., 0.82..=1.);
+        let logo = 40. * brand;
+        image(
             &p,
-            self.store.data.pet,
-            pos2(badge.left() + 19., cy + 1.),
-            31.,
-            pet::Pose {
-                welcome: glow,
-                ..Default::default()
-            },
+            &self.art.logo,
+            center(side + logo * 0.5, cy, logo, logo),
         );
-        if roomy {
-            centered(
-                &p,
-                pos2(badge.left() + 73., cy),
-                if active {
-                    "桌面已开"
-                } else {
-                    "桌面模式"
-                },
-                14.,
-                if active { WHITE } else { rgb(0x2455a9) },
+        let left = if w < 820. {
+            side + logo + 14.
+        } else {
+            p.text(
+                pos2(side + 50. * brand, cy - 1.),
+                Align2::LEFT_CENTER,
+                "Clipline",
+                bold(25. * brand),
+                rgb(0x1a253b),
             );
-        }
-        if tap.clicked() {
-            self.switch_mode(ui.ctx(), !active);
+            side + 161. * brand
+        };
+        let (badge, sr, shot) = header_actions(w, left, end, cy);
+        if self.desktop_entry(ui, badge) {
+            self.switch_mode(ui.ctx(), !self.store.data.immersive);
         }
         let focused = ui.memory(|m| m.has_focus(Id::new("search")));
         let t = hover(ui.ctx(), Id::new("search-focus"), focused);
-        let sr = center(search, cy, sw, 41.);
+        let sw = sr.width();
         let hit = ui
             .interact(sr, Id::new("search-outer"), Sense::click())
             .on_hover_cursor(CursorIcon::Text);
@@ -589,13 +689,22 @@ impl App {
             mix(DIM, BLUE, t),
         );
         let edit = ui.place(
-            rect(sr.left() + 38., cy - 10., sw - 94., 24.),
+            rect(sr.left() + 38., cy - 10., sw - 74., 24.),
             TextEdit::singleline(&mut self.query)
                 .id("search".into())
                 .frame(false)
                 .margin(Margin::ZERO)
                 .font(font(15.))
-                .hint_text(RichText::new("搜索剪贴内容…").color(rgb(0x8795a8)))
+                .hint_text(
+                    RichText::new(if sw < 145. {
+                        "搜索"
+                    } else if sw < 210. {
+                        "搜索…"
+                    } else {
+                        "搜索剪贴内容…"
+                    })
+                    .color(rgb(0x8795a8)),
+                )
                 .desired_width(sw),
         );
         if edit.changed() {
@@ -655,7 +764,6 @@ impl App {
         ) {
             self.write(None);
         }
-        let shot = center(end - 259., cy, 94., 40.);
         if button_with_hint(
             ui,
             shot,
@@ -939,6 +1047,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_entry_keeps_the_search_and_capture_hit_boxes_clear() {
+        for w in (850..=1920).chain([3840]).map(|w| w as f32) {
+            let side = ((w - 1500.) / 2.).max(0.044 * w);
+            let brand = remap_clamp(w, 850.0..=950., 0.82..=1.);
+            let (entry, search, shot) = header_actions(w, side + 161. * brand, w - side, 32.5);
+            assert!(entry.width() >= 187.99);
+            assert!(search.width() >= 119.);
+            assert!(entry.right() + 14.9 <= search.left());
+            assert!(search.right() + 14.9 <= shot.left());
+        }
+    }
 
     #[test]
     fn text_filter_includes_stickies_and_search_spans_their_tasks() {

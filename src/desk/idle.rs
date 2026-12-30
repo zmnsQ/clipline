@@ -19,9 +19,12 @@ impl Idle {
         self.deadline.is_some_and(|t| now >= t)
     }
 
-    pub(super) fn opacity(&self, ctx: &Context, pinned: bool) -> f32 {
-        let dim = pinned && self.dimmed(ctx.input(|i| i.time));
-        let duration = if !pinned {
+    pub(super) fn opacity(&self, ctx: &Context, pinned: bool, data: &Library) -> f32 {
+        // With the slider held, show exactly the selected value independent
+        // of hover and the inactivity timer. The pin itself stays unchanged.
+        let preview = data.rail_opacity_preview.is_some();
+        let dim = preview || (pinned && self.dimmed(ctx.input(|i| i.time)));
+        let duration = if preview || !pinned {
             0.
         } else if dim {
             0.42
@@ -29,7 +32,13 @@ impl Idle {
             0.13
         };
         let amount = motion::fade(ctx, Id::new("desktop-rail-dim"), dim, duration);
-        if pinned { lerp(1.0..=0.30, amount) } else { 1. }
+        if preview {
+            data.rail_opacity()
+        } else if pinned {
+            lerp(1.0..=data.rail_opacity(), amount)
+        } else {
+            1.
+        }
     }
 
     /// Use the final hit geometry and interaction state from this frame.
@@ -101,7 +110,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                opacity = idle.opacity(ctx, pinned);
+                opacity = idle.opacity(ctx, pinned, &Library::default());
                 idle.update(ctx, pinned, busy, Some((id, 123)), 0);
             },
         );
@@ -161,6 +170,40 @@ mod tests {
         assert_eq!(frame(&ctx, &mut idle, 100., false, false, 2).0, 1.);
         assert_eq!(frame(&ctx, &mut idle, 101., true, false, 2).0, 1.);
         assert_eq!(idle.deadline, Some(104.));
+    }
+
+    #[test]
+    fn selected_idle_level_only_persists_on_a_pinned_inactive_rail() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let mut idle = Idle::default();
+        let mut data = Library::default();
+        let mut view = |now, pinned, busy, preview| {
+            data.rail_opacity_percent = 58;
+            data.rail_opacity_preview = preview;
+            let mut opacity = 0.;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ctx| {
+                    opacity = idle.opacity(ctx, pinned, &data);
+                    idle.update(ctx, pinned, busy, None, 0);
+                },
+            );
+            opacity
+        };
+        assert_eq!(view(0., false, false, Some(85)), 0.85);
+        assert_eq!(view(1., false, false, None), 1.);
+        assert_eq!(view(2., true, false, None), 1.);
+        assert_eq!(view(4., true, false, Some(45)), 0.45);
+        assert_eq!(view(4.8, true, false, None), 1.);
+        assert_eq!(view(5., true, false, None), 0.58);
+        assert_eq!(view(6., true, false, Some(10)), 0.1);
+        assert_eq!(view(7., true, true, None), 0.58);
+        assert_eq!(view(7.1, true, true, None), 1.);
+        assert_eq!(view(18., false, false, None), 1.);
     }
 
     #[test]

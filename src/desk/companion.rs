@@ -17,6 +17,8 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
 }
 
 mod fan;
+pub(crate) use fan::welcome_icon;
+mod preferences;
 pub(super) mod reminder;
 mod system;
 pub(super) use fan::Toolbar;
@@ -508,7 +510,7 @@ impl App {
             }
             .as_shape(foot, 7),
         );
-        let quota_busy = !enabled
+        let reminder_busy = !enabled
             || drag
             || hovered
             || self.desk.picker
@@ -521,9 +523,12 @@ impl App {
             || petted
             || self.desk.aim
             || behavior.moving
-            || !matches!(behavior.frame, pet::Frame::Sit | pet::Frame::Look(_))
+            || matches!(
+                behavior.frame,
+                pet::Frame::Stretch(_) | pet::Frame::Trot(..)
+            )
             || pointer.is_some_and(|pt| center(friend.x, friend.y + 94., 190., 48.).contains(pt));
-        self.update_reminder(ui, friend, quota_busy);
+        self.update_reminder(ui, friend, reminder_busy);
         let mut pose = pet::Pose {
             welcome: welcome.max(if playing || self.desk.aim { 1. } else { 0. }),
             hug,
@@ -672,12 +677,7 @@ impl App {
                 self.store.data.pet_metrics,
                 self.store.data.metric_numbers,
                 self.desk.usage,
-                f32::from(
-                    self.desk
-                        .metric_preview
-                        .unwrap_or(self.store.data.metric_opacity)
-                        .clamp(15, 100),
-                ) / 100.,
+                f32::from(self.desk.metric_opacity(&self.store.data)) / 100.,
                 hits,
             );
         }
@@ -887,6 +887,50 @@ impl App {
             self.quotas.panel = true;
             ctx.request_repaint_of(ViewportId::ROOT);
         }
+        if enabled
+            && !speaking
+            && !playing
+            && !drag
+            && !self.desk.aim
+            && self.desk.playback.capsule(
+                ui,
+                c,
+                self.desk.bottom_margin(),
+                self.store.data.media_style,
+                hits,
+                self.store.data.media_light,
+            )
+        {
+            self.desk.picker = true;
+            self.desk.perch_options = false;
+            self.desk.system_options = true;
+            self.desk.media_options = true;
+            self.toolbox.close_panel();
+            self.quotas.panel = false;
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        if enabled
+            && !speaking
+            && !playing
+            && !drag
+            && !self.desk.aim
+            && !self.desk.toolbar.is_open()
+            && self.desk.reminder.is_none()
+            && self.toolbox.timer_badge(
+                ui,
+                c,
+                self.desk.system_arc,
+                self.store.data.pomodoro_minutes,
+                hits,
+            )
+        {
+            self.desk.picker = true;
+            self.quotas.panel = false;
+            self.desk.perch_options = false;
+            self.desk.system_options = false;
+            self.toolbox.open_pomodoro();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         let reveal = motion::fade(ctx, Id::new("pet-picker"), self.desk.picker, 0.19);
         if reveal > 0. {
             let sign = if c.x > size.x * 0.5 { -1. } else { 1. };
@@ -915,7 +959,7 @@ impl App {
         }
     }
 
-    fn perch_picker(&mut self, ui: &Ui, p: &Painter, r: Rect) {
+    fn perch_picker(&mut self, ui: &Ui, p: &Painter, r: Rect, enabled: bool) {
         let at = r.min;
         p.text(
             at + vec2(49., 29.),
@@ -961,7 +1005,7 @@ impl App {
                 active,
                 hot,
             );
-            if row.clicked() && self.desk.picker {
+            if row.clicked() && enabled {
                 self.change(|s| {
                     if i == 0 {
                         s.auto_perch_play = !active
@@ -974,11 +1018,11 @@ impl App {
         }
     }
 
-    fn pet_picker(&mut self, ui: &Ui, r: Rect, t: f32) {
+    fn pet_picker(&mut self, ui: &mut Ui, r: Rect, t: f32) {
         let mut p = ui.painter().clone();
         p.set_opacity(t);
         glass(&p, r, 20);
-        let ctx = ui.ctx();
+        let ctx = &ui.ctx().clone();
         if self.quotas.panel
             || self.desk.perch_options
             || self.desk.system_options
@@ -997,23 +1041,42 @@ impl App {
                 hover(ctx, back.id.with("hot"), back.hovered()),
             );
             if back.clicked() {
-                self.toolbox.close_panel();
-                self.quotas.panel = false;
-                self.desk.perch_options = false;
-                self.desk.system_options = false;
-                ctx.request_repaint();
-                return;
+                ctx.request_repaint_of(ViewportId::ROOT);
+                if self.toolbox.wellness_page && self.desk.wellness.back() {
+                    return;
+                } else if self.desk.system_options && self.desk.media_options {
+                    self.desk.media_options = false;
+                } else if !self.toolbox.back_to_tools() {
+                    self.toolbox.close_panel();
+                    self.quotas.panel = false;
+                    self.desk.perch_options = false;
+                    self.desk.system_options = false;
+                    return;
+                }
             }
             if self.quotas.panel {
                 self.quota_picker(ui, &p, r);
             } else if self.desk.system_options {
-                self.system_picker(ui, &p, r);
+                if self.desk.media_options {
+                    self.media_picker(ui, &p, r, self.desk.picker);
+                } else if self.system_picker(ui, &p, r, self.desk.picker) {
+                    self.desk.media_options = true;
+                }
+            } else if self.toolbox.wellness_page {
+                self.wellness_settings(ui, &p, r);
             } else if self.toolbox.panel {
-                if self.toolbox.picker(ui, &p, r, self.desk.picker) {
+                let mut minutes = self.store.data.pomodoro_minutes;
+                if self
+                    .toolbox
+                    .picker(ui, &p, r, self.desk.picker, &mut minutes)
+                {
                     self.desk.picker = false;
                 }
+                if minutes != self.store.data.pomodoro_minutes {
+                    self.change(|s| s.pomodoro_minutes = minutes);
+                }
             } else {
-                self.perch_picker(ui, &p, r);
+                self.perch_picker(ui, &p, r, self.desk.picker);
             }
             return;
         }
@@ -1095,34 +1158,7 @@ impl App {
         if exit.clicked() {
             self.desk.picker = false;
         }
-        for (i, (title, active)) in [
-            ("桌宠置顶", self.store.data.pet_on_top),
-            ("晾衣绳置顶", self.store.data.desktop_on_top),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = r.top() + 218.;
-            let hit = center(r.left() + 114.5 + 208. * i as f32, cy, 201., 36.);
-            let row = area(ui, ("picker-pin", i), hit, "");
-            let over = hover(ctx, row.id.with("over"), row.hovered());
-            p.rect_filled(hit, 11, mix(rgb(0xf4f7fb), FAINT, over));
-            let glyph = if i == 0 {
-                Badge::PetPin
-            } else {
-                Badge::LinePin
-            };
-            glyph.draw(&p, hit.left_center() + vec2(20., 0.), 27., over);
-            label(&p, hit.left_center() + vec2(40., 0.), title, 14., INK);
-            crate::dialogs::setting_switch(&p, &row, pos2(hit.right() - 34., cy), active, over);
-            if row.clicked() && self.desk.picker {
-                if i == 0 {
-                    self.toggle_pet_pin(ctx);
-                } else {
-                    self.toggle_line_pin(ctx);
-                }
-            }
-        }
+        self.pet_choices(ui, &p, r, false);
         for (i, (name, glyph, enabled)) in [
             (
                 "自动上绳",
@@ -1137,7 +1173,7 @@ impl App {
             (
                 "系统状态",
                 Badge::Metrics,
-                self.store.data.pet_metrics.contains(&true),
+                self.store.data.pet_metrics.contains(&true) || self.store.data.media_enabled,
             ),
             ("工具箱", Badge::Tools, self.toolbox.active()),
         ]
@@ -1164,6 +1200,37 @@ impl App {
                 ctx.request_repaint();
             }
         }
+    }
+    fn pet_choices(&mut self, ui: &Ui, p: &Painter, r: Rect, library: bool) {
+        let ctx = ui.ctx();
+        for (i, (title, active)) in [
+            ("桌宠置顶", self.store.data.pet_on_top),
+            ("晾衣绳置顶", self.store.data.desktop_on_top),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cy = r.top() + 218.;
+            let hit = center(r.left() + 114.5 + 208. * i as f32, cy, 201., 36.);
+            let row = area(ui, ("picker-pin", i), hit, "");
+            let over = hover(ctx, row.id.with("over"), row.hovered());
+            p.rect_filled(hit, 11, mix(rgb(0xf4f7fb), FAINT, over));
+            let glyph = if i == 0 {
+                Badge::PetPin
+            } else {
+                Badge::LinePin
+            };
+            glyph.draw(p, hit.left_center() + vec2(20., 0.), 27., over);
+            label(p, hit.left_center() + vec2(40., 0.), title, 14., INK);
+            crate::dialogs::setting_switch(p, &row, pos2(hit.right() - 34., cy), active, over);
+            if row.clicked() && (library || self.desk.picker) {
+                if i == 0 {
+                    self.toggle_pet_pin(ctx);
+                } else {
+                    self.toggle_line_pin(ctx);
+                }
+            }
+        }
         for i in 0..4 {
             let bounds = rect(r.left() + 14. + i as f32 * 104., r.top() + 53., 97., 138.);
             let pick = area(ui, ("pet-option", i), bounds, "");
@@ -1180,7 +1247,7 @@ impl App {
             );
             let b = bounds.center_top();
             pet::paint(
-                &p,
+                p,
                 i as u8,
                 b + vec2(0., 49.),
                 87.,
@@ -1190,23 +1257,25 @@ impl App {
                 },
             );
             centered(
-                &p,
+                p,
                 b + vec2(0., 102.),
                 pet::NAMES[i],
                 14.,
                 mix(INK, BLUE, active),
             );
-            centered(&p, b + vec2(0., 121.), pet::TYPES[i], 11.5, SUB);
+            centered(p, b + vec2(0., 121.), pet::TYPES[i], 11.5, SUB);
             if active > 0. {
                 let mark = bounds.right_top() + vec2(-11., 11.);
                 p.circle_filled(mark, 8. * active, BLUE);
-                icon(&p, "check", mark, 12., WHITE.gamma_multiply(active));
+                icon(p, "check", mark, 12., WHITE.gamma_multiply(active));
             }
-            if pick.clicked() && self.desk.picker {
+            if pick.clicked() && (library || self.desk.picker) {
                 if self.change(|s| s.pet = i as u8) {
                     self.desk.greeting = Some(self.clock);
                 }
-                self.desk.picker = false;
+                if !library {
+                    self.desk.picker = false;
+                }
                 ctx.request_repaint();
             }
         }

@@ -1,16 +1,42 @@
-//! Antigravity's dedicated usage subcommand. No prompt, login or token lookup.
-use super::{Limits, Reading, parse_time, run_cli};
+//! Read the current Google sign-in's quota through Antigravity's own CLI.
+//! https://antigravity.google/docs/cli/commands/usage/
+use super::{Limits, Reading, cli, parse_time, run_cli};
 use serde::Deserialize;
 
-pub(super) fn read(now: u64) -> Option<Limits> {
-    // Older versions can interpret a command as a model prompt. Never fall
-    // back to print mode, even when a previous request failed.
-    let args = usage_args(&run_cli("agy", &["--version"])?)?;
-    let raw = run_cli("agy", &args)?;
+pub(super) const INSTALL_URL: &str = "https://antigravity.google/docs/getting-started/";
+const UPGRADE: &str = "请升级 agy 至 1.5.22 以上";
+const LOGIN: &str = "请确认已登录 Antigravity";
+const UNAVAILABLE: &str = "暂时无法获取，请稍后刷新";
+const NO_WINDOWS: &str = "当前账号未提供分时额度";
+
+pub(super) fn read(now: u64) -> Result<Limits, &'static str> {
+    // Pin the executable for both calls, even if PATH changes mid-query.
+    let path = cli::binary("agy").ok_or("请安装官方 agy")?;
+    query(now, |args| run_cli(&path, args))
+}
+
+fn query(
+    now: u64,
+    mut run: impl FnMut(&[&str]) -> Option<Vec<u8>>,
+) -> Result<Limits, &'static str> {
+    // Older CLIs could treat an unknown command as a prompt. Never fall
+    // back to prompt mode, even when the dedicated subcommand fails.
+    let version = version(&run(&["--version"]).ok_or(UNAVAILABLE)?).ok_or(UPGRADE)?;
+    if version < [1, 5, 22] {
+        return Err(UPGRADE);
+    }
+    let Some(raw) = run(&["usage", "--output-format", "json"]) else {
+        // This non-interactive status check was introduced in 1.5.28.
+        // Run it only after failure. Do not log or display CLI output.
+        if version >= [1, 5, 28] && run(&["login", "--status"]).is_none() {
+            return Err(LOGIN);
+        }
+        return Err(UNAVAILABLE);
+    };
     parse(&raw, now)
 }
 
-fn usage_args(raw: &[u8]) -> Option<[&'static str; 3]> {
+fn version(raw: &[u8]) -> Option<[u32; 3]> {
     let s = std::str::from_utf8(raw).ok()?.trim();
     let mut parts = s.strip_prefix('v').unwrap_or(s).split('.');
     let mut version = [0u32; 3];
@@ -21,11 +47,7 @@ fn usage_args(raw: &[u8]) -> Option<[&'static str; 3]> {
         }
         *number = part.parse().ok()?;
     }
-    (parts.next().is_none() && version >= [1, 5, 22]).then_some([
-        "usage",
-        "--output-format",
-        "json",
-    ])
+    parts.next().is_none().then_some(version)
 }
 
 #[derive(Deserialize)]
@@ -48,6 +70,7 @@ struct Data {
 
 #[derive(Deserialize)]
 struct Group {
+    #[serde(default)]
     buckets: Vec<Bucket>,
 }
 
@@ -56,20 +79,18 @@ struct Bucket {
     id: String,
     #[serde(default)]
     disabled: bool,
-    // The CLI omits numeric zero for an exhausted bucket.
-    #[serde(default)]
-    remaining_fraction: f64,
-    #[serde(default)]
-    reset_time: String,
+    // Count-only and informational buckets carry no percentage.
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
 }
 
-fn parse(raw: &[u8], now: u64) -> Option<Limits> {
-    let result: Usage = serde_json::from_slice(raw).ok()?;
+fn parse(raw: &[u8], now: u64) -> Result<Limits, &'static str> {
+    let result: Usage = serde_json::from_slice(raw).map_err(|_| UNAVAILABLE)?;
     if result.status != "SUCCESS" || result.num_turns != 0 || result.command.name != "usage" {
-        return None;
+        return Err(UNAVAILABLE);
     }
 
-    // Keep the same window priority and fixed labels as the cached source.
+    // Never mix in the separate third-party or model-specific pools.
     let mut five_hours: Option<Reading> = None;
     let mut weekly: Option<Reading> = None;
     for group in result.command.data.groups {
@@ -77,15 +98,18 @@ fn parse(raw: &[u8], now: u64) -> Option<Limits> {
             if bucket.disabled {
                 continue;
             }
-            let (window, label) = match bucket.id.as_str() {
+            let (window, label) = match bucket.id.trim() {
                 "gemini-5h" | "gemini:5h" => (&mut five_hours, "5 小时"),
                 "gemini-weekly" | "gemini:weekly" => (&mut weekly, "每周"),
                 _ => continue,
             };
-            if !(0.0..=1.0).contains(&bucket.remaining_fraction) {
+            let Some(fraction) = bucket
+                .remaining_fraction
+                .filter(|v| (0.0..=1.0).contains(v))
+            else {
                 continue;
-            }
-            let reset = match bucket.reset_time.as_str() {
+            };
+            let reset = match bucket.reset_time.as_deref().unwrap_or_default().trim() {
                 "" => None,
                 time => {
                     let Some(reset) = parse_time(time) else {
@@ -97,7 +121,7 @@ fn parse(raw: &[u8], now: u64) -> Option<Limits> {
             if reset.is_some_and(|t| t <= now) {
                 continue;
             }
-            let remaining = (bucket.remaining_fraction * 100.) as f32;
+            let remaining = (fraction * 100.) as f32;
             if window.as_ref().is_none_or(|r| remaining < r.remaining) {
                 *window = Some(Reading {
                     remaining,
@@ -108,7 +132,7 @@ fn parse(raw: &[u8], now: u64) -> Option<Limits> {
             }
         }
     }
-    Limits::pair(five_hours, weekly)
+    Limits::pair(five_hours, weekly).ok_or(NO_WINDOWS)
 }
 
 #[cfg(test)]
@@ -124,19 +148,44 @@ mod tests {
     }
 
     fn reading(report: Value) -> Option<Limits> {
-        parse(&serde_json::to_vec(&report).unwrap(), 71)
+        parse(&serde_json::to_vec(&report).unwrap(), 71).ok()
     }
 
     #[test]
     fn requires_the_dedicated_subcommand() {
         for version in ["1.5.22", "v1.6.0\r\n", "2.0.0"] {
-            assert_eq!(
-                usage_args(version.as_bytes()),
-                Some(["usage", "--output-format", "json"])
-            );
+            let got = query(50, |args| match args {
+                ["--version"] => Some(version.as_bytes().to_vec()),
+                ["usage", "--output-format", "json"] => Some(
+                    report(json!([{"id":"gemini-weekly","remaining_fraction":0.45}]))
+                        .to_string()
+                        .into_bytes(),
+                ),
+                _ => panic!("unexpected CLI command"),
+            })
+            .unwrap();
+            assert_eq!(got.outer.remaining, 45.);
+            assert!(got.inner.is_none());
         }
         for version in ["1.5.21", "1.4.999", "2", "v2..2", "2.0.0.1", "2.0.0-beta"] {
-            assert!(usage_args(version.as_bytes()).is_none());
+            let result = query(50, |args| {
+                assert_eq!(args, ["--version"]);
+                Some(version.as_bytes().to_vec())
+            });
+            assert_eq!(result.unwrap_err(), UPGRADE);
+        }
+    }
+
+    #[test]
+    fn checks_sign_in_only_after_failure_and_only_when_supported() {
+        for (version, error) in [("1.5.27", UNAVAILABLE), ("1.5.28", LOGIN)] {
+            let result = query(50, |args| match args {
+                ["--version"] => Some(version.as_bytes().to_vec()),
+                ["usage", "--output-format", "json"] => None,
+                ["login", "--status"] if version == "1.5.28" => None,
+                _ => panic!("unexpected CLI command"),
+            });
+            assert_eq!(result.unwrap_err(), error);
         }
     }
 
@@ -161,7 +210,7 @@ mod tests {
     #[test]
     fn exhausted_is_distinct_from_unavailable() {
         let r = reading(report(json!([
-            {"id":"gemini:weekly","reset_time":"1970-01-01T00:00:00Z"}
+            {"id":"gemini:weekly","remaining_fraction":0,"reset_time":"1970-01-01T00:00:00Z"}
         ])))
         .unwrap();
         assert_eq!(r.outer.remaining, 0.);
@@ -170,6 +219,21 @@ mod tests {
         assert_eq!(r.outer.label, "每周");
         assert!(reading(report(json!([{"id":"gemini-5h","disabled":true}]))).is_none());
         assert!(reading(report(json!([{"id":"3p-5h"}]))).is_none());
+        assert!(reading(report(json!([{"id":"gemini-5h","remaining_amount":42}]))).is_none());
+        assert!(reading(report(json!([{"id":"gemini-5h"}]))).is_none());
+    }
+
+    #[test]
+    fn informational_groups_coexist_with_metered_plans() {
+        let mut data = report(json!([{"id":"gemini:weekly","remaining_fraction":1.0}]));
+        data["command"]["data"]["groups"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"Enterprise"}));
+        let got = reading(data).unwrap();
+        assert_eq!(got.outer.label, "每周");
+        assert_eq!(got.outer.remaining, 100.);
+        assert!(got.inner.is_none());
     }
 
     #[test]

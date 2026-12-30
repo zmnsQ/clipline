@@ -167,10 +167,24 @@ pub struct Library {
     pub auto_perch_sleep: bool,
     #[serde(default)]
     pub pet_quotas: [bool; 4],
+    #[serde(default = "default_quota_minutes")]
+    pub quota_minutes: [u8; 4],
     #[serde(default)]
     pub pet_metrics: [bool; 3],
+    #[serde(default)]
+    pub media_enabled: bool,
+    #[serde(default)]
+    pub media_light: bool,
+    #[serde(default)]
+    pub first_launch: bool,
+    #[serde(default)]
+    pub reminders: crate::wellness::Preferences,
+    #[serde(default)]
+    pub media_style: crate::media::Style,
     #[serde(default = "default_metric_opacity")]
     pub metric_opacity: u8,
+    #[serde(default = "default_pomodoro_minutes")]
+    pub pomodoro_minutes: [u8; 3],
     #[serde(default)]
     pub quota_numbers: bool,
     #[serde(default = "show_all_periods")]
@@ -189,6 +203,14 @@ pub struct Library {
     pub pet_on_top: bool,
     #[serde(default = "default_rope_percent")]
     pub rope_percent: u16,
+    // Both the desktop and the board use this scale during a drag. An
+    // unrelated clipboard write must not save a half-finished adjustment.
+    #[serde(skip)]
+    pub rope_preview: Option<u16>,
+    #[serde(default = "default_rail_opacity")]
+    pub rail_opacity_percent: u8,
+    #[serde(skip)]
+    pub rail_opacity_preview: Option<u8>,
     pub list: bool,
     pub on_top: bool,
     pub sort: u8,
@@ -210,8 +232,17 @@ fn show_all_periods() -> [[bool; 2]; 4] {
 fn show_all_metrics() -> [bool; 4] {
     [true; 4]
 }
+fn default_pomodoro_minutes() -> [u8; 3] {
+    [25, 5, 15]
+}
+fn default_quota_minutes() -> [u8; 4] {
+    [5; 4]
+}
 fn default_metric_opacity() -> u8 {
     100
+}
+fn default_rail_opacity() -> u8 {
+    Library::RAIL_OPACITY_DEFAULT
 }
 fn default_rope_percent() -> u16 {
     100
@@ -233,8 +264,15 @@ impl Default for Library {
             auto_perch_play: true,
             auto_perch_sleep: true,
             pet_quotas: [false; 4],
+            quota_minutes: default_quota_minutes(),
             pet_metrics: [false; 3],
+            media_enabled: false,
+            media_light: false,
+            first_launch: false,
+            reminders: Default::default(),
+            media_style: Default::default(),
             metric_opacity: default_metric_opacity(),
+            pomodoro_minutes: default_pomodoro_minutes(),
             quota_numbers: false,
             quota_visible: show_all_periods(),
             metric_numbers: show_all_metrics(),
@@ -244,6 +282,9 @@ impl Default for Library {
             desktop_on_top: false,
             pet_on_top: false,
             rope_percent: default_rope_percent(),
+            rope_preview: None,
+            rail_opacity_percent: default_rail_opacity(),
+            rail_opacity_preview: None,
             on_top: false,
             sort: 0,
             next_id: 1,
@@ -267,8 +308,22 @@ impl Library {
     pub const ROPE_MIN: u16 = 70;
     pub const ROPE_MAX: u16 = 140;
 
+    pub const RAIL_OPACITY_MIN: u8 = 10;
+    pub const RAIL_OPACITY_DEFAULT: u8 = 30;
+
+    pub fn rail_opacity(&self) -> f32 {
+        f32::from(
+            self.rail_opacity_preview
+                .unwrap_or(self.rail_opacity_percent)
+                .clamp(Self::RAIL_OPACITY_MIN, 100),
+        ) / 100.
+    }
+
     pub fn rope_scale(&self) -> f32 {
-        self.rope_percent.clamp(Self::ROPE_MIN, Self::ROPE_MAX) as f32 / 100.
+        self.rope_preview
+            .unwrap_or(self.rope_percent)
+            .clamp(Self::ROPE_MIN, Self::ROPE_MAX) as f32
+            / 100.
     }
 
     pub fn find(&self, id: u64) -> Option<&Item> {
@@ -385,7 +440,10 @@ impl Store {
         let index = root.join("history.json");
         let data = match fs::read(&index) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Library::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Library {
+                first_launch: true,
+                ..Default::default()
+            },
             Err(e) => return Err(e),
         };
         let mut store = Self {
@@ -765,10 +823,17 @@ mod tests {
             "auto_perch_play",
             "auto_perch_sleep",
             "pet_quotas",
+            "quota_minutes",
             "quota_alerts",
             "public_resets",
             "pet_metrics",
+            "media_enabled",
+            "media_light",
+            "reminders",
+            "first_launch",
+            "media_style",
             "metric_opacity",
+            "pomodoro_minutes",
             "quota_numbers",
             "metric_numbers",
             "quota_visible",
@@ -780,8 +845,13 @@ mod tests {
         let mut db = Store::open(temp.path().to_owned()).unwrap();
         assert!(db.data.auto_perch_play && db.data.auto_perch_sleep);
         assert_eq!(db.data.pet_quotas, [false; 4]);
+        assert_eq!(db.data.quota_minutes, [5; 4]);
         assert_eq!(db.data.pet_metrics, [false; 3]);
+        assert!(!db.data.media_enabled && !db.data.media_light && !db.data.first_launch);
+        assert_eq!(db.data.reminders.enabled, [false; 6]);
+        assert_eq!(db.data.media_style, crate::media::Style::Bars);
         assert_eq!(db.data.metric_opacity, 100);
+        assert_eq!(db.data.pomodoro_minutes, [25, 5, 15]);
         assert!(!db.data.quota_numbers);
         assert_eq!(db.data.quota_visible, [[true; 2]; 4]);
         assert_eq!(db.data.metric_numbers, [true; 4]);
@@ -790,11 +860,17 @@ mod tests {
             s.auto_perch_play = false;
             s.public_resets = true;
             s.pet_metrics = [true, false, true];
+            s.media_enabled = true;
+            s.media_light = true;
+            s.reminders.enabled[1] = true;
+            s.media_style = crate::media::Style::Wave;
             s.metric_opacity = 57;
+            s.pomodoro_minutes = [45, 10, 20];
             s.quota_numbers = true;
             s.quota_visible[1][0] = false;
             s.metric_numbers = [false, true, false, false];
             s.quota_alerts = false;
+            s.quota_minutes = [5, 10, 15, 30];
             s.pet_quotas = [true, false, true, false]
         })
         .unwrap();
@@ -803,13 +879,17 @@ mod tests {
         assert!(!data.auto_perch_play && data.auto_perch_sleep);
         assert!(data.public_resets && !data.quota_alerts);
         assert_eq!(data.pet_metrics, [true, false, true]);
+        assert!(data.media_enabled && data.media_light && data.reminders.enabled[1]);
+        assert_eq!(data.media_style, crate::media::Style::Wave);
         assert!(data.quota_numbers);
         assert_eq!(data.quota_visible[1], [false, true]);
         assert_eq!(data.quota_visible[0], [true, true]);
         assert_eq!(data.metric_numbers, [false, true, false, false]);
         assert_eq!(data.sample_metrics(), [true, false, false]);
         assert_eq!(data.metric_opacity, 57);
+        assert_eq!(data.pomodoro_minutes, [45, 10, 20]);
         assert_eq!(data.pet_quotas, [true, false, true, false]);
+        assert_eq!(data.quota_minutes, [5, 10, 15, 30]);
     }
 
     #[test]
@@ -852,6 +932,40 @@ mod tests {
         assert_eq!(data.rope_scale(), 0.70);
         data.rope_percent = u16::MAX;
         assert_eq!(data.rope_scale(), 1.40);
+    }
+
+    #[test]
+    fn rail_opacity_preserves_old_defaults_and_ignores_temporary_drag_values() {
+        let mut legacy = serde_json::to_value(Library::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("rail_opacity_percent");
+        let mut data: Library = serde_json::from_value(legacy).unwrap();
+        assert_eq!(data.rail_opacity(), 0.3);
+        data.rail_opacity_percent = 65;
+        data.rail_opacity_preview = Some(0);
+        assert_eq!(data.rail_opacity(), 0.1);
+        let raw = serde_json::to_value(&data).unwrap();
+        assert!(raw.get("rail_opacity_preview").is_none());
+        let mut saved: Library = serde_json::from_value(raw).unwrap();
+        assert_eq!(saved.rail_opacity(), 0.65);
+        saved.rail_opacity_percent = 255;
+        assert_eq!(saved.rail_opacity(), 1.);
+    }
+
+    #[test]
+    fn unrelated_commits_keep_the_live_scale_out_of_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().to_owned()).unwrap();
+        db.data.rope_preview = Some(135);
+        db.change(|data| data.monitoring = false).unwrap();
+        assert_eq!(db.data.rope_scale(), 1.35);
+        let index = fs::read(dir.path().join("history.json")).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&index).unwrap();
+        assert!(raw.get("rope_preview").is_none());
+        let saved: Library = serde_json::from_slice(&index).unwrap();
+        assert_eq!(saved.rope_scale(), 1.);
     }
 
     #[test]

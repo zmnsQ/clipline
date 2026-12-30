@@ -59,7 +59,7 @@ impl Action {
             Self::Capture => "截图",
             Self::Summon => "唤起绳子",
             Self::Monitor => "监听剪贴板",
-            Self::Desktop => "桌面模式",
+            Self::Desktop => "桌宠与晾衣绳",
             Self::PinLibrary => "主窗口置顶",
             Self::Quit => "退出晾剪",
         }

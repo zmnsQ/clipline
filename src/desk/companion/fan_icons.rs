@@ -2,7 +2,7 @@
 //! a button, so the same artwork stays crisp at desktop and Retina scales.
 use super::*;
 
-pub(super) fn draw(p: &Painter, glyph: &str, c: Pos2, scale: f32, hot: f32, press: f32) {
+pub(crate) fn draw(p: &Painter, glyph: &str, c: Pos2, scale: f32, hot: f32, press: f32) {
     let at = |x, y| c + vec2(x, y) * scale;
     let block = |x, y, w, h, rounding, color| {
         p.rect_filled(

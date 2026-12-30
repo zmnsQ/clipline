@@ -328,7 +328,7 @@ mod tests {
             feed(&mut q, 0, t, val(n));
             assert!(q.take_alert(t).is_none());
         }
-        q.tick(&Context::default(), [false; 4], true, true);
+        q.tick(&Context::default(), [false; 4], [5; 4], true, true);
         feed(&mut q, 0, 300, val(1.));
         assert!(q.take_alert(300).is_none());
     }

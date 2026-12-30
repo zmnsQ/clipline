@@ -10,6 +10,7 @@ use egui::*;
 mod carry;
 mod companion;
 pub(crate) use companion::rounded_hits;
+pub(crate) use companion::welcome_icon;
 mod idle;
 mod incoming;
 mod layers;
@@ -79,9 +80,15 @@ pub(super) struct Desk {
     picker: bool,
     perch_options: bool,
     system_options: bool,
+    media_options: bool,
+    pub(super) playback: crate::media::Playback,
+    pub(super) wellness: crate::wellness::Wellness,
+    media_space: bool,
     system_arc: bool,
     number_rows: bool,
-    metric_preview: Option<u8>,
+    // The desktop and library can both have their system panel open.
+    // Only the surface that started a gesture may end it.
+    metric_preview: Option<(bool, u8)>,
     sampler: metrics::Sampler,
     usage: metrics::Sample,
     last_scroll: f64,
@@ -109,6 +116,12 @@ fn set_level(ctx: &Context, level: WindowLevel) {
 }
 
 impl Desk {
+    fn metric_opacity(&self, data: &Library) -> u8 {
+        self.metric_preview
+            .map_or(data.metric_opacity, |(_, value)| value)
+            .clamp(15, 100)
+    }
+
     pub(super) fn after_capture(&mut self) {
         // Native capture may unmap and remap the root. Window managers can
         // discard both its z-order and its geometry when it returns.
@@ -143,12 +156,16 @@ impl Desk {
             108.
         };
         let top = companion::headroom(self.system_arc);
-        let bottom = if self.number_rows { 172. } else { 126. };
+        let bottom = self.bottom_margin();
         let margin = side.min(size.x / 2.);
         pos2(
             p.x.clamp(margin, size.x - margin),
             p.y.clamp(top.min(size.y - bottom), size.y - bottom),
         )
+    }
+    fn bottom_margin(&self) -> f32 {
+        let base = if self.number_rows { 172. } else { 126. };
+        base + if self.media_space { 52. } else { 0. }
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
@@ -157,7 +174,7 @@ impl Desk {
                 work.height() - 1.
             } else {
                 let home = self.allow_room(work.size(), home_position(work.size(), pet));
-                (self.life.travel_bottom(home) + if self.number_rows { 172. } else { 142. })
+                (self.life.travel_bottom(home) + self.bottom_margin().max(142.))
                     .max(if self.picker { 316. } else { 0. })
                     .ceil()
                     .max(if self.visits.falling() {
@@ -206,12 +223,16 @@ impl Desk {
                 .iter()
                 .zip(data.quota_visible)
                 .any(|(on, rows)| *on && rows.contains(&true));
-        if self.number_rows != numbers {
+        // Reserve one row when the user opts into both indicators. The pet
+        // stays anchored while tracks change or playback is paused.
+        let media_space = active && data.media_enabled && data.pet_quotas.contains(&true);
+        if self.number_rows != numbers || self.media_space != media_space {
             self.number_rows = numbers;
+            self.media_space = media_space;
             self.check_at = 0.;
         }
         if !active || !self.picker || !self.system_options {
-            self.metric_preview = None;
+            self.media_options = false;
         }
         let arc = active && data.sample_metrics().contains(&true);
         if self.system_arc != arc {
@@ -390,6 +411,34 @@ impl Desk {
 }
 
 impl App {
+    // A dialog can be closed from the keyboard or by the window manager in
+    // the middle of a drag. Discard an unfinished gesture on that surface.
+    pub(super) fn trim_previews(&mut self, library_open: bool) {
+        let dialog = self.tools.dialog.as_ref().filter(|_| library_open);
+        if !matches!(dialog, Some(Dialog::PetSettings(7))) {
+            self.store.data.rope_preview = None;
+            self.store.data.rail_opacity_preview = None;
+        }
+        let desk = &mut self.desk;
+        if !self.store.data.immersive && !matches!(dialog, Some(Dialog::PetSettings(3))) {
+            desk.sampler = metrics::Sampler::default();
+            desk.usage = metrics::Sample::default();
+        }
+        if let Some((desktop, _)) = desk.metric_preview {
+            let visible = if desktop {
+                self.store.data.immersive
+                    && desk.picker
+                    && desk.system_options
+                    && !desk.media_options
+            } else {
+                matches!(dialog, Some(Dialog::PetSettings(3)))
+            };
+            if !visible {
+                desk.metric_preview = None;
+            }
+        }
+    }
+
     pub(super) fn switch_mode(&mut self, ctx: &Context, active: bool) {
         if self.editing_desktop() && !active {
             self.error("请先完成桌面上的编辑");
@@ -412,8 +461,13 @@ impl App {
     pub(super) fn desktop_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let data = &self.store.data;
         self.desk.usage = self.desk.sampler.sample(ctx, data.sample_metrics());
-        self.quotas
-            .tick(ctx, data.pet_quotas, data.public_resets, data.quota_alerts);
+        self.quotas.tick(
+            ctx,
+            data.pet_quotas,
+            data.quota_minutes,
+            data.public_resets,
+            data.quota_alerts,
+        );
         let editing = self.desk.editing;
         if !editing
             && self
@@ -595,8 +649,13 @@ impl App {
             desk.catch(&ctx, self.clock);
         }
         let pet_pos = self.rope_pet(&ctx, frame, pet_pos, hovering, &slots, w);
-        let pinned = self.store.data.desktop_on_top && !self.desk.folded;
-        let rail_opacity = (1. - fold) * self.desk.idle.opacity(&ctx, pinned);
+        // At 100% there is no need to arm a timer or watch for approaches.
+        let fade_on_idle = self.store.data.desktop_on_top
+            && !self.desk.folded
+            && self.store.data.rail_opacity() < 1.;
+        let previewing_opacity = self.store.data.rail_opacity_preview.is_some();
+        let rail_opacity =
+            (1. - fold) * self.desk.idle.opacity(&ctx, fade_on_idle, &self.store.data);
         if fold < 1. {
             let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
             let over_pet = !self.desk.separate
@@ -678,7 +737,7 @@ impl App {
                 // Account for those layers when dimming a pinned line so the
                 // photograph stays as see-through as the surrounding cards.
                 let layers = if item.kind.image() { 2.45 } else { 1.05 };
-                let alpha = if pinned {
+                let alpha = if fade_on_idle || previewing_opacity {
                     rail_opacity / (1. + layers * (1. - rail_opacity))
                 } else {
                     rail_opacity
@@ -804,7 +863,7 @@ impl App {
         let near = self.desk.watch.track_line(
             &ctx,
             work,
-            if pinned { &hits } else { &[] },
+            if fade_on_idle { &hits } else { &[] },
             animate && !self.store.data.pet_still && self.desk.grab.is_none(),
         );
         if let Some(op) = op {
@@ -842,7 +901,7 @@ impl App {
             || self.desk.using_line(&ctx);
         self.desk
             .idle
-            .update(&ctx, pinned, busy, content, self.desk.page);
+            .update(&ctx, fade_on_idle, busy, content, self.desk.page);
         hits
     }
 }

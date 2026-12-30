@@ -40,7 +40,7 @@ impl Action {
             Self::Sticky => "新建便利贴",
             Self::Search => "搜索",
             Self::New => "添加内容",
-            Self::Desktop => "切换桌面模式",
+            Self::Desktop => "切换桌宠与晾衣绳",
         }
     }
 

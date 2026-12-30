@@ -4,6 +4,7 @@ use super::*;
 #[path = "fan_icons.rs"]
 mod icons;
 pub(super) use icons::Badge;
+pub(crate) use icons::draw as welcome_icon;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(super) enum Control {

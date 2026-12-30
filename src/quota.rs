@@ -13,8 +13,8 @@ mod alerts;
 pub(crate) use alerts::{Alert, AlertKind};
 mod cli;
 mod codex;
+mod grok;
 mod public;
-mod quosparr;
 pub(crate) mod statusline;
 mod view;
 use cli::{run_cli, run_codex};
@@ -32,6 +32,15 @@ const ALL: [Provider; 4] = [
     Provider::Claude,
     Provider::Grok,
 ];
+const INTERVALS: [u8; 4] = [5, 10, 15, 30];
+fn minutes(value: u8) -> u8 {
+    if INTERVALS.contains(&value) {
+        value
+    } else {
+        INTERVALS[0]
+    }
+}
+#[cfg(test)]
 const REFRESH: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
@@ -159,17 +168,33 @@ impl Limits {
     }
 }
 
-fn read(home: &Path, provider: Provider, stamp: u64) -> Option<Limits> {
-    if let Some(cached) = quosparr::read(home, provider, stamp).and_then(|r| r.current(stamp)) {
-        return Some(cached);
-    }
-    match provider {
-        Provider::Codex => codex::read(stamp),
-        Provider::Antigravity => agy::read(stamp),
+#[derive(Default)]
+struct Snapshot {
+    reading: Option<Limits>,
+    account: codex::Account,
+    issue: Option<&'static str>,
+}
+
+fn read(home: &Path, provider: Provider, stamp: u64) -> Snapshot {
+    let mut result = Snapshot::default();
+    let reading = match provider {
+        Provider::Codex => {
+            let (reading, account) = codex::read(home, stamp);
+            result.account = account;
+            reading
+        }
+        Provider::Antigravity => match agy::read(stamp) {
+            Ok(value) => Some(value),
+            Err(hint) => {
+                result.issue = Some(hint);
+                None
+            }
+        },
         Provider::Claude => statusline::read(home, stamp),
-        Provider::Grok => None,
-    }
-    .and_then(|r| r.current(stamp))
+        Provider::Grok => grok::read(home, stamp),
+    };
+    result.reading = reading.and_then(|r| r.current(stamp));
+    result
 }
 
 #[derive(Default)]
@@ -177,11 +202,30 @@ struct Meter {
     alerts: alerts::Monitor,
     feed: Option<public::Feed>,
     reading: Option<Limits>,
-    pending: Option<mpsc::Receiver<Option<Limits>>>,
+    pending: Option<mpsc::Receiver<Snapshot>>,
+    account: codex::Account,
+    issue: Option<&'static str>,
     next: Option<Instant>,
+    interval: u8,
 }
 
 impl Meter {
+    fn period(&self) -> Duration {
+        Duration::from_secs(60 * u64::from(minutes(self.interval)))
+    }
+
+    fn set_interval(&mut self, chosen: u8) {
+        let before = self.period();
+        self.interval = minutes(chosen);
+        let after = self.period();
+        if before != after {
+            self.next = self
+                .next
+                .and_then(|next| next.checked_sub(before))
+                .map(|last| last + after);
+        }
+    }
+
     // The first tick at an expiry immediately retires just that window
     // and reserves a fresh query. Further ticks follow the normal interval.
     fn defer_refresh(&mut self, instant: Instant, stamp: u64) -> Option<Duration> {
@@ -196,18 +240,28 @@ impl Meter {
                 .reading
                 .as_ref()
                 .and_then(Limits::next_reset)
-                .map_or(REFRESH, |t| Duration::from_secs(t.saturating_sub(stamp)));
+                .map_or(self.period(), |t| {
+                    Duration::from_secs(t.saturating_sub(stamp))
+                });
             return Some((next - instant).min(reset));
         }
-        self.next = Some(instant + REFRESH);
+        self.next = Some(instant + self.period());
         None
     }
 
     fn update(&mut self, ctx: &Context, provider: Provider, instant: Instant, stamp: u64) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(value) => self.reading = value,
-                Err(mpsc::TryRecvError::Disconnected) => self.reading = None,
+                Ok(value) => {
+                    self.reading = value.reading;
+                    self.account = value.account;
+                    self.issue = value.issue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.reading = None;
+                    self.account = Default::default();
+                    self.issue = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
             self.pending = None;
@@ -223,7 +277,8 @@ impl Meter {
             .name("clipline-quota".into())
             .spawn(move || {
                 let result = directories::BaseDirs::new()
-                    .and_then(|dirs| read(dirs.home_dir(), provider, stamp));
+                    .map(|dirs| read(dirs.home_dir(), provider, stamp))
+                    .unwrap_or_default();
                 if tx.send(result).is_ok() {
                     wake.request_repaint_of(ViewportId::ROOT);
                 }
@@ -232,7 +287,7 @@ impl Meter {
         {
             self.pending = Some(rx);
         }
-        ctx.request_repaint_after(REFRESH);
+        ctx.request_repaint_after(self.period());
     }
 }
 
@@ -241,6 +296,7 @@ pub(crate) struct Quotas {
     meters: [Meter; 4],
     last_alert: Option<u64>,
     pub(crate) panel: bool,
+    details: codex::Details,
 }
 
 impl Quotas {
@@ -248,9 +304,13 @@ impl Quotas {
         &mut self,
         ctx: &Context,
         enabled: [bool; 4],
+        intervals: [u8; 4],
         public_resets: bool,
         reminders: bool,
     ) {
+        if !enabled[0] {
+            self.details = Default::default();
+        }
         if !enabled.contains(&true) {
             self.meters = Default::default();
             self.last_alert = None;
@@ -260,6 +320,7 @@ impl Quotas {
         let stamp = now();
         for (index, meter) in self.meters.iter_mut().enumerate() {
             if enabled[index] {
+                meter.set_interval(intervals[index]);
                 let provider = ALL[index];
                 if public_resets && matches!(provider, Provider::Codex | Provider::Antigravity) {
                     if meter
@@ -300,13 +361,36 @@ mod tests {
             updated: None,
             label: String::new(),
         }));
-        quotas.tick(&Context::default(), [false; 4], true, true);
+        quotas.tick(&Context::default(), [false; 4], [5; 4], true, true);
         assert!(
             quotas
                 .meters
                 .iter()
                 .all(|m| m.reading.is_none() && m.pending.is_none() && m.next.is_none())
         );
+    }
+
+    #[test]
+    fn refresh_periods_are_independent_and_relative_to_the_last_read() {
+        let now = Instant::now();
+        let mut meters: [Meter; 4] = Default::default();
+        for (meter, mins) in meters.iter_mut().zip(INTERVALS) {
+            meter.set_interval(mins);
+            assert!(meter.defer_refresh(now, 100).is_none());
+            assert_eq!(
+                meter.next,
+                Some(now + Duration::from_secs(60 * u64::from(mins)))
+            );
+        }
+        meters[1].set_interval(30);
+        assert_eq!(
+            meters[1].defer_refresh(now + REFRESH, 400),
+            Some(REFRESH * 5)
+        );
+        assert!(meters[0].defer_refresh(now + REFRESH, 400).is_none());
+        meters[3].set_interval(0);
+        assert!(meters[3].defer_refresh(now + REFRESH, 400).is_none());
+        assert_eq!(meters[2].next, Some(now + REFRESH * 3));
     }
 
     #[test]
