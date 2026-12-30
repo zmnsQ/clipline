@@ -161,24 +161,23 @@ impl App {
                     self.desk.catch(ctx, self.clock);
                 }
             }
+            let locked = self.desk.editing && !self.tools.previewing();
             let mut hits = Vec::new();
             CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    if self.desk.editing {
+                    if locked {
                         ui.disable();
                         ui.set_opacity(1.);
                     }
                     self.companion(ui, frame, pet, hovering || drag, target, &mut hits);
                 });
-            if self.desk.editing {
+            if locked {
                 hits.clear();
             }
             // A newly mapped transparent viewport must not own the editor's
             // or summoned line's keys, even if the WM ignored with_active(false).
-            if (self.desk.editing || self.desk.summon == summon::Summon::Opening)
-                && ctx.input(|i| i.focused)
-            {
+            if (locked || self.desk.summon == summon::Summon::Opening) && ctx.input(|i| i.focused) {
                 ctx.send_viewport_cmd_to(ViewportId::ROOT, View::Focus);
             }
             self.desk

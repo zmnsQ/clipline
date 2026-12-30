@@ -17,6 +17,12 @@ use transitions::{Frame, Opening, Transitions, feedback};
 const CANVAS: Color = Color::from_rgb(241, 246, 252);
 const SHEET_RADIUS: u8 = 19;
 
+// Preserve drawing space when an editor is tucked under a card. The same
+// inset determines the initial fit and the limit for panning a zoomed image.
+fn canvas_margin(view: Rect) -> f32 {
+    (view.height() * 0.07).clamp(12., 24.)
+}
+
 const BLUE: Color = Color::from_rgb(57, 120, 246);
 const INK: Color = Color::from_rgb(34, 48, 71);
 const GRAY: Color = Color::from_rgb(89, 106, 129);
@@ -419,6 +425,9 @@ impl Editor {
                 .order(egui::Order::Middle)
                 .fixed_pos(bounds.min)
                 .default_size(bounds.size())
+                // The card placement already accounts for screen edges. An
+                // old area size must not move this sheet on its first frame.
+                .constrain(false)
                 .fade_in(false);
             ctx.memory_mut(|memory| memory.set_modal_layer(sheet.layer()));
             sheet
@@ -450,7 +459,7 @@ impl Editor {
     fn panel(&mut self, ui: &mut Ui, full: Rect, floating: bool) -> Option<Action> {
         let ctx = &ui.ctx().clone();
         let view = egui::Rect::from_min_max(full.min + vec2(0., 64.), full.max - vec2(0., 121.));
-        let limits = (view.size() - Vec2::splat(48.)).max(Vec2::splat(1.));
+        let limits = view.shrink(canvas_margin(view)).size().max(Vec2::splat(1.));
         let fit = (limits / self.size())
             .min_elem()
             .min((680. / self.size().max_elem()).clamp(1., 48.))
@@ -523,7 +532,15 @@ impl Editor {
         for y in [t + 64., b - 44.] {
             p.hline(l..=r, y, Stroke::new(1_f32, EDGE));
         }
-        if icon_button(ui, pos2(l + 36., top), "x", "关闭 (Esc)", false, true) {
+        let button = |pos| Rect::from_center_size(pos, Vec2::splat(36.));
+        if icon_button(
+            ui,
+            button(pos2(l + 36., top)),
+            "x",
+            "关闭 (Esc)",
+            false,
+            true,
+        ) {
             *req = R::Close;
         }
         text(&p, pos2(l + 98., top), "图片标注", 17., INK);
@@ -531,12 +548,11 @@ impl Editor {
             let size = format!("{} × {}", self.image.width(), self.image.height());
             let label = p.layout_no_wrap(size, FontId::proportional(12.), GRAY);
             let at = pos2(l + 158., top - label.size().y / 2.);
-            p.rect_filled(
-                Rect::from_min_size(at, label.size()).expand2(vec2(10., 5.)),
-                8.,
-                Color::from_rgb(243, 247, 252),
-            );
-            p.galley(at, label, GRAY);
+            let badge = Rect::from_min_size(at, label.size()).expand2(vec2(10., 5.));
+            if badge.right() < r - 300. {
+                p.rect_filled(badge, 8., Color::from_rgb(243, 247, 252));
+                p.galley(at, label, GRAY);
+            }
         }
         if action_button(ui, pos2(r - 64., top), "check", "保存", true) {
             *req = R::Save;
@@ -550,13 +566,18 @@ impl Editor {
 
         let y = b - 93. + 10. * (1. - frame.entrance);
         let anchor = pos2(center, y);
-        let tray = Rect::from_center_size(anchor, vec2(648., 56.));
+        // Keep the tools in a single row on compact card editors. Tighten
+        // spacing and hit regions together, keeping the icons at full size.
+        let width = (rect.width() - 24.).clamp(1., 648.);
+        let tray = Rect::from_center_size(anchor, vec2(width, 56.));
         shadow(&p, tray, 16, [0, 5], 20, 23);
         p.rect_filled(tray, 16., Color::WHITE);
         p.rect_stroke(tray, 16., Stroke::new(1_f32, EDGE), StrokeKind::Inside);
-        let left = tray.left();
-        let selected_at = pos2(left + 28. + frame.tool_index * 42., y);
-        let active = Rect::from_center_size(selected_at, Vec2::splat(37.));
+        let spacing = width / 648.;
+        let x = |offset| tray.left() + offset * spacing;
+        let tool_at = |i: f32| pos2(x(28. + i * 42.), y);
+        let tool_size = (42. * spacing - 1.).min(36.);
+        let active = Rect::from_center_size(tool_at(frame.tool_index), Vec2::splat(tool_size + 1.));
         p.rect_filled(active, 10., ICE);
         p.rect_stroke(
             active,
@@ -565,12 +586,12 @@ impl Editor {
             StrokeKind::Inside,
         );
         for (index, (tool, name, tip, _, _)) in TOOLS.iter().enumerate() {
-            let pos = pos2(left + 28. + index as f32 * 42., y);
-            if icon_button(ui, pos, name, tip, self.tool == *tool, true) {
+            let hit = Rect::from_center_size(tool_at(index as f32), Vec2::splat(tool_size));
+            if icon_button(ui, hit, name, tip, self.tool == *tool, true) {
                 *req = R::Select(*tool);
             }
         }
-        p.vline(left + 312., (y - 11.)..=(y + 11.), Stroke::new(1_f32, EDGE));
+        p.vline(x(312.), (y - 11.)..=(y + 11.), Stroke::new(1_f32, EDGE));
         let crop = hover(
             ui.ctx(),
             egui::Id::new("editor-crop-mode"),
@@ -586,12 +607,22 @@ impl Editor {
                     format!("{w} × {h}")
                 },
             );
-            text(&p, pos2(left + 383., y), &dimensions, 13., GRAY);
-            if action_button(ui, pos2(left + 487., y), "x", "取消", false) {
+            let apply = x(583.);
+            let cancel = apply - (96. * spacing).max(88.);
+            let label_width = cancel - 41. - x(312.);
+            let size = if label_width < 105. { 12. } else { 13. };
+            let label = crate::art::short(
+                &p,
+                &dimensions,
+                FontId::proportional(size),
+                label_width - 8.,
+            );
+            text(&p, pos2(x(312.) + label_width * 0.5, y), &label, size, GRAY);
+            if action_button(ui, pos2(cancel, y), "x", "取消", false) {
                 *req = R::Select(Pen);
             }
             ui.add_enabled_ui(ready, |ui| {
-                if action_button(ui, pos2(left + 583., y), "check", "裁剪", true) {
+                if action_button(ui, pos2(apply, y), "check", "裁剪", true) {
                     *req = R::Apply;
                 }
             });
@@ -600,8 +631,8 @@ impl Editor {
             let enabled = self.tool != Mosaic;
             let saturation = hover(ui.ctx(), egui::Id::new("editor-palette"), enabled);
             for (i, color) in COLORS.iter().copied().enumerate() {
-                let pos = pos2(left + 338. + i as f32 * 28., y);
-                let hit = Rect::from_center_size(pos, vec2(27., 29.));
+                let pos = pos2(x(338. + i as f32 * 28.), y);
+                let hit = Rect::from_center_size(pos, vec2(28. * spacing - 1., 29.));
                 let response = ui.interact(hit, egui::Id::new(("editor-color", i)), Sense::click());
                 if enabled && response.clicked() {
                     self.color = color;
@@ -616,7 +647,7 @@ impl Editor {
                     response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 }
                 let pos = pos + vec2(0., -1.8 * over + 1.5 * press);
-                let radius = 9. + 0.9 * over - 1.5 * press;
+                let radius = 9. * spacing + 0.9 * over - 1.5 * press;
                 p.circle_filled(pos, radius, color.gamma_multiply(0.38 + 0.62 * saturation));
                 p.circle_stroke(pos, radius, Stroke::new(1_f32, Color::from_black_alpha(26)));
                 if selected > 0. {
@@ -627,10 +658,10 @@ impl Editor {
                     );
                 }
             }
-            p.vline(left + 532., (y - 11.)..=(y + 11.), Stroke::new(1_f32, EDGE));
+            p.vline(x(532.), (y - 11.)..=(y + 11.), Stroke::new(1_f32, EDGE));
             for i in 0..3 {
-                let pos = pos2(left + 560. + i as f32 * 31., y);
-                let bg = Rect::from_center_size(pos, vec2(28., 30.));
+                let pos = pos2(x(560. + i as f32 * 31.), y);
+                let bg = Rect::from_center_size(pos, vec2((31. * spacing - 1.).min(28.), 30.));
                 let response = ui
                     .interact(bg, egui::Id::new(("editor-weight", i)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -660,7 +691,7 @@ impl Editor {
             (r - 78., "plus", "放大 (+)", R::Zoom(1), true),
             (r - 34., "maximize", "适应窗口 (0)", R::Zoom(0), true),
         ] {
-            if icon_button(ui, pos2(x, bottom), name, tip, false, enabled) {
+            if icon_button(ui, button(pos2(x, bottom)), name, tip, false, enabled) {
                 *req = request;
             }
         }
@@ -700,8 +731,9 @@ impl Editor {
         let scale = frame.scale;
         let size = self.size();
         // Keep pan in source coordinates while the zoom factor is changing.
-        let max_pan =
-            ((size * scale - view.size()) * 0.5 + Vec2::splat(24.)).max(Vec2::ZERO) / scale;
+        let max_pan = ((size * scale - view.size()) * 0.5 + Vec2::splat(canvas_margin(view)))
+            .max(Vec2::ZERO)
+            / scale;
         self.pan = self.pan.clamp(-max_pan, max_pan);
         let rect = Rect::from_center_size(view.center() + self.pan * scale, size * scale);
         let (rect, clip) = if let Some(opening) = &self.opening {
@@ -971,13 +1003,13 @@ fn text(p: &Painter, at: Pos2, s: &str, size: f32, color: Color) {
 
 fn icon_button(
     ui: &mut Ui,
-    at: Pos2,
+    rect: Rect,
     name: &str,
     tip: &str,
     selected: bool,
     enabled: bool,
 ) -> bool {
-    let rect = Rect::from_center_size(at, Vec2::splat(36.));
+    let at = rect.center();
     let resp = ui.interact(
         rect,
         egui::Id::new(("editor", name)),
@@ -1081,13 +1113,10 @@ fn action_button(ui: &mut Ui, at: Pos2, name: &str, title: &str, primary: bool) 
 }
 
 fn confirm_dialog(ctx: &Context, reveal: f32, desktop: Option<Rect>) -> Request {
-    let offset = desktop.map_or(Vec2::ZERO, |r| r.center() - ctx.screen_rect().center());
     let id = egui::Id::new("editor-discard");
     let area = egui::Modal::default_area(id)
-        .anchor(
-            Align2::CENTER_CENTER,
-            offset + vec2(0., 10. * (1. - reveal)),
-        )
+        .constrain_to(desktop.unwrap_or_else(|| ctx.screen_rect()))
+        .anchor(Align2::CENTER_CENTER, vec2(0., 10. * (1. - reveal)))
         .fade_in(false);
     let shade = Color::from_rgba_unmultiplied(18, 37, 65, (88. * reveal) as u8);
     let modal = egui::Modal::new(id)

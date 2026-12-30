@@ -11,6 +11,8 @@ pub(super) struct Tools {
     pub editor_kind: Kind,
     pub toast: Option<notice::Toast>,
     pub bounds: Option<Rect>,
+    // Source paper in viewport points. Each surface keeps its own geometry.
+    pub card: Option<(u64, Rect)>,
 }
 
 impl Default for Tools {
@@ -23,6 +25,7 @@ impl Default for Tools {
             editor_kind: Kind::Shot,
             toast: None,
             bounds: None,
+            card: None,
         }
     }
 }
@@ -33,7 +36,39 @@ impl Tools {
             item,
             desktop: self.desktop,
             button,
+            origin: if button.is_none() {
+                self.origin()
+            } else {
+                None
+            },
         }
+    }
+
+    pub fn origin(&self) -> Option<Rect> {
+        self.card.map(|(_, rect)| rect)
+    }
+
+    pub fn previewing(&self) -> bool {
+        self.card.is_some() && matches!(self.dialog, Some(Dialog::Detail(_)))
+    }
+
+    pub fn paper(&mut self, id: u64, bounds: Rect, action: Option<Operation>) {
+        // Also refresh while the paper swings, the list scrolls, or a delayed
+        // image click matures. Do not move the canvas under an active pen.
+        if bounds.is_positive()
+            && (matches!(action,
+            Some(Operation::Detail(key) | Operation::Delete(key) | Operation::Mark(key,_)) if key == id)
+                || (self.previewing() && self.card.is_some_and(|(key, _)| key == id)))
+        {
+            self.card = Some((id, bounds));
+        }
+    }
+
+    pub fn annotation_bounds(&self, work: Rect) -> Rect {
+        self.origin().map_or_else(
+            || editor_bounds(work),
+            |card| dialogs::Placement::editor(work, card),
+        )
     }
 
     pub fn busy(&self) -> bool {
@@ -187,6 +222,7 @@ impl App {
             self.windows.focus = true;
             &mut self.tools
         };
+        target.card = None;
         target.editor = Some(editor::Editor::new(img, CJK));
         target.editor_kind = Kind::Shot;
     }
@@ -272,6 +308,9 @@ impl App {
             result.is_err(),
         );
         toast.button = source.button;
+        if !source.desktop || self.store.data.immersive {
+            toast.origin = source.origin;
+        }
         tools.toast = Some(toast);
     }
 
@@ -286,7 +325,10 @@ impl App {
         // Worker messages belong on the visible surface even before the
         // library has been opened in this session.
         if self.store.data.immersive && !self.windows.library && self.tools.toast.is_some() {
-            self.windows.desktop.toast = self.tools.toast.take();
+            self.windows.desktop.toast = self.tools.toast.take().map(|mut toast| {
+                toast.origin = None;
+                toast
+            });
         }
         if self.selecting(ctx, frame) {
             self.platform.recording(false);
@@ -492,6 +534,9 @@ impl App {
         }
         if !matches!(&self.tools.dialog, Some(Dialog::Shortcuts(panel)) if panel.recording()) {
             self.platform.recording(false);
+        }
+        if !self.tools.busy() {
+            self.tools.card = None;
         }
         self.notify(ctx, false);
     }

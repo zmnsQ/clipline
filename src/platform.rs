@@ -34,6 +34,8 @@ pub struct CopySource {
     pub item: Option<u64>,
     pub desktop: bool,
     pub button: Option<egui::Id>,
+    /// Card bounds in viewport points, retained even when its detail view closes.
+    pub origin: Option<egui::Rect>,
 }
 
 pub enum Event {

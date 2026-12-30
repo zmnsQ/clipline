@@ -8,6 +8,7 @@ pub(super) struct Toast {
     started: f64,
     error: bool,
     pub button: Option<Id>,
+    pub origin: Option<Rect>,
 }
 
 impl Toast {
@@ -17,7 +18,26 @@ impl Toast {
             started,
             error,
             button: None,
+            origin: None,
         }
+    }
+
+    fn target(&self, ctx: &Context) -> Option<Rect> {
+        self.button.and_then(|id| anchor(ctx, id)).or_else(|| {
+            // Detail controls may be gone by the time a clipboard write
+            // finishes. Point to the card's own action strip, leaving its
+            // buttons and the desktop paging controls below it accessible.
+            let card = self.origin?;
+            let strip = Rect::from_min_max(
+                pos2(card.left(), card.bottom() - card.height() * 0.25),
+                card.max,
+            );
+            let screen = ctx.screen_rect();
+            Some(Rect::from_min_max(
+                screen.clamp(strip.min),
+                screen.clamp(strip.max),
+            ))
+        })
     }
 }
 
@@ -71,10 +91,10 @@ impl App {
         let key = active(ctx);
         let duration = Duration::from_millis(if toast.error { 4200 } else { 1600 });
         let age = Duration::from_secs_f64((self.clock - toast.started).max(0.));
-        let button = toast.button.and_then(|id| anchor(ctx, id));
+        let target = toast.target(ctx);
         let left = duration.saturating_sub(age);
         // When the user pages away, never show success on the replacement card.
-        if left.is_zero() || (toast.button.is_some() && button.is_none() && !toast.error) {
+        if left.is_zero() || (toast.button.is_some() && target.is_none() && !toast.error) {
             ctx.data_mut(|data| data.remove::<(Id, f64)>(key));
             self.tools.toast = None;
             return None;
@@ -98,7 +118,7 @@ impl App {
         let mut p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "toast".into()));
         p.set_opacity(enter * (1. - exit));
         let screen = ctx.screen_rect().shrink(8.);
-        let local = button.is_some();
+        let local = target.is_some();
         let (pad, scale, width) = if local {
             (vec2(45., 15.), 13.5, 320.)
         } else if immersive {
@@ -117,9 +137,9 @@ impl App {
         let bg = if toast.error { RED } else { rgb(0x21344c) };
         let lift = exit - (1. - enter);
         let mut tail = None;
-        let bounds = if let Some(button) = button {
-            let (area, sign) = placement(screen, button, size, lift * 4.);
-            let x = button
+        let bounds = if let Some(target) = target {
+            let (area, sign) = placement(screen, target, size, lift * 4.);
+            let x = target
                 .center()
                 .x
                 .clamp(area.left() + 14., area.right() - 14.);
@@ -210,6 +230,42 @@ mod tests {
     }
 
     #[test]
+    fn closing_detail_keeps_feedback_near_the_card_while_the_strip_shrinks() {
+        let ctx = Context::default();
+        for scale in [0.7, 1., 1.4] {
+            for x in [144., 1110.] {
+                let card = Rect::from_min_size(
+                    pos2(x - 93. * scale, 55. * scale),
+                    vec2(186., 184.) * scale,
+                );
+                let mut toast = Toast::new("已复制到剪贴板", 0., false);
+                toast.origin = Some(card);
+                toast.button = Some(Id::new("dismissed-detail"));
+                let mut previous = None;
+                for height in [900., desk::HEIGHT * scale] {
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440., height));
+                    let input = RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        let strip = toast.target(ctx).unwrap();
+                        let (area, sign) = placement(screen.shrink(8.), strip, vec2(174., 36.), 0.);
+                        assert_eq!(sign, -1.);
+                        assert!(screen.contains_rect(area));
+                        assert!(card.contains(area.center()));
+                        assert!(!area.intersects(strip));
+                        if let Some(before) = previous {
+                            assert_eq!(area, before);
+                        }
+                        previous = Some(area);
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn delayed_copy_tracks_the_live_scaled_button_only_in_its_own_window() {
         let ctx = Context::default();
         let id = Id::new("copy");
@@ -235,7 +291,13 @@ mod tests {
                         );
                         tile.interact(button, id, Sense::click());
                     }
-                    found = anchor(ctx, id);
+                    let mut toast = Toast::new("已复制到剪贴板", 0., false);
+                    toast.button = Some(id);
+                    found = toast.target(ctx);
+                    if viewport_id == ViewportId::ROOT {
+                        toast.origin = Some(Rect::from_min_size(Pos2::ZERO, vec2(90., 80.)));
+                        assert_eq!(toast.target(ctx), found);
+                    }
                 });
             });
             found

@@ -210,6 +210,23 @@ impl Paper {
         }
     }
 
+    pub(crate) fn bounds(&self) -> Rect {
+        let r = self.rect;
+        let rotation = Rotation {
+            origin: r.center_top(),
+            angle: self.angle,
+        };
+        Rect::from_points(
+            &[
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+            ]
+            .map(|pt| rotation.at(pt)),
+        )
+    }
+
     fn transformed(mut self, transform: emath::TSTransform) -> Self {
         self.rect = transform * self.rect;
         self.body = transform * self.body;

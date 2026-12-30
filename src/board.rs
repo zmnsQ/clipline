@@ -267,8 +267,20 @@ impl App {
                     } else {
                         tile.hang(&tile_ui, &mut self.ropes.papers)
                     };
-                    if !leaving && op.is_some() {
-                        cmd = op;
+                    if !leaving {
+                        if op.is_some() {
+                            cmd = op;
+                        }
+                        let anchor = if list {
+                            r.intersect(visible)
+                        } else {
+                            self.ropes
+                                .papers
+                                .last()
+                                .map_or(screen, card::Paper::bounds)
+                                .intersect(visible)
+                        };
+                        self.tools.paper(id, anchor, cmd);
                     }
                 }
                 ui.set_min_size(vec2(w - 1., height));

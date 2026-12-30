@@ -471,6 +471,17 @@ impl App {
                 ..Default::default()
             });
         }
+        // A separate pet viewport can be hovered while the root reports
+        // no local cursor. Keep the pet at the menu until the user leaves.
+        if let Some(pos) = self.desk.toolbar.parked
+            && !hover
+            && pointer.is_none_or(|sample| !sample.drag)
+        {
+            pointer = Some(Sample {
+                pos,
+                ..Default::default()
+            });
+        }
         let was_active = life.routine.at.is_some_and(|v| v != home);
         let tick = life.routine.tick(Input {
             home,

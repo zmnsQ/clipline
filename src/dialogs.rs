@@ -5,7 +5,9 @@ use crate::{
 };
 use egui::*;
 
+mod attachment;
 mod bindings;
+pub(super) use attachment::Placement;
 pub(crate) use bindings::BindingsPanel;
 
 // Keep the dialog in place during its short exit, with input already disabled.
@@ -31,6 +33,9 @@ impl Transition {
 
 impl App {
     pub fn write(&mut self, id: Option<u64>) {
+        if id.is_none() {
+            self.tools.card = None;
+        }
         let (text, color) = id
             .and_then(|v| self.store.data.find(v))
             .map(|c| (c.text.clone(), c.color))
@@ -62,7 +67,14 @@ impl App {
             }
             Dialog::Detail(_) => "detail",
         };
-        let panel = Id::new(("dialog", ctx.viewport_id(), tag));
+        let card = self.tools.card.filter(|(key, _)| match &dialog {
+            Dialog::Detail(id)
+            | Dialog::Write { edit: Some(id), .. }
+            | Dialog::Remove(Remove::One(id)) => id == key,
+            _ => false,
+        });
+        self.tools.card = card;
+        let panel = Id::new(("dialog", ctx.viewport_id(), tag, card.map(|(key, _)| key)));
         let state = Id::new(("dialog-transition", ctx.viewport_id()));
         let now = ctx.input(|i| i.time);
         let animate = enabled(ctx);
@@ -83,53 +95,85 @@ impl App {
         if alpha < 1. || closing {
             ctx.request_repaint();
         }
-        let dim = if transition.replacing && !closing {
-            1.
+        let (close, dismissed) = if let Some((key, origin)) = card {
+            let kind = self
+                .store
+                .data
+                .find(key)
+                .map_or(Kind::Text, |item| item.kind);
+            let placement = Placement::for_dialog(ctx.screen_rect(), origin, &dialog, kind);
+            let preview = matches!(dialog, Dialog::Detail(_));
+            let attached = placement.show(ctx, panel, alpha, !preview, closing, |ui, size| {
+                self.dialog_content(ctx, ui, &mut dialog, Some(size))
+            });
+            self.tools.bounds = Some(attached.response.rect);
+            let established = previous.is_some_and(|v| v.panel == panel);
+            let outside = established
+                && ctx.input(|input| {
+                    (input.pointer.any_pressed()
+                        && input
+                            .pointer
+                            .interact_pos()
+                            .is_some_and(|p| !attached.response.rect.contains(p)))
+                        || (preview
+                            && input
+                                .events
+                                .iter()
+                                .any(|ev| matches!(ev, Event::WindowFocused(false))))
+                });
+            let dismissed = ctx.input(|i| i.key_pressed(Key::Escape))
+                || (outside && !matches!(dialog, Dialog::Write { .. }));
+            (attached.inner, dismissed)
         } else {
-            alpha
-        };
-        let slide = (1. - alpha) * if closing { 7. } else { 11. };
-        let popup = Modal::new(panel)
-            .area(
-                Modal::default_area(panel)
-                    .fade_in(false)
-                    .anchor(Align2::CENTER_CENTER, vec2(0., slide)),
-            )
-            .backdrop_color(if self.tools.desktop {
-                Color32::TRANSPARENT
+            let dim = if transition.replacing && !closing {
+                1.
             } else {
-                Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim)
-            })
-            .frame(
-                Frame::new()
-                    .fill(WHITE.gamma_multiply(alpha))
-                    .corner_radius(22)
-                    .inner_margin(26)
-                    .shadow(Shadow {
-                        offset: [0, 15],
-                        blur: 48,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(19, 40, 72, 59)
-                            .gamma_multiply(alpha),
-                    }),
-            );
-        let modal = popup.show(ctx, |ui| {
-            if ui.is_sizing_pass() {
-                ctx.request_discard("measure dialog");
+                alpha
+            };
+            let slide = (1. - alpha) * if closing { 7. } else { 11. };
+            let popup = Modal::new(panel)
+                .area(
+                    Modal::default_area(panel)
+                        .fade_in(false)
+                        .anchor(Align2::CENTER_CENTER, vec2(0., slide)),
+                )
+                .backdrop_color(if self.tools.desktop {
+                    Color32::TRANSPARENT
+                } else {
+                    Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim)
+                })
+                .frame(
+                    Frame::new()
+                        .fill(WHITE.gamma_multiply(alpha))
+                        .corner_radius(22)
+                        .inner_margin(26)
+                        .shadow(Shadow {
+                            offset: [0, 15],
+                            blur: 48,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(19, 40, 72, 59)
+                                .gamma_multiply(alpha),
+                        }),
+                );
+            let modal = popup.show(ctx, |ui| {
+                if ui.is_sizing_pass() {
+                    ctx.request_discard("measure dialog");
+                }
+                if closing {
+                    ui.disable();
+                }
+                ui.set_opacity(alpha);
+                self.dialog_content(ctx, ui, &mut dialog, None)
+            });
+            if self.tools.desktop {
+                self.tools.bounds = Some(modal.response.rect);
             }
-            if closing {
-                ui.disable();
-            }
-            ui.set_opacity(alpha);
-            self.dialog_content(ctx, ui, &mut dialog)
-        });
-        if self.tools.desktop {
-            self.tools.bounds = Some(modal.response.rect);
-        }
-        let dismissed = if matches!(&dialog, Dialog::Write { .. }) {
-            ctx.input(|i| i.key_pressed(Key::Escape))
-        } else {
-            modal.should_close()
+            let dismissed = if matches!(&dialog, Dialog::Write { .. }) {
+                ctx.input(|i| i.key_pressed(Key::Escape))
+            } else {
+                modal.should_close()
+            };
+            (modal.inner, dismissed)
         };
         if self.tools.editor.is_some() {
             ctx.data_mut(|d| d.remove::<Transition>(state));
@@ -138,7 +182,7 @@ impl App {
         }
         if self.tools.dialog.is_some() {
             ctx.request_repaint();
-        } else if !closing && (modal.inner || dismissed) {
+        } else if !closing && (close || dismissed) {
             ctx.request_repaint();
             if !animate || alpha <= 0. {
                 ctx.data_mut(|d| d.remove::<Transition>(state));
@@ -153,7 +197,13 @@ impl App {
         ctx.data_mut(|d| d.insert_temp(state, transition));
     }
 
-    fn dialog_content(&mut self, ctx: &Context, ui: &mut Ui, dialog: &mut Dialog) -> bool {
+    fn dialog_content(
+        &mut self,
+        ctx: &Context,
+        ui: &mut Ui,
+        dialog: &mut Dialog,
+        attached: Option<Vec2>,
+    ) -> bool {
         let mut close = false;
         let img = matches!(&*dialog,Dialog::Detail(id) if self.store.data.find(*id).is_some_and(|i|i.kind.image()));
         let w = match dialog {
@@ -168,7 +218,9 @@ impl App {
             Dialog::Detail(_) if img => (ctx.screen_rect().height() - 140.).min(704.),
             Dialog::Detail(_) => 358.,
         };
-        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let size = attached.unwrap_or(vec2(w, h));
+        let w = size.x;
+        let (r, _) = ui.allocate_exact_size(size, Sense::hover());
         let x = r.left();
         let y = r.top();
         let p = ui.painter().clone();
@@ -493,7 +545,9 @@ impl App {
         } else {
             item.age()
         };
-        label(&p, pos2(x + 145., y + 19.), &age, 13.5, DIM);
+        if !item.kind.image() || r.width() > 476. {
+            label(&p, pos2(x + 145., y + 19.), &age, 13.5, DIM);
+        }
         let surface = if item.kind.image() {
             rgb(0xf5f8fc)
         } else {

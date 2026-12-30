@@ -141,6 +141,10 @@ pub struct Companion {
 }
 
 impl Companion {
+    pub fn pointer(&self, ctx: &Context) -> Option<Pos2> {
+        Some(native::pointer(self.handle?)? / scale(ctx))
+    }
+
     pub fn update(&mut self, ctx: &Context, frame: &eframe::Frame, areas: &[Rect], _below: bool) {
         if self.handle.is_none() {
             self.handle = native::companion();

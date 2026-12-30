@@ -699,7 +699,8 @@ impl App {
             ground = self.animate_pet(ctx, frame, home, hover);
             if enabled && supported && !self.desk.folded && width >= 550. {
                 let visits = &mut self.desk.visits;
-                let interacting = locked
+                let interacting = self.desk.toolbar.parked.is_some()
+                    || locked
                     || recent
                     || hover
                     || self.desk.picker

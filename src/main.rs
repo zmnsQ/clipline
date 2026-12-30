@@ -156,10 +156,14 @@ impl App {
         self.platform.apply_shortcuts(&mut self.store, new)
     }
     fn message(&mut self, text: impl Into<String>) {
-        self.tools.toast = Some(notice::Toast::new(text, self.clock, false))
+        let mut toast = notice::Toast::new(text, self.clock, false);
+        toast.origin = self.tools.origin();
+        self.tools.toast = Some(toast);
     }
     fn error(&mut self, text: impl ToString) {
-        self.tools.toast = Some(notice::Toast::new(text.to_string(), self.clock, true))
+        let mut toast = notice::Toast::new(text.to_string(), self.clock, true);
+        toast.origin = self.tools.origin();
+        self.tools.toast = Some(toast);
     }
     fn reset(&mut self) {
         self.focus = None;
@@ -332,6 +336,9 @@ impl App {
                 }
                 if let Some(toast) = &mut self.tools.toast {
                     toast.button = button;
+                    if button.is_some() {
+                        toast.origin = None;
+                    }
                 }
             }
             Check(id, n) => {
@@ -367,6 +374,9 @@ impl App {
                                 self.error(e);
                                 if let Some(toast) = &mut self.tools.toast {
                                     toast.button = button;
+                                    if button.is_some() {
+                                        toast.origin = None;
+                                    }
                                 }
                             }
                         }
@@ -391,9 +401,10 @@ impl App {
         }
     }
     fn annotate(&mut self, ctx: &Context) {
+        let bounds = self.tools.annotation_bounds(ctx.screen_rect());
         let ed = self.tools.editor.as_mut().unwrap();
         let action = if self.tools.desktop {
-            ed.show_desktop(ctx, workspace::editor_bounds(ctx.screen_rect()))
+            ed.show_desktop(ctx, bounds)
         } else {
             ed.show(ctx)
         };

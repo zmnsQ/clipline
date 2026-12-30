@@ -239,9 +239,19 @@ fn photo_opens_from_its_card_and_releases_the_transfer_after_save() {
 fn desktop_annotation_and_discard_stay_in_one_transparent_surface() {
     let ctx = Context::default();
     crate::motion::set_enabled(&ctx, false);
+    // Reuse the same egui area as a larger sheet is replaced by a compact
+    // one on the far right and then reopened on the left.
+    for bounds in [
+        Rect::from_min_size(pos2(135., 222.), vec2(754., 532.)),
+        Rect::from_min_size(pos2(874., 303.), vec2(550., 400.)),
+        Rect::from_min_size(pos2(16., 18.), vec2(570., 415.)),
+    ] {
+        check_desktop_sheet(&ctx, bounds);
+    }
+}
+
+fn check_desktop_sheet(ctx: &Context, bounds: Rect) {
     let mut editor = Editor::new(source(), FONT);
-    // Intentionally offset so screen-relative controls and dialogs fail.
-    let bounds = Rect::from_min_size(pos2(135., 222.), vec2(754., 532.));
     let frame = |editor: &mut Editor, events| {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
@@ -279,9 +289,46 @@ fn desktop_annotation_and_discard_stay_in_one_transparent_surface() {
         frame(editor, vec![button(true)]);
         frame(editor, vec![button(false)])
     };
-    frame(&mut editor, vec![]);
+    frame(&mut editor, vec![Event::PointerGone]);
     frame(&mut editor, vec![]);
     assert!(bounds.contains_rect(editor.last_rect));
+    let icon = |name: &str| egui::Id::new(("editor", name));
+    let action = |name: &str| egui::Id::new(("editor-action", name));
+    let swatch = |i: usize| egui::Id::new(("editor-color", i));
+    let weight = |i: usize| egui::Id::new(("editor-weight", i));
+    let hit = |id| ctx.read_response(id).unwrap().rect;
+    let mut buttons: Vec<Rect> = vec![];
+    let mut check = |id| {
+        let rect = hit(id);
+        assert!(bounds.contains_rect(rect));
+        assert!(!buttons.iter().any(|other| other.intersects(rect)));
+        buttons.push(rect);
+    };
+    check(icon("x"));
+    for name in ["保存", "复制", "导出"] {
+        check(action(name));
+    }
+    for (_, name, ..) in TOOLS {
+        check(icon(name));
+    }
+    for i in 0..COLORS.len() {
+        check(swatch(i));
+    }
+    for i in 0..3 {
+        check(weight(i));
+    }
+    click(&mut editor, hit(swatch(COLORS.len() - 1)).center());
+    click(&mut editor, hit(weight(2)).center());
+    assert_eq!(editor.color, Color::WHITE);
+    assert_eq!(editor.width, 2);
+    click(&mut editor, hit(icon("crop")).center());
+    frame(&mut editor, vec![]);
+    let apply = hit(action("裁剪"));
+    let cancel = hit(action("取消"));
+    assert!(bounds.contains_rect(apply.union(cancel)));
+    assert!(!apply.intersects(cancel));
+    click(&mut editor, cancel.center());
+    assert!(editor.tool == Pen);
     let mid = editor.last_rect.center();
     click(&mut editor, mid);
     assert_eq!(editor.cursor, 1);

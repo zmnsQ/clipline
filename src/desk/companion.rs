@@ -157,6 +157,8 @@ pub(super) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: 
 pub(super) struct Toolbar {
     visible: Option<Rect>,
     leaving: Option<f64>,
+    contact: Option<Pos2>,
+    pub(super) parked: Option<Pos2>,
 }
 
 impl Toolbar {
@@ -164,10 +166,36 @@ impl Toolbar {
         self.visible.is_some_and(|r| rounded_contains(r, 20., p))
     }
 
-    // Let the pointer cross the gap below the paws. The gap itself is
-    // never interactive. Arriving at a hidden strip cannot open it.
+    // An open menu stays available along the path from the last bit of
+    // fur touched to *any* of the seven buttons. This is hover geometry
+    // only: never send it to the OS as a clickable part of the window.
+    fn crossing(&self, p: Pos2) -> bool {
+        let (Some(strip), Some(from)) = (self.visible, self.contact) else {
+            return false;
+        };
+        let zone = strip.expand(6.);
+        if zone.contains(p) {
+            return true;
+        }
+        let top = from.y - 12.;
+        if !(top..zone.top()).contains(&p.y) {
+            return false;
+        }
+        let t = ((p.y - top) / (zone.top() - top).max(1.)).sqrt();
+        let left = egui::lerp(from.x - 26. ..=zone.left(), t);
+        let right = egui::lerp(from.x + 26. ..=zone.right(), t);
+        (left..=right).contains(&p.x)
+    }
+
     fn reveal(&mut self, now: f64, over_body: bool, pointer: Option<Pos2>) -> bool {
-        if over_body || pointer.is_some_and(|p| self.contains(p)) {
+        if over_body {
+            self.contact = pointer;
+        }
+        // A repaint without a cursor sample (e.g. remounting the pet
+        // after changing its pin) is not evidence that the pointer left.
+        // A measured position outside always supersedes the last one.
+        self.parked = pointer.or(self.parked).filter(|p| self.contains(*p));
+        if self.parked.is_some() || over_body || pointer.is_some_and(|p| self.crossing(p)) {
             self.leaving = None;
             true
         } else if self.visible.is_some() {
@@ -358,10 +386,15 @@ impl App {
         };
         let id = ui.id().with("pet");
         let local = ctx.input(|i| i.pointer.hover_pos());
-        // AppKit may not send an exit or replay the last motion after the
-        // window switches to click-through. Read the live cursor there.
-        let pointer = if cfg!(target_os = "macos") {
-            desktop::pointer(frame, ctx).or(local)
+        // There is no egui cursor while crossing click-through pixels. Use
+        // the actual pet surface, including when the root is a short strip.
+        let pointer = if cfg!(target_os = "macos") || self.desk.toolbar.visible.is_some() {
+            self.desk
+                .pet_window
+                .as_ref()
+                .and_then(|w| w.pointer(ctx))
+                .or_else(|| desktop::pointer(frame, ctx))
+                .or(local)
         } else {
             local
         };
@@ -678,32 +711,41 @@ impl App {
         }
         let over_body = pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
         let menu = &mut self.desk.toolbar;
-        let show =
-            enabled && !drag && !self.desk.visits.active() && menu.reveal(now, over_body, pointer);
-        if show && let Some(deadline) = menu.leaving {
-            ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.001)));
+        // A visible pill has its own hover lifetime. Do not depend on a
+        // fresh mouse event, the pet's outline or a pending close timer.
+        let over_controls = pointer.is_some_and(|pt| menu.contains(pt));
+        let show = if enabled && (!drag || over_controls) && !self.desk.visits.active() {
+            menu.reveal(now, over_body, pointer)
+        } else {
+            menu.parked = None;
+            false
+        };
+        if show && !over_body {
+            if let Some(deadline) = menu.leaving {
+                ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.001)));
+            } else if !pointer.is_some_and(|p| menu.contains(p)) {
+                // A motionless pet has no proximity watcher. While the cursor
+                // is in the gap, check for an exit even without a local event.
+                ctx.request_repaint_after(Duration::from_millis(95));
+            }
         }
         let opacity = motion::fade(ctx, Id::new("pet-tools"), show, 0.15);
-        menu.visible = None;
+        let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
+        // Keep the buttons reachable even when the user arrives mid-fade.
+        menu.visible = (show || opacity > 0.001).then_some(controls);
         if opacity > 0.001 {
             let mut overlay = ui.new_child(
                 UiBuilder::new()
                     .id_salt("companion-tools")
                     .max_rect(ui.max_rect()),
             );
-            if !show {
+            if !enabled {
                 overlay.disable();
             }
             overlay.set_opacity(opacity);
             let ui = &overlay;
             let p = ui.painter();
-            let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
-            if show {
-                menu.visible = Some(controls);
-            }
-            if show || desktop::clips_drawing() {
-                rounded_hits(hits, controls, 20., ctx.pixels_per_point());
-            }
+            rounded_hits(hits, controls, 20., ctx.pixels_per_point());
             glass(p, controls, 20);
             for (i, (name, tip)) in [
                 ("panels-top-left", "打开主窗口"),
@@ -1044,10 +1086,59 @@ mod tests {
         assert!(bar.reveal(2.4, false, None));
         assert!(bar.reveal(2.6, false, Some(button)));
         assert!(bar.reveal(6., false, Some(button)));
-        assert!(bar.reveal(7., false, None));
-        assert!(!bar.reveal(7.3, false, None));
+        let outside = Some(pos2(50., 50.));
+        assert!(bar.reveal(7., false, outside));
+        assert!(!bar.reveal(7.3, false, outside));
         bar.visible = None;
         assert!(!bar.reveal(9., false, Some(button)));
+    }
+
+    #[test]
+    fn stationary_button_hover_cancels_an_expired_close_even_during_fade() {
+        let mut bar = Toolbar::default();
+        let strip = center(300., 400., 190., 40.);
+        assert!(bar.reveal(0., true, Some(pos2(300., 305.))));
+        bar.visible = Some(strip);
+        assert!(bar.reveal(0.3, false, None));
+        assert!(!bar.reveal(0.6, false, None));
+        for i in 0..7 {
+            let button = tool_rect(strip, i).center();
+            for t in [0.63, 1., 10., 90.] {
+                assert!(bar.reveal(100. * i as f64 + t, false, Some(button)));
+                assert_eq!(bar.parked, Some(button));
+                assert!(bar.leaving.is_none());
+            }
+        }
+        assert!(bar.reveal(700., false, None));
+        assert!(bar.reveal(750., false, None));
+        assert_eq!(bar.parked, Some(tool_rect(strip, 6).center()));
+        assert!(bar.reveal(751., false, Some(pos2(10., 10.))));
+        assert!(!bar.reveal(752., false, None));
+        assert!(bar.parked.is_none());
+    }
+
+    #[test]
+    fn slow_diagonal_crossing_to_each_tool_does_not_depend_on_a_timer() {
+        let strip = center(310., 370., 190., 40.);
+        for from in [pos2(310., 241.), pos2(341., 291.), pos2(270., 333.)] {
+            for i in 0..7 {
+                let mut menu = Toolbar::default();
+                let target = tool_rect(strip, i).center();
+                assert!(!menu.reveal(0., false, Some(target)));
+                assert!(menu.reveal(1., true, Some(from)));
+                menu.visible = Some(strip);
+                for n in 1..=20 {
+                    let at = from.lerp(target, n as f32 / 20.);
+                    assert!(menu.reveal(n as f64, false, Some(at)));
+                    if at.y < strip.top() {
+                        assert!(!menu.contains(at), "transparent gap must pass through");
+                    }
+                }
+                assert!(menu.reveal(50., false, Some(target)));
+                assert!(menu.reveal(51., false, Some(pos2(30., 200.))));
+                assert!(!menu.reveal(52., false, Some(pos2(30., 200.))));
+            }
+        }
     }
 
     #[test]

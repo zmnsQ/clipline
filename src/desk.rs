@@ -331,7 +331,7 @@ impl App {
         let mut hits = CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| {
-                if editing {
+                if editing && !self.tools.previewing() {
                     ui.disable();
                     ui.set_opacity(1.);
                 }
@@ -340,13 +340,13 @@ impl App {
             .inner;
         if editing {
             self.tools.bounds = None;
-            // Wait for the native strip to grow before centring the sheet.
+            // Wait for the native strip to grow before placing the sheet.
             if ctx.screen_rect().height() + 2. < self.desk.surface_height
                 && self.clock < self.desk.layout_until
             {
                 ctx.request_repaint_after(Duration::from_millis(24));
             } else if self.tools.editor.is_some() {
-                self.tools.bounds = Some(workspace::editor_bounds(ctx.screen_rect()));
+                self.tools.bounds = Some(self.tools.annotation_bounds(ctx.screen_rect()));
                 self.annotate(ctx);
             } else {
                 self.dialogs(ctx);
@@ -355,8 +355,15 @@ impl App {
                 self.tools.preview = None;
             }
             if let Some(bounds) = self.tools.bounds {
-                hits.push(bounds.expand(23.));
+                if desktop::clips_drawing() {
+                    hits.push(bounds.expand(23.));
+                } else {
+                    companion::rounded_hits(&mut hits, bounds, 18., ctx.pixels_per_point());
+                }
             }
+        }
+        if !self.tools.busy() {
+            self.tools.card = None;
         }
         if let Some(rect) = self.notify(ctx, !editing) {
             hits.push(rect);
@@ -569,14 +576,18 @@ impl App {
                         .filter(|(key, _)| *key == id)
                         .map(|(_, time)| time),
                 };
-                if let Some(action) = t.hang(&tile, &mut self.desk.paper)
-                    && !v.leaving
+                let action = t.hang(&tile, &mut self.desk.paper);
+                if !v.leaving
                     && !self.desk.picker
-                    && !self.desk.editing
+                    && (!self.desk.editing || self.tools.previewing())
                     && !self.desk.tug.held()
                     && self.desk.grab.is_none()
                 {
-                    op = Some(action);
+                    let anchor = self.desk.paper.last().map_or(r, card::Paper::bounds);
+                    self.tools.paper(id, anchor, action);
+                    if action.is_some() {
+                        op = action;
+                    }
                 }
             }
             if self.thumbs.len() > 12 {
@@ -599,7 +610,7 @@ impl App {
                 );
                 hits.push(to_screen * hint.expand2(vec2(6., 32.)));
             }
-            if pages > 1 {
+            if pages > 1 && !self.desk.editing {
                 let bx = (w - GUTTER) * 0.5;
                 let bar = center(
                     bx + self.desk.line.shift(bx).x,
