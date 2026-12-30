@@ -123,7 +123,83 @@ fn trajectory(start: Pos2, paws: Pos2, dest: Pos2, age: f32) -> Pos2 {
 }
 
 pub(super) fn pet_rect(at: Pos2) -> Rect {
-    Rect::from_center_size(at - vec2(0., 19.), vec2(158., 180.))
+    // The ears reach about 73 points above the centre. The space above
+    // them belongs to the desktop unless a response is actually visible.
+    Rect::from_center_size(at - vec2(0., 4.), vec2(158., 150.))
+}
+
+fn body_hit(at: Pos2, quiet: bool) -> Rect {
+    if quiet {
+        Rect::from_center_size(at, vec2(184., 158.))
+    } else {
+        pet_rect(at).expand2(vec2(16., 0.))
+    }
+}
+
+const PAT_TIME: f32 = 1.32;
+const DELIVERY_TIME: f32 = 2.24;
+
+impl Desk {
+    // Only direct interactions speak. Idle glances, proximity and toolbar
+    // hover are already communicated by the pose and the button tooltips.
+    fn speech(
+        &self,
+        over_target: bool,
+        data: &Library,
+        now: f64,
+        animated: bool,
+    ) -> Option<(String, f32)> {
+        let remaining = |time: Option<f64>, duration: f32| {
+            time.map_or(0., |start| duration - (now - start) as f32)
+        };
+        let fade = |left: f32| if animated { smooth(left / 0.18) } else { 1. };
+        if over_target {
+            return Some(("松手交给我".into(), 1.));
+        }
+        if self.life.pose.expecting {
+            return Some(("我来啦！".into(), 1.));
+        }
+        if self.incoming.busy() {
+            return Some(("正在接收…".into(), 1.));
+        }
+        if let Some(parcel) = &self.parcel
+            && parcel.age(now) < DELIVERY_TIME
+        {
+            let text = if parcel.skipped > 0 {
+                format!("收到 {} 份 · 跳过 {}", parcel.ids.len(), parcel.skipped)
+            } else if parcel.age(now) < LAND && animated {
+                "接住啦！".into()
+            } else if parcel.ids.len() == 1
+                && data
+                    .find(parcel.ids[0])
+                    .is_some_and(|item| item.kind.image())
+            {
+                "已挂好 · 双击看图".into()
+            } else {
+                format!("已挂好 {} 份内容", parcel.ids.len())
+            };
+            return Some((text, fade(DELIVERY_TIME - parcel.age(now))));
+        }
+        if self.aim {
+            return Some(("松手，我去捡！".into(), 1.));
+        }
+        let pat = remaining(self.pat, PAT_TIME);
+        if pat > 0. {
+            let text =
+                ["呼噜噜～", "再摸摸我吧", "汪！好喜欢", "蹭蹭你的手"][data.pet.min(3) as usize];
+            return Some((text.into(), fade(pat)));
+        }
+        let game = remaining(self.play, play::DURATION);
+        if game > 0. {
+            let text = if game > play::DURATION - 1.1 {
+                "去追球啦！"
+            } else {
+                "捡回来啦！"
+            };
+            return Some((text.into(), fade(game)));
+        }
+        None
+    }
 }
 
 // The cursor may already have travelled again when the release frame is
@@ -238,7 +314,7 @@ impl App {
             self.desk.check_at = 0.;
             ctx.request_repaint();
         }
-        let petted = pat < 1.32;
+        let petted = pat < PAT_TIME;
         let fetch = play::fetch(
             c,
             size.x,
@@ -251,12 +327,7 @@ impl App {
         );
         let friend = c + fetch.run;
         // Hidden controls and speech bubbles must let desktop clicks through.
-        let body = if behavior.quiet && !drag {
-            Rect::from_center_size(friend, vec2(184., 158.))
-        } else {
-            pet_rect(friend).expand2(vec2(16., 10.))
-        };
-        hits.push(body);
+        hits.push(body_hit(friend, behavior.quiet && !drag));
         if petted || playing {
             if animated {
                 ctx.request_repaint()
@@ -315,9 +386,19 @@ impl App {
         if animated && (entry < 0.6 || age < SETTLED) {
             ctx.request_repaint();
         }
-        let happy = age < 2.24;
+        let happy = age < DELIVERY_TIME;
         if happy {
-            ctx.request_repaint_after(Duration::from_secs_f32((2.27 - age).max(0.01)));
+            let finish = DELIVERY_TIME + 0.03;
+            if animated && age >= DELIVERY_TIME - 0.18 {
+                ctx.request_repaint();
+            } else {
+                let wake = if animated {
+                    DELIVERY_TIME - 0.18
+                } else {
+                    finish
+                };
+                ctx.request_repaint_after(Duration::from_secs_f32((wake - age).max(0.01)));
+            }
         } else {
             self.desk.parcel = None;
         }
@@ -421,64 +502,6 @@ impl App {
                 spark(p, c + vec2(x, y - greet * 4.), r * energy, rgb(0xffc02f));
             }
         }
-        let hint = pointer.and_then(|at| {
-            let strip = center(c.x, c.y + 91., 190., 40.);
-            (0..7)
-                .find(|&i| tool_rect(strip, i).contains(at))
-                .map(|i| match i {
-                    0 => "打开主窗口",
-                    1 => "截图",
-                    2 if self.store.data.pet_on_top => "取消桌宠置顶",
-                    2 => "置顶桌宠",
-                    3 => "更换伙伴",
-                    4 => "抛球",
-                    5 => "唤起绳子",
-                    _ if self.desk.folded => "展开绳子",
-                    _ => "收起绳子",
-                })
-        });
-        let text = if over_target {
-            "松手交给我".to_owned()
-        } else if drag {
-            "我来啦！".to_owned()
-        } else if let Some(hint) = hint {
-            hint.to_owned()
-        } else if self.desk.incoming.busy() {
-            "正在接收…".into()
-        } else if let Some(parcel) = &self.desk.parcel {
-            if parcel.skipped > 0 {
-                format!("收到 {} 份 · 跳过 {}", parcel.ids.len(), parcel.skipped)
-            } else if age < LAND && animated {
-                "接住啦！".to_owned()
-            } else if parcel.ids.len() == 1
-                && self
-                    .store
-                    .data
-                    .find(parcel.ids[0])
-                    .is_some_and(|item| item.kind.image())
-            {
-                "已挂好 · 双击看图".into()
-            } else {
-                format!("已挂好 {} 份内容", parcel.ids.len())
-            }
-        } else if self.desk.aim {
-            "松手，我去捡！".into()
-        } else if petted {
-            ["呼噜噜～", "再摸摸我吧", "汪！好喜欢", "蹭蹭你的手"][kind as usize].into()
-        } else if playing {
-            if game < 1.1 {
-                "去追球啦！"
-            } else {
-                "捡回来啦！"
-            }
-            .into()
-        } else if res.hovered() {
-            "点我摸摸 · 拖动搬家".into()
-        } else if matches!(action, pet::Frame::Look(_)) {
-            ["喵？", "在看我吗？", "汪！", "我在这里呀"][kind as usize].into()
-        } else {
-            "把文件拖给我".to_owned()
-        };
         let hide = behavior.quiet && !drag && !happy && !petted && !playing && !self.desk.picker;
         let opacity = 1. - motion::fade(ctx, Id::new("quiet-pet"), hide, 0.22);
         if opacity > 0.001 {
@@ -490,30 +513,38 @@ impl App {
             overlay.set_opacity(opacity);
             let ui = &overlay;
             let p = ui.painter();
-            let bubble = center(
-                friend.x,
-                (friend.y - 93. - joy * 7.).max(24.),
-                (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
-                32.,
-            );
-            hits.push(bubble.expand(10.));
-            let accent = drag || happy;
-            let color = if accent { BLUE } else { WHITE };
-            shadow(p, bubble, 16);
-            p.rect_filled(bubble, 16, color);
-            let tip = bubble.center_bottom();
-            p.add(Shape::convex_polygon(
-                vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
-                color,
-                Stroke::NONE,
-            ));
-            centered(
-                p,
-                bubble.center(),
-                &text,
-                13.,
-                if accent { WHITE } else { INK },
-            );
+            if let Some((text, alpha)) =
+                self.desk
+                    .speech(over_target, &self.store.data, now, animated)
+                && alpha > 0.001
+            {
+                let mut p = p.clone();
+                p.multiply_opacity(alpha);
+                let bubble = center(
+                    friend.x,
+                    (friend.y - 93. - joy * 7.).max(24.),
+                    (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
+                    32.,
+                );
+                hits.push(bubble.expand(10.));
+                let accent = drag || happy;
+                let color = if accent { BLUE } else { WHITE };
+                shadow(&p, bubble, 16);
+                p.rect_filled(bubble, 16, color);
+                let tip = bubble.center_bottom();
+                p.add(Shape::convex_polygon(
+                    vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
+                    color,
+                    Stroke::NONE,
+                ));
+                centered(
+                    &p,
+                    bubble.center(),
+                    &text,
+                    13.,
+                    if accent { WHITE } else { INK },
+                );
+            }
             let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
             hits.push(controls.expand(13.));
             glass(p, controls, 20);
@@ -808,6 +839,55 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_pet_leaves_the_old_message_area_to_other_windows() {
+        let mut desk = Desk::default();
+        let data = Library::default();
+        let pos = pos2(1332., 122.);
+        let old_message = pos - vec2(0., 93.);
+        assert!(!pet_rect(pos).contains(old_message));
+        for quiet in [true, false] {
+            assert!(!body_hit(pos, quiet).contains(old_message));
+            assert!(body_hit(pos, quiet).contains(pos));
+        }
+        for frame in [
+            pet::Frame::Sit,
+            pet::Frame::Look(true),
+            pet::Frame::Look(false),
+            pet::Frame::Nap,
+        ] {
+            desk.life.pose.frame = frame;
+            for animated in [true, false] {
+                assert_eq!(desk.speech(false, &data, 100., animated), None);
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_ends_even_when_the_pointer_does_not_move() {
+        let mut desk = Desk::default();
+        let data = Library::default();
+        assert_eq!(desk.speech(true, &data, 0., true).unwrap().0, "松手交给我");
+        assert!(desk.speech(false, &data, 0.01, true).is_none());
+        desk.pat = Some(1.);
+        assert!(desk.speech(false, &data, 1.1, true).is_some());
+        assert!(desk.speech(false, &data, 2.25, true).unwrap().1 < 1.);
+        assert!(desk.speech(false, &data, 2.4, true).is_none());
+        desk.play = Some(3.);
+        assert!(desk.speech(false, &data, 3.5, false).is_some());
+        assert!(desk.speech(false, &data, 6., false).is_none());
+        desk.parcel = Some(Parcel {
+            ids: vec![1],
+            start: 7.,
+            origin: Pos2::ZERO,
+            skipped: 0,
+        });
+        for animated in [true, false] {
+            assert!(desk.speech(false, &data, 7.1, animated).is_some());
+            assert!(desk.speech(false, &data, 9.3, animated).is_none());
+        }
+    }
 
     #[test]
     fn seven_controls_fit_the_strip_at_both_edges() {
