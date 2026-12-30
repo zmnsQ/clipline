@@ -549,7 +549,7 @@ impl App {
         // reversing a filter. Evict deleted content immediately.
         let full = self.thumbs.len() > track.len().max(12);
         self.thumbs.retain(|id, _| {
-            (!full || track.contains(id))
+            (!full || track.contains(id) || self.desk.flying_preview(*id))
                 && (self.store.data.find(*id).is_some() || self.store.swept_item(*id).is_some())
         });
         if self.store.swept() > 0 && sweep_anchor.is_none() {

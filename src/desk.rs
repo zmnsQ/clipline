@@ -47,6 +47,7 @@ pub(super) struct Parcel {
     pub start: f64,
     pub origin: Pos2,
     pub skipped: usize,
+    flair: incoming::Flair,
 }
 impl Parcel {
     fn last_landing(&self) -> f32 {
@@ -130,6 +131,24 @@ fn set_level(ctx: &Context, level: WindowLevel) {
 }
 
 impl Desk {
+    // The library can evict off-page thumbnails while the companion still
+    // needs them for a delivery in a different viewport.
+    pub(super) fn flying_preview(&self, id: u64) -> bool {
+        self.parcel
+            .as_ref()
+            .is_some_and(|p| p.ids.iter().take(delivery::PREVIEWS).any(|&key| key == id))
+    }
+
+    // Keep a single actor from the first decoded frame to the last peg.
+    // Changes made in the library take effect as soon as the batch is down.
+    fn delivering_kind(&self, now: f64) -> Option<u8> {
+        self.parcel
+            .as_ref()
+            .filter(|p| now < p.ready_at())
+            .map(|p| p.flair.kind)
+            .or_else(|| self.incoming.offer().map(|o| o.flair.kind))
+    }
+
     pub(super) fn reserve_devices(&mut self, layout: crate::storage::Layout) {
         if self.devices != layout {
             self.devices = layout;
@@ -563,7 +582,7 @@ impl App {
         let mut op = None;
         let mut targets = Vec::new();
         let fold = motion::fade(&ctx, Id::new("fold-strip"), self.desk.folded, 0.29);
-        let animate = motion::enabled(&ctx);
+        let animate = motion::enabled(&ctx) && !self.store.data.pet_still;
         let age = self
             .desk
             .parcel
@@ -933,7 +952,7 @@ impl App {
             &ctx,
             work,
             if fade_on_idle { &hits } else { &[] },
-            animate && !self.store.data.pet_still && self.desk.grab.is_none(),
+            animate && self.desk.grab.is_none(),
         );
         if let Some(op) = op {
             self.operate(op);

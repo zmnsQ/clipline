@@ -823,7 +823,7 @@ impl App {
         let contacts = visits.delivery.contacts(
             self.desk.parcel.as_ref(),
             now,
-            animate && !self.desk.folded && !pulling && !self.outgoing.active(),
+            enabled && !self.desk.folded && !pulling && !self.outgoing.active(),
         );
         let extended = visits.extended() || released;
         if extended || visits.delivery.settling || !contacts.is_empty() {
@@ -935,6 +935,7 @@ mod tests {
             start: 0.,
             origin: Pos2::ZERO,
             skipped: 0,
+            flair: Default::default(),
         };
         let at = |index| f64::from(LAND + landing_delay(index));
         let batch = Some(&parcel);

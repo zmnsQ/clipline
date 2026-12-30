@@ -310,7 +310,7 @@ impl Routine {
                 }
                 out.pose.frame = Frame::Look(self.right);
             }
-            Phase::Meet(_) => {
+            Phase::Meet(origin) => {
                 let goal = position(size, normalize(size, mouse.unwrap_or(at) - vec2(0., 24.)));
                 let d = goal - at;
                 let length = d.length();
@@ -323,7 +323,9 @@ impl Routine {
                     speed = (self.speed + dt * 7800.).min(630.);
                     let step = (length * (1. - (-dt * 13.).exp())).min(dt * speed);
                     out.at += d * (step / length);
-                    out.pose.moving = true;
+                    // A drag crossing the edge of the silhouette for one
+                    // frame should not flash a full running stride.
+                    out.pose.moving = out.at.distance(origin) > STEP * 0.16;
                     out.animate();
                 }
                 out.pose.expecting = true;
@@ -332,9 +334,16 @@ impl Routine {
                 }
             }
             Phase::Return { from, start } => {
-                let t = (now - start) as f32 / (from.distance(home) / 185.).clamp(0.55, 2.25);
+                let distance = from.distance(home);
+                let shuffle = distance < STEP * 0.42;
+                let duration = if shuffle {
+                    0.24
+                } else {
+                    (distance / 185.).clamp(0.55, 2.25)
+                };
+                let t = (now - start) as f32 / duration;
                 out.at = from.lerp(home, smooth(t));
-                out.pose.moving = t < 0.98;
+                out.pose.moving = !shuffle && t < 0.98;
                 if t >= 1. {
                     self.phase = Phase::Wait(now + 6. + 8. * self.rng.f64());
                     out.at = home;
@@ -647,6 +656,29 @@ mod tests {
             hover: true,
             ..cursor(now, x, true, true)
         }
+    }
+
+    #[test]
+    fn grazing_a_file_never_flashes_a_full_running_stride() {
+        let mut r = seeded();
+        let home = r.tick(idle(0.)).at;
+        let meet = r.tick(file(0.2, 1220.));
+        assert!(meet.pose.expecting && !meet.pose.moving);
+        assert!(meet.at.distance(home) > 1.);
+        let hold = r.tick(Input {
+            busy: true,
+            ..idle(0.3)
+        });
+        assert_eq!(hold.at, meet.at);
+        let mut left = meet.at.distance(home);
+        for i in 0..30 {
+            let next = r.tick(idle(0.7 + f64::from(i) / 60.));
+            assert!(!matches!(next.pose.frame, Frame::Trot(..)));
+            let distance = next.at.distance(home);
+            assert!(distance <= left);
+            left = distance;
+        }
+        assert_eq!(left, 0.);
     }
 
     #[test]

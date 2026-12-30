@@ -1,5 +1,7 @@
-//! One clock and one hand position for the cat/dog, paper and peg.
+//! One clock and a shared point of contact for the cat/dog, paper and peg.
 //! No offscreen buffers, physics threads or timers while the pet is idle.
+mod cat;
+mod dog;
 use super::*;
 use motion::{ease_out, smooth};
 use std::f32::consts::PI;
@@ -47,6 +49,7 @@ pub(super) struct Catch {
     pub kind: u8,
     pub reach: f32,
     pub count: usize,
+    pub flair: incoming::Flair,
 }
 
 fn bell(t: f32, begin: f32, end: f32) -> f32 {
@@ -77,123 +80,89 @@ impl Catch {
     fn direction(self) -> f32 {
         ((self.dest.x - self.center.x) / 115.).clamp(-1., 1.)
     }
-    fn wind(self) -> f32 {
-        bell(self.age, 0.32, 0.655)
+    fn aim(self) -> f32 {
+        // On a nearly vertical throw, the pet can still cock its head.
+        let x = self.direction();
+        x + self.flair.lead * 0.47 * (1. - x.abs())
     }
-    fn push(self) -> f32 {
-        smooth((self.age - 0.51) / (THROW - 0.51))
+    fn incoming(self) -> Vec2 {
+        ((self.origin - self.center) / 78.).clamp(Vec2::splat(-1.), Vec2::splat(1.))
     }
-    fn jump(self) -> f32 {
-        let t = ((self.age - 0.56) / 0.36).clamp(0., 1.);
-        let lift = if self.kind < 2 { 9. } else { 12. };
-        4. * t * (1. - t) * lift
-    }
-    fn body(self) -> Pos2 {
-        let push = self.push() * (1. - smooth((self.age - 0.74) / 0.24));
-        self.center
-            + vec2(
-                self.direction() * (4.6 * push - 2.8 * self.wind()),
-                -self.jump(),
-            )
-    }
-    // A small compression on contact, a squeeze against the collar, then
-    // a deeper dip in the opposite direction to the actual throw.
-    fn hand(self) -> Pos2 {
-        let t = self.age;
-        let side = self.direction();
-        self.body()
-            + vec2(
-                5. * ((self.origin.x - self.center.x) / 68.).clamp(-1., 1.)
-                    * (1. - smooth(t / 0.30))
-                    + side * (16. * self.push() - 4. * self.wind()),
-                31. + 4. * bell(t, 0.095, 0.29) - 1.5 * bell(t, 0.22, 0.46) + 5.5 * self.wind()
-                    - 25. * self.push(),
-            )
-    }
-    fn release(self) -> Pos2 {
-        Self { age: THROW, ..self }.hand()
-    }
-    fn progress(self, index: usize) -> f32 {
-        let delay = landing_delay(index);
-        ((self.age - THROW - 0.5 * delay) / (LAND - THROW + 0.5 * delay - HANDOFF)).clamp(0., 1.)
-    }
-    fn point(self, dest: Pos2, index: usize) -> Pos2 {
-        let t = self.progress(index);
-        let shift = index as f32 * 4. * (1. - smooth(t * 1.6));
-        let stack = vec2(-shift, -shift);
-        if self.age < THROW {
-            let f = smooth(self.age / 0.195);
-            return self.origin.lerp(self.hand(), f) + stack
-                - vec2(0., 8. * bell(self.age, 0., 0.195));
+    pub(super) fn pose(self) -> pet::CatchPose {
+        if self.kind < 2 {
+            self.cat()
+        } else {
+            self.dog()
         }
-        arc(self.release(), dest, t) + stack
+    }
+    // Only while a file is actually hovering. Run this on the pointer
+    // clock, independent of the as-yet unchosen release gesture.
+    pub(super) fn anticipate(self, pose: &mut pet::CatchPose, now: f64) {
+        let cycle = |speed: f64| (now * speed).sin() as f32 * self.reach;
+        match self.kind {
+            0 => {
+                pose.paws[0].y += 1.8 * cycle(5.1);
+                pose.paws[1].y += 1.8 * cycle(5.1);
+                pose.swish += 0.11 * cycle(6.4);
+            }
+            1 => {
+                pose.paws[1].y -= 4.2 * cycle(9.2);
+                pose.tilt += 0.04 * cycle(4.1);
+                pose.swish += 0.17 * cycle(10.8);
+            }
+            2 => {
+                pose.swish += 0.24 * cycle(22.);
+                pose.sink += 0.23 * cycle(12.);
+                pose.ear[0] += 0.075 * cycle(9.);
+            }
+            _ => {
+                pose.swish += 0.18 * cycle(13.);
+                pose.tilt += 0.036 * cycle(4.6);
+                pose.jaw += 0.11 * cycle(11.);
+            }
+        }
     }
 
-    pub(super) fn pose(self) -> pet::CatchPose {
-        let t = self.age;
-        let step = self.direction();
-        let at = self.body();
-        let incoming = ((self.origin - self.center) / 78.).clamp(Vec2::splat(-1.), Vec2::splat(1.));
-        let follow = self.point(self.dest, 0);
-        let track = ((follow - at + vec2(0., 15.)) / 95.).clamp(Vec2::splat(-1.), Vec2::splat(1.));
-        let launch = smooth((t - 0.48) / 0.22);
-        let high = smooth((t - 0.59) / 0.16);
-        let settle = smooth((t - LAND - 0.04) / 0.35);
-        let down = lerp(incoming..=vec2(0., 1.), smooth(t / 0.2));
-        let focus = lerp(down..=vec2(step, -1.), launch);
-        let look = lerp(focus..=track, high) * (1. - settle);
-        let tail = if self.kind < 2 { 9. } else { 19. };
-        let mut pads = [Pos2::ZERO; 2];
-        for (i, pad) in pads.iter_mut().enumerate() {
-            let side = i as f32 * 2. - 1.;
-            let reach = self.reach.max(smooth(t / 0.095));
-            let close = smooth((t - 0.064 - 0.018 * side) / 0.146);
-            let ready = at
-                + lerp(
-                    vec2(side * 13., 50.)
-                        ..=vec2(
-                            side * 33. + 4. * incoming.x,
-                            10. + 6. * incoming.y + side * incoming.x * 2.,
-                        ),
-                    reach,
-                );
-            let grasp = self.hand()
-                + vec2(
-                    side * (19.5 + (self.count.min(3) as f32 - 1.).max(0.) + 7. * self.push()),
-                    1. + side * (1.6 - 2.4 * self.push()),
-                );
-            let throw = at + vec2(side * 30. + step * 10., 4. - 5. * side * step);
-            let rest = at + vec2(side * 13., 50.);
-            *pad = ready
-                .lerp(grasp, close)
-                .lerp(throw, smooth((t - THROW) / 0.104))
-                .lerp(rest, smooth((t - 0.765 + 0.025 * side * step) / 0.31));
+    fn progress(self, index: usize) -> f32 {
+        let delay = landing_delay(index);
+        // The whole stack leaves at once. Vary flight time, not release
+        // time, so no page can hang in mid-air beside an open jaw.
+        ((self.age - THROW) / (LAND - THROW + delay - HANDOFF)).clamp(0., 1.)
+    }
+    // Freeze the release pose when the paper leaves. Later head and
+    // paw follow-through must not pull a flying sheet back to the pet.
+    fn holding(self) -> Self {
+        Self {
+            age: self.age.min(THROW),
+            ..self
         }
-        let sink = 1.35 * bell(t, 0.085, 0.345) + 1.65 * self.wind() - 0.58 * bell(t, 0.59, 0.83)
-            + 1.05 * bell(t, 0.82, 1.075)
-            + 0.52 * bell(t, LAND - 0.055, LAND + 0.23);
-        let flick = |side: f32| {
-            side * (0.10 * bell(t, 0.12, 0.39) - 0.15 * bell(t, 0.54, 0.81)
-                + 0.09 * bell(t, 0.84, 1.06))
-                + 0.048 * step * bell(t, 0.56, 1.03)
+    }
+
+    fn point(self, dest: Pos2, index: usize) -> Pos2 {
+        let t = self.progress(index);
+        let contact = self.holding();
+        let dog = self.kind >= 2;
+        let grip = if dog { contact.bite() } else { contact.hand() };
+        let shift = index as f32 * 4. * (1. - smooth(t * 1.6));
+        let stack = if dog {
+            Vec2::ZERO
+        } else {
+            vec2(-shift, -shift)
         };
-        pet::CatchPose {
-            at,
-            paws: pads,
-            planted: t >= 1.09,
-            curl: (1. - self.reach.max(smooth(t / 0.10)))
-                .max(smooth((t - 0.117) / 0.105) * (1. - smooth((t - 0.584) / 0.10)))
-                .max(smooth((t - 0.78) / 0.165)),
-            look,
-            sink,
-            tilt: step * (0.072 * bell(t, 0.51, 0.97) - 0.046 * self.wind())
-                + 0.026 * bell(t, 0.09, 0.39),
-            blink: (bell(t, 0.14, GRASP) * 1.55)
-                .min(1.)
-                .max(bell(t, LAND - 0.01, LAND + 0.21)),
-            ear: [flick(-1.), flick(1.)],
-            swish: 0.18 * (tail * t).sin() * (1. - settle),
+        if self.age < THROW {
+            let f = if dog {
+                self.approach()
+            } else {
+                smooth(self.age / 0.195)
+            };
+            let lift = if dog {
+                0.
+            } else {
+                8. * bell(self.age, 0., 0.195)
+            };
+            return self.origin.lerp(grip, f) + stack - vec2(0., lift);
         }
+        arc(grip, dest, t) + stack
     }
 }
 
@@ -252,19 +221,24 @@ pub(super) fn accents(p: &Painter, hits: &mut Vec<Rect>, catch: Catch, pose: pet
             );
         }
     }
+    let glint = if catch.kind >= 2 {
+        pose.mouth(catch.kind) - vec2(0., 8.)
+    } else {
+        pose.at
+    };
     for (side, dt) in [(-1., 0.), (1., 0.044)] {
         let f = bell(t, 0.13 + dt, 0.51 + dt);
         let d = ease_out((t - 0.13 - dt) / 0.42);
         mark(
             p,
             hits,
-            pose.at + vec2(side * (34. + 17. * d), 22. - 17. * d),
+            glint + vec2(side * (34. + 17. * d), 22. - 17. * d),
             f * 7.4,
         );
         mark(
             p,
             hits,
-            pose.at + vec2(side * (38. + 22. * d), 29. - 8. * d),
+            glint + vec2(side * (38. + 22. * d), 29. - 8. * d),
             f * 3.7,
         );
     }
@@ -295,9 +269,22 @@ impl Target {
         .at(rect.center());
         let mut at = catch.point(end, index);
         let bank = 0.24 * catch.direction() * (PI * t).sin() * (1. - opening);
-        let angle = bank - 0.115 * index as f32 * in_hand + 0.16 * (1. - smooth(catch.age / 0.235))
-            - 0.1 * catch.direction() * catch.wind() * in_hand
+        let held = catch.holding();
+        let grip_angle = if catch.kind >= 2 {
+            held.swing()
+        } else {
+            held.bank()
+        };
+        let angle = bank
+            + (grip_angle - 0.148 * index as f32) * in_hand
+            + 0.16 * (1. - smooth(catch.age / 0.235))
             + angle * opening;
+        if catch.kind >= 2 {
+            // Rotate all sheets about their common bite, not their centres.
+            // As they leave the muzzle the pivot moves into the paper.
+            let pivot = (size.y * 0.5 - 0.85) * catch.approach() * in_hand;
+            at += emath::Rot2::from_angle(angle) * vec2(0., pivot);
+        }
         let half = (size.y * angle.cos().abs() + size.x * angle.sin().abs()) * 0.5;
         let clearance = at.y - half;
         if clearance < 18. {
@@ -396,6 +383,11 @@ mod tests {
             age,
             count: 3,
             reach: 1.,
+            flair: incoming::Flair {
+                kind,
+                lead: 1.,
+                ..Default::default()
+            },
         }
     }
 
@@ -414,7 +406,7 @@ mod tests {
     #[test]
     fn the_paper_is_held_between_two_paws_until_the_push() {
         let pet = pos2(770., 530.);
-        for kind in 0..4 {
+        for kind in 0..2 {
             for x in [140., 1400.] {
                 let end = pos2(x, 130.);
                 let frame = |age| sample(kind, pet, end, age);
@@ -442,6 +434,112 @@ mod tests {
                 assert!((release.at.x - pet.x) * (end.x - pet.x) > 0.);
                 assert_eq!(frame(1.2).pose().at, pet);
                 assert!(frame(1.2).pose().planted);
+            }
+        }
+    }
+
+    #[test]
+    fn each_dog_jumps_bites_the_top_edge_and_turns_into_the_throw() {
+        let at = pos2(512., 419.);
+        for kind in [2, 3] {
+            for x in [118., 945.] {
+                let side = (x - at.x).signum();
+                let dest = pos2(x, 156.);
+                for take in 0..3 {
+                    let frame = |age| Catch {
+                        flair: incoming::Flair {
+                            kind,
+                            take,
+                            lead: -side,
+                            energy: side,
+                        },
+                        ..sample(kind, at, dest, age)
+                    };
+                    let grab = frame(0.21).pose();
+                    assert!(grab.bite && grab.at.y < at.y - 14.);
+                    assert!(grab.paws.iter().all(|paw| paw.y > grab.mouth(kind).y + 20.));
+                    assert_eq!(frame(GRASP).pose().at.y, at.y);
+                    let swing = frame(THROW).pose();
+                    assert!(!swing.bite);
+                    assert!(side * (swing.mouth(kind).x - frame(0.51).bite().x) > 10.);
+                    assert_eq!(frame(1.2).pose().at, at);
+                    for index in 0..PREVIEWS {
+                        assert!(frame(THROW + 0.001).progress(index) > 0.);
+                        let target = Target {
+                            index,
+                            id: 9,
+                            rect: Rect::from_center_size(dest, vec2(210., 184.)),
+                            angle: 0.05,
+                            cover: false,
+                        };
+                        for photo in [false, true] {
+                            for n in 21..=65 {
+                                let c = frame(n as f32 / 100.);
+                                let (r, rot, _) = target.geometry(c, photo);
+                                assert!(c.pose().bite);
+                                assert!(rot.at(r.center_top()).distance(c.pose().mouth(kind)) < 1.);
+                            }
+                            let before = target.geometry(frame(THROW - 0.0001), photo);
+                            let after = target.geometry(frame(THROW + 0.0001), photo);
+                            assert!(before.0.center().distance(after.0.center()) < 0.5);
+                            assert!((before.1.angle - after.1.angle).abs() < 0.002);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gestures_vary_by_pet_and_batch_without_changing_the_landing() {
+        let at = pos2(817., 609.);
+        let slot = Layout::scaled(1080., 1.).slot(0, 24);
+        let target = Target {
+            index: 0,
+            id: 24,
+            rect: slot.rect,
+            angle: slot.landing(0.51).angle,
+            cover: false,
+        };
+        let mut signatures: Vec<Vec<f32>> = Vec::new();
+        for kind in 0..4 {
+            for take in 0..3 {
+                let frame = |age| Catch {
+                    flair: incoming::Flair {
+                        kind,
+                        take,
+                        lead: 1.,
+                        energy: 0.,
+                    },
+                    ..sample(kind, at, target.rect.center(), age)
+                };
+                let sample = |t| {
+                    let pose = frame(t).pose();
+                    let (paper, turn, _) = target.geometry(frame(t), true);
+                    [
+                        pose.at.x,
+                        pose.at.y,
+                        pose.paws[0].x,
+                        pose.paws[1].y,
+                        paper.center().x,
+                        paper.center().y,
+                        turn.angle * 30.,
+                    ]
+                };
+                let signature: Vec<f32> = [0.18, 0.32, 0.42, 0.51, 0.68, 0.77]
+                    .into_iter()
+                    .flat_map(sample)
+                    .collect();
+                for prior in &signatures {
+                    assert!(signature.iter().zip(prior).any(|(a, b)| (a - b).abs() > 2.));
+                }
+                signatures.push(signature);
+                let (paper, turn, _) = target.geometry(frame(LAND), true);
+                assert!(
+                    turn.at(paper.center_top())
+                        .distance(target.rect.center_top())
+                        < 0.002
+                );
             }
         }
     }

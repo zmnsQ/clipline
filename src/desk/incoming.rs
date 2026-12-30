@@ -4,12 +4,21 @@ use super::*;
 use history::drops::{Batch, Prepared};
 use std::{collections::VecDeque, io, sync::mpsc, thread};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Flair {
+    pub(super) kind: u8,
+    pub(super) take: u8,
+    pub(super) energy: f32,
+    pub(super) lead: f32,
+}
+
 pub(super) struct Offer {
     pub origin: Pos2,
     pub count: usize,
     pub start: f64,
     pub name: String,
     pub image: bool,
+    pub(super) flair: Flair,
 }
 struct Pending {
     batch: Batch,
@@ -24,9 +33,27 @@ struct Active {
 pub(super) struct Queue {
     waiting: VecDeque<Pending>,
     active: Option<Active>,
+    last_take: [Option<u8>; pet::NAMES.len()],
 }
 
 impl Queue {
+    // Draw once on drop, so decoding and repeated paints keep the same gesture.
+    fn next_flair(&mut self, kind: u8) -> Flair {
+        let kind = kind.min(3);
+        let last = &mut self.last_take[usize::from(kind)];
+        let take = match *last {
+            Some(previous) => (previous + fastrand::u8(1..=2)) % 3,
+            None => fastrand::u8(0..3),
+        };
+        *last = Some(take);
+        Flair {
+            kind,
+            take,
+            energy: fastrand::f32() * 2. - 1.,
+            lead: if fastrand::bool() { -1. } else { 1. },
+        }
+    }
+
     pub(super) fn offer(&self) -> Option<&Offer> {
         self.active
             .as_ref()
@@ -68,6 +95,7 @@ impl App {
                         .iter()
                         .any(|suffix| ext.eq_ignore_ascii_case(suffix))
                 });
+        let flair = queue.next_flair(self.store.data.pet);
         queue.waiting.push_back(Pending {
             offer: Offer {
                 count: files.len(),
@@ -75,6 +103,7 @@ impl App {
                 start: self.clock,
                 image,
                 name,
+                flair,
             },
             batch: Batch::new(files),
         });
@@ -89,6 +118,7 @@ impl App {
             // Hold a rapid second delivery in the decoder channel until the
             // last visible clip closes. Files were already opened on drop.
             if motion::enabled(ctx)
+                && !self.store.data.pet_still
                 && let Some(previous) = &self.desk.parcel
             {
                 let ready = previous.ready_at();
@@ -107,6 +137,7 @@ impl App {
                 count,
                 origin,
                 start,
+                flair,
                 ..
             } = active.offer;
             self.desk.incoming.active = None;
@@ -131,6 +162,7 @@ impl App {
                         skipped: count.saturating_sub(ids.len()),
                         ids,
                         origin,
+                        flair,
                         start: start.max(self.clock - f64::from(GRASP)),
                     });
                     self.desk.play = None;
@@ -155,6 +187,26 @@ impl App {
             } else {
                 self.desk.incoming.active = Some(Active { receive, offer });
                 break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_pet_avoids_its_own_last_take_across_switches() {
+        let mut queue = Queue::default();
+        let mut previous = [None; pet::NAMES.len()];
+        for _ in 0..32 {
+            for (kind, last) in previous.iter_mut().enumerate() {
+                let flair = queue.next_flair(kind as u8);
+                assert_eq!(flair.kind as usize, kind);
+                assert!(flair.take < 3 && (-1.0..=1.0).contains(&flair.energy));
+                assert_eq!(flair.lead.abs(), 1.);
+                assert_ne!(last.replace(flair.take), Some(flair.take));
             }
         }
     }

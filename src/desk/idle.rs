@@ -225,6 +225,7 @@ mod tests {
             origin: Pos2::ZERO,
             start: 0.,
             skipped: 0,
+            flair: Default::default(),
         });
         assert!(desk.using_line(&ctx));
     }

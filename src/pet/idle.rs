@@ -194,27 +194,46 @@ pub(super) struct Stance {
     pub lean: f32,
 }
 
+// The same neck transform is sampled by the renderer and the paper. A
+// held sheet must stay in the mouth even during a sharp turn or a landing.
+struct Head {
+    shift: Vec2,
+    turn: Rot2,
+    neck: Pos2,
+}
+impl Head {
+    fn map(&self, local: Pos2) -> Pos2 {
+        self.neck + self.shift + self.turn * (local - self.neck)
+    }
+}
+
+impl Stance {
+    fn head(self, kind: usize, beat: Beat) -> Head {
+        let pose = self.pose;
+        let forward = pose.look.x * 5. + beat.turn * 3.8 + self.lean * 66.;
+        let rise = beat.breath * 3.5 - pose.look.y * 4. - self.sink * 13.;
+        let turn = beat.turn * 0.068 + pose.look.x * 0.071 + self.lean + pose.wag * 0.027;
+        let limit = match kind {
+            2 | 3 if self.raised_paws => 0.32,
+            3 => 0.105,
+            _ => 0.145,
+        };
+        Head {
+            shift: vec2(forward, -rise + beat.nod * 4.7),
+            turn: Rot2::from_angle(turn.clamp(-limit, limit)),
+            neck: BONES[kind].neck,
+        }
+    }
+
+    fn project(self, point: Pos2) -> Pos2 {
+        self.at + vec2(0., 63.) + (point - pos2(0., 353.)) * super::scale::PORTRAIT
+    }
+}
+
 fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
-    let Stance {
-        at,
-        pose,
-        raised_paws,
-        sink,
-        lean,
-    } = stance;
     let body = BONES[kind];
-    let scale = super::scale::PORTRAIT;
-    let soles = at + vec2(0., 63.);
-    let base = pos2(0., 353.);
-    let forward = pose.look.x * 5. + beat.turn * 3.8 + lean * 66.;
-    let rise = beat.breath * 3.5 - pose.look.y * 4. - sink * 13.;
-    let shoulders = vec2(forward * 0.46, -rise * 0.6);
-    let nod = vec2(forward, -rise + beat.nod * 4.7);
-    // The neck has a physical stop when a glance and a turn coincide.
-    let turn = beat.turn * 0.068 + pose.look.x * 0.071 + lean + pose.wag * 0.027;
-    let limit = if kind == 3 { 0.105 } else { 0.145 };
-    let head = Rot2::from_angle(turn.clamp(-limit, limit));
-    let neck = |v: Pos2| body.neck + nod + head * (v - body.neck);
+    let head = stance.head(kind, beat);
+    let shoulders = vec2(head.shift.x * 0.46, (head.shift.y - beat.nod * 4.7) * 0.6);
     let atlas = vec2(WIDTH as f32, HEIGHT as f32);
     let mut mesh = Mesh::with_texture(id);
     mesh.vertices.reserve(40);
@@ -235,19 +254,19 @@ fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
                 4 | 5 => {
                     let joint = body.ears[index - 4];
                     let lag = if kind == 3 {
-                        -beat.turn * 0.036 - lean * 0.6
+                        -beat.turn * 0.036 - stance.lean * 0.6
                     } else {
                         0.
                     };
-                    neck(joint + Rot2::from_angle(beat.ear[index - 4] + lag) * (v - joint))
+                    head.map(joint + Rot2::from_angle(beat.ear[index - 4] + lag) * (v - joint))
                 }
-                _ => neck(v),
+                _ => head.map(v),
             };
-            vertex.pos = soles + (point - base) * scale;
+            vertex.pos = stance.project(point);
         }
     };
     for (index, part_bounds) in PARTS.into_iter().enumerate() {
-        let [x, y, w, h, u, v] = if raised_paws && index == 1 {
+        let [x, y, w, h, u, v] = if stance.raised_paws && index == 1 {
             receive::TORSO
         } else {
             part_bounds
@@ -277,7 +296,9 @@ fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
                 Vec2::splat(side),
                 3,
             );
-            if open > 0.035 {
+            // Below this aperture the highlight and lashes collapse
+            // into parallel dark lines. Leave the closed lash visible.
+            if open > 0.27 {
                 let height = side * open;
                 part(
                     eye - vec2(half, height * 0.5),

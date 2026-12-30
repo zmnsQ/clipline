@@ -279,12 +279,13 @@ impl App {
     ) {
         let p = &ui.painter().clone();
         let ctx = &ui.ctx().clone();
-        let kind = self.store.data.pet.min(3);
+        let active = motion::enabled(ctx) && !self.store.data.pet_still;
+        let actor = self.desk.delivering_kind(self.clock).filter(|_| active);
+        let kind = actor.unwrap_or(self.store.data.pet).min(3);
         let behavior = self.desk.life.pose;
         let over_target = drag;
         let drag = over_target || behavior.expecting;
         let pending = self.desk.incoming.offer().is_some();
-        let active = motion::enabled(ctx) && !self.store.data.pet_still;
         if active {
             self.desk.player.prepare(ctx, kind)
         }
@@ -323,10 +324,10 @@ impl App {
             && !self.desk.aim
             && !self.outgoing.active();
         let hovered = enabled && pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
-        if hovered {
+        if hovered && actor.is_none() {
             ctx.set_cursor_icon(CursorIcon::Grab);
         }
-        let gesture = if enabled {
+        let gesture = if enabled && actor.is_none() {
             ctx.input(|i| self.desk.gesture(i))
         } else {
             self.desk.pet_press = None;
@@ -425,7 +426,7 @@ impl App {
             .map(|t| (now - t) as f32)
             .unwrap_or(f32::INFINITY);
         let delivering = drag || pending || age < DELIVERY_TIME;
-        let handling = animated && (drag || pending || age < SETTLED);
+        let handling = active && (drag || pending || age < SETTLED);
         let reach = motion::fade(
             ctx,
             id.with("outstretched"),
@@ -456,7 +457,7 @@ impl App {
         } else {
             0.
         };
-        if animated && (entry < 0.6 || age < SETTLED) {
+        if (animated && entry < 0.6) || (active && age < SETTLED) {
             ctx.request_repaint();
         }
         let happy = age < DELIVERY_TIME;
@@ -519,18 +520,18 @@ impl App {
         let parcel = self.desk.parcel.as_ref().filter(|_| offer.is_none());
         let first = targets.iter().find(|t| t.index == 0);
         let dest = first.map_or(pos2(140., 130.), |t| t.rect.center());
-        let (origin, t, count) = if let Some(offer) = offer {
+        let (origin, t, count, flair) = if let Some(offer) = offer {
             let age = (now - offer.start) as f32;
-            if animated && age < 0.57 {
+            if active && age < 0.57 {
                 ctx.request_repaint();
             } else if age <= 0.70 {
                 ctx.request_repaint_after(Duration::from_secs_f32(0.71 - age));
             }
-            (offer.origin, age.clamp(0., GRASP), offer.count)
+            (offer.origin, age.clamp(0., GRASP), offer.count, offer.flair)
         } else if let Some(parcel) = parcel {
-            (parcel.origin, age, parcel.ids.len())
+            (parcel.origin, age, parcel.ids.len(), parcel.flair)
         } else {
-            (pointer.unwrap_or(c), 0., 0)
+            (pointer.unwrap_or(c), 0., 0, incoming::Flair::default())
         };
         let catch = delivery::Catch {
             center: friend,
@@ -540,10 +541,18 @@ impl App {
             kind,
             reach,
             count,
+            flair,
         };
         let gesturing = active && (handling || reach > 0.01) && !behavior.moving;
-        let rig = gesturing.then(|| catch.pose());
-        let lift = rig.map_or(0., |pose| (friend.y - pose.at.y).max(0.));
+        let rig = gesturing.then(|| {
+            let mut pose = catch.pose();
+            if drag && !pending && !happy {
+                catch.anticipate(&mut pose, now);
+                ctx.request_repaint_after(Duration::from_secs_f32(1. / 30.));
+            }
+            pose
+        });
+        let lift = rig.map_or(0., |pose| (friend.y - pose.at.y).clamp(0., 20.));
         let foot = center(
             friend.x,
             c.y + fetch.floor + 63.,
@@ -706,9 +715,7 @@ impl App {
                 );
             }
         }
-        let speech = self
-            .desk
-            .speech(over_target, &self.store.data, now, animated);
+        let speech = self.desk.speech(over_target, &self.store.data, now, active);
         let speaking = delivering || speech.as_ref().is_some_and(|(_, alpha)| *alpha > 0.001);
         if let Some((text, alpha)) = speech
             && alpha > 0.001
@@ -1424,6 +1431,32 @@ mod tests {
     }
 
     #[test]
+    fn preview_and_actor_survive_filtering_and_switching_until_the_last_peg() {
+        let mut desk = Desk::default();
+        let parcel = Parcel {
+            ids: vec![10, 7, 5, 9],
+            flair: incoming::Flair {
+                kind: 3,
+                ..Default::default()
+            },
+            start: 7.,
+            origin: Pos2::ZERO,
+            skipped: 0,
+        };
+        let ready = parcel.ready_at();
+        desk.parcel = Some(parcel);
+        for id in [10, 7, 5] {
+            assert!(desk.flying_preview(id));
+        }
+        assert!(!desk.flying_preview(9));
+        assert_eq!(desk.delivering_kind(7.2), Some(3));
+        assert_eq!(desk.delivering_kind(ready - 0.01), Some(3));
+        assert_eq!(desk.delivering_kind(ready), None);
+        desk.parcel = None;
+        assert!(!desk.flying_preview(10));
+    }
+
+    #[test]
     fn feedback_ends_even_when_the_pointer_does_not_move() {
         let mut desk = Desk::default();
         let data = Library::default();
@@ -1438,6 +1471,7 @@ mod tests {
         assert!(desk.speech(false, &data, 6., false).is_none());
         desk.parcel = Some(Parcel {
             ids: vec![1],
+            flair: Default::default(),
             start: 7.,
             origin: Pos2::ZERO,
             skipped: 0,
