@@ -72,11 +72,6 @@ impl Notes {
     pub fn open(&mut self, id: u64) {
         self.pending.push(Some(id));
     }
-    pub fn unmount(&mut self) {
-        for p in &mut self.papers {
-            p.mounted = false;
-        }
-    }
     pub fn flush(&mut self, store: &mut Store) {
         for p in &mut self.papers {
             if store.data.find(p.id).is_some() && (p.modified.is_some() || p.data.is_blank(&p.text))

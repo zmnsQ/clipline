@@ -20,20 +20,6 @@ impl Pins {
         self.pending = Some((id, desktop));
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.open.is_empty()
-    }
-
-    pub fn unmount(&self) {
-        for (id, photo) in &self.open {
-            platform::desktop::forget_reference(&title(*id));
-            let mut photo = photo.lock().unwrap();
-            photo.mounted = false;
-            photo.grab = None;
-            photo.corner = None;
-        }
-    }
-
     pub fn show(
         &mut self,
         ctx: &Context,

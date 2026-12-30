@@ -1,7 +1,6 @@
 use super::selection::Snapshot;
 use image::RgbaImage;
-use raw_window_handle::RawWindowHandle;
-use std::{mem::size_of, ptr::null_mut, thread::sleep, time::Duration};
+use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::*,
@@ -10,7 +9,7 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::{GetCursorPos, IsWindowVisible, SW_HIDE, SW_SHOW, ShowWindow},
+        WindowsAndMessaging::GetCursorPos,
     },
 };
 
@@ -42,13 +41,14 @@ pub fn private_entry() -> bool {
     })
 }
 
-pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
-    let RawWindowHandle::Win32(handle) = handle else {
-        return Err("找不到应用窗口".into());
-    };
-    let hwnd = handle.hwnd.get() as *mut _;
-    // SAFETY: called on the window's thread during eframe::App::update. Its
-    // backing window lives throughout this function, including restoration.
+pub(super) type Display = RECT;
+
+pub(super) fn read_screen(rect: Display) -> Result<RgbaImage, String> {
+    read_display(rect).ok_or_else(|| "无法截取屏幕".into())
+}
+
+pub fn snapshot() -> Result<Snapshot, String> {
+    // SAFETY: the cursor, monitor information and DPI outputs are local.
     unsafe {
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
@@ -67,18 +67,10 @@ pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
         } else {
             1.0
         };
-        let visible = IsWindowVisible(hwnd) != 0;
-        if visible {
-            ShowWindow(hwnd, SW_HIDE);
-            sleep(Duration::from_millis(140));
-        }
         let rect = info.rcMonitor;
-        let pixels = read_display(rect);
-        if visible {
-            ShowWindow(hwnd, SW_SHOW);
-        }
-        let image = pixels.ok_or("无法截取屏幕")?;
+        let image = read_screen(rect)?;
         Ok(Snapshot {
+            source: rect,
             position: egui::pos2(rect.left as f32 / scale, rect.top as f32 / scale),
             size: egui::vec2(image.width() as f32, image.height() as f32) / scale,
             image,

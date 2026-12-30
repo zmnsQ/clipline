@@ -23,7 +23,7 @@ mod native;
 mod selection;
 #[cfg(any(windows, target_os = "macos", test))]
 mod status;
-pub use selection::Selection;
+pub(crate) use selection::{Capture, Selection};
 #[cfg(any(windows, target_os = "macos"))]
 pub use status::Action;
 

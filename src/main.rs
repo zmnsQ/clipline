@@ -56,6 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_rgba8();
     let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_titlebar_shown(false)
             .with_inner_size([1340., 860.])
             .with_transparent(true)
             .with_drag_and_drop(true)
@@ -590,18 +592,12 @@ impl eframe::App for App {
             self.message(format!("{} · {}", note.title, note.text));
         }
         self.views(ctx, frame);
-        self.web.show(
-            ctx,
-            frame,
-            &self.store,
-            self.windows.capture.is_some() || self.selection.is_some() || self.toolbox.simulating(),
-        );
-        if self.store.data.immersive && self.windows.capture.is_none() && self.selection.is_none() {
+        self.web
+            .show(ctx, frame, &self.store, self.toolbox.simulating());
+        if self.store.data.immersive {
             self.toolbox.show(ctx, self.desk.work_rect(ctx));
-        } else if !self.store.data.immersive {
-            self.toolbox.leave_desktop();
         } else {
-            self.toolbox.dismiss();
+            self.toolbox.leave_desktop();
         }
         #[cfg(windows)]
         {

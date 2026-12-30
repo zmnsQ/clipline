@@ -3,7 +3,19 @@ use super::native;
 use crate::editor::Gesture;
 use crate::editor::quick::{Finish, Quick};
 
-type Outcome = Option<Result<(Finish, RgbaImage), ()>>;
+pub(crate) enum Capture {
+    Cancelled,
+    Failed(String),
+    Image(Finish, RgbaImage),
+}
+
+#[derive(Clone, Copy)]
+struct Request {
+    command: Finish,
+    crop: (u32, u32, u32, u32),
+}
+type Outcome = Option<Result<Request, ()>>;
+
 const ACCENT: Color32 = Color32::from_rgb(29, 205, 170);
 use egui::{
     Align2, Color32, ColorImage, Context, CursorIcon, FontId, Key, LayerId, Painter, Pos2, Rect,
@@ -11,11 +23,12 @@ use egui::{
     ViewportId, pos2, vec2,
 };
 use image::{RgbaImage, imageops};
-use raw_window_handle::HasWindowHandle;
+use std::time::{Duration, Instant};
 
 const TITLE: &str = "晾剪 · 选择截图区域";
 
 pub(super) struct Snapshot {
+    pub source: native::Display,
     pub position: Pos2,
     pub size: Vec2,
     pub image: RgbaImage,
@@ -23,7 +36,9 @@ pub(super) struct Snapshot {
 
 pub struct Selection {
     pixels: RgbaImage,
-    texture: TextureHandle,
+    source: native::Display,
+    pending: Option<(Request, Instant)>,
+    fallback: Option<TextureHandle>,
     window: ViewportBuilder,
     crop: crop::Crop,
     quick: Quick,
@@ -34,11 +49,13 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn start(ctx: &Context, frame: &eframe::Frame) -> Result<Self, String> {
-        let handle = frame.window_handle().map_err(|e| e.to_string())?;
-        let snapshot = native::snapshot(handle.as_raw())?;
+    // X11 without a compositor cannot blend transparent windows. Only
+    // this development fallback needs a full-screen texture.
+    fn fallback(ctx: &Context, image: &RgbaImage) -> Option<TextureHandle> {
+        if !cfg!(target_os = "linux") || !super::desktop::clips_drawing() {
+            return None;
+        }
         let max_side = ctx.input(|i| i.max_texture_side as u32);
-        let image = &snapshot.image;
         let longest = image.width().max(image.height());
         let scaled;
         let preview = if longest > max_side {
@@ -53,15 +70,26 @@ impl Selection {
         } else {
             image
         };
-        let texture = ctx.load_texture(
+        Some(ctx.load_texture(
             "capture",
             ColorImage::from_rgba_unmultiplied(
                 [preview.width() as usize, preview.height() as usize],
                 preview.as_raw(),
             ),
             TextureOptions::LINEAR,
-        );
-        let zoom = ctx.zoom_factor();
+        ))
+    }
+
+    pub fn start(ctx: &Context) -> Result<Self, String> {
+        // The initial native pixels are for the magnifier and mosaic preview
+        // only. The compositor keeps playing the real desktop underneath.
+        let snapshot = native::snapshot()?;
+        let fallback = Self::fallback(ctx, &snapshot.image);
+        let zoom = if cfg!(target_os = "linux") {
+            ctx.pixels_per_point()
+        } else {
+            ctx.zoom_factor()
+        };
         let window = ViewportBuilder::default()
             .with_title(TITLE)
             .with_position((snapshot.position.to_vec2() / zoom).to_pos2())
@@ -69,6 +97,7 @@ impl Selection {
             .with_resizable(false)
             .with_decorations(false)
             .with_titlebar_shown(false)
+            .with_transparent(true)
             .with_taskbar(false)
             .with_active(true)
             .with_always_on_top();
@@ -78,13 +107,13 @@ impl Selection {
         let window = window
             .with_visible(false)
             .with_minimize_button(false)
-            .with_has_shadow(false)
-            .with_transparent(true);
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            .with_has_shadow(false);
         ctx.request_repaint();
         Ok(Self {
             pixels: snapshot.image,
-            texture,
+            source: snapshot.source,
+            pending: None,
+            fallback,
             window,
             crop: crop::Crop::default(),
             quick: Quick::default(),
@@ -99,23 +128,49 @@ impl Selection {
         self.quick.into_editor(image)
     }
 
-    /// None while selecting. A completed interaction returns the original-size
-    /// crop, or Err(()) if cancelled. Never crop the potentially scaled preview.
-    pub fn update(&mut self, ctx: &Context) -> Outcome {
-        // The window manager may give the freshly restored root keyboard
-        // focus. During selection both windows route these two keys here.
+    // Only retire the selector. Give its last present and the compositor
+    // time to remove the handles, shade and toolbar without blocking the UI.
+    pub fn update(&mut self, ctx: &Context) -> Option<Capture> {
+        if let Some((request, ready)) = self.pending {
+            if let Some(delay) = ready.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(delay);
+                return None;
+            }
+            // Release the lens buffer before allocating the final frame,
+            // especially on 4K and Retina monitors.
+            let dimensions = self.pixels.dimensions();
+            self.pixels = RgbaImage::default();
+            self.fallback = None;
+            let pixels = match native::read_screen(self.source) {
+                Ok(image) if image.dimensions() == dimensions => image,
+                Ok(_) => return Some(Capture::Failed("显示器分辨率已变化，请重新截图".into())),
+                Err(err) => return Some(Capture::Failed(err)),
+            };
+            return Some(request.finish(pixels, &mut self.quick));
+        }
         let (cancel, capture) =
             ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         let result = ctx.show_viewport_immediate(
             ViewportId::from_hash_of("clipline-region"),
             self.window.clone(),
-            |overlay, _| self.draw(overlay, cancel, capture),
-        );
-        if result.is_some() {
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.request_repaint();
+            |overlay, _| {
+                let action = self.draw(overlay, cancel, capture);
+                if action.is_some() {
+                    overlay.send_viewport_cmd(ViewportCommand::Visible(false));
+                }
+                #[cfg(windows)]
+                crate::graphics::present(overlay, true);
+                action
+            },
+        )?;
+        ctx.request_repaint();
+        match result {
+            Err(()) => Some(Capture::Cancelled),
+            Ok(request) => {
+                self.pending = Some((request, Instant::now() + Duration::from_millis(42)));
+                None
+            }
         }
-        result
     }
 
     fn draw(&mut self, ctx: &Context, cancel: bool, capture: bool) -> Outcome {
@@ -134,7 +189,10 @@ impl Selection {
         }
         let enter = capture || ctx.input(|i| i.key_pressed(Key::Enter));
         if enter && self.crop.area.is_none() {
-            return Some(Ok((Finish::Edit, std::mem::take(&mut self.pixels))));
+            return Some(Ok(Request {
+                command: Finish::Edit,
+                crop: (0, 0, self.pixels.width(), self.pixels.height()),
+            }));
         }
         #[cfg(target_os = "macos")]
         if !self.placed {
@@ -161,12 +219,17 @@ impl Selection {
         #[cfg(not(target_os = "macos"))]
         let image_rect = rect;
         let paint = ctx.layer_painter(LayerId::background());
-        paint.image(
-            self.texture.id(),
-            image_rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if let Some(texture) = &self.fallback {
+            paint.image(
+                texture.id(),
+                image_rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            // Give clear areas a hit-testable alpha on layered windows.
+            paint.rect_filled(rect, 0, Color32::from_black_alpha(1));
+        }
         let mut gesture = ctx.input(Gesture::read);
         let screen = rect.intersect(image_rect);
         if screen.width() < 2. || screen.height() < 2. {
@@ -225,14 +288,27 @@ impl Selection {
         if w == 0 || h == 0 {
             return None;
         }
-        // Keep editable objects separate from the captured pixels when
-        // handing the crop to the full editor. Flatten only final outputs.
-        let mut image = imageops::crop_imm(&self.pixels, x, y, w, h).to_image();
-        self.quick.rebase(vec2(x as f32, y as f32));
-        if command != Finish::Edit {
-            self.quick.apply(&mut image);
+        Some(Ok(Request {
+            command,
+            crop: (x, y, w, h),
+        }))
+    }
+}
+
+impl Request {
+    fn finish(self, pixels: RgbaImage, quick: &mut Quick) -> Capture {
+        let (x, y, w, h) = self.crop;
+        let mut image = if (w, h) == pixels.dimensions() {
+            pixels
+        } else {
+            imageops::crop_imm(&pixels, x, y, w, h).to_image()
+        };
+        // Keep editable objects separate until a final copy, pin or export.
+        quick.rebase(vec2(x as f32, y as f32));
+        if self.command != Finish::Edit {
+            quick.apply(&mut image);
         }
-        Some(Ok((command, image)))
+        Capture::Image(self.command, image)
     }
 }
 
@@ -279,6 +355,39 @@ fn pixel_bounds(area: Rect, screen: Rect, (w, h): (u32, u32)) -> (u32, u32, u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committing_a_live_selection_uses_the_new_frame_at_original_resolution() {
+        let fresh = RgbaImage::from_fn(80, 64, |x, y| image::Rgba([x as u8, y as u8, 193, 255]));
+        for command in [
+            Finish::Save,
+            Finish::Copy,
+            Finish::Pin,
+            Finish::Export,
+            Finish::Edit,
+        ] {
+            let request = Request {
+                command,
+                crop: (12, 11, 42, 30),
+            };
+            let Capture::Image(action, crop) = request.finish(fresh.clone(), &mut Quick::default())
+            else {
+                panic!("expected a screenshot");
+            };
+            assert_eq!(action, command);
+            assert_eq!(crop.dimensions(), (42, 30));
+            assert_eq!(crop[(0, 0)], fresh[(12, 11)]);
+            assert_eq!(crop[(41, 29)], fresh[(53, 40)]);
+        }
+        let request = Request {
+            command: Finish::Edit,
+            crop: (0, 0, 80, 64),
+        };
+        let Capture::Image(_, full) = request.finish(fresh.clone(), &mut Quick::default()) else {
+            panic!("expected a full-screen screenshot");
+        };
+        assert_eq!(fresh, full);
+    }
 
     #[test]
     fn toolbar_and_dock_insets_clip_the_preview_without_squashing_the_screen() {

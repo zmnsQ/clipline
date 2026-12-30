@@ -1,4 +1,4 @@
-//! Lightweight overlay for annotating a frozen display in place. Keep only
+//! Lightweight overlay for annotating the live desktop in place. Keep only
 //! source-space strokes while selecting; don't allocate an editor or upload a
 //! new screen texture on each pointer move.
 use super::*;

@@ -524,7 +524,7 @@ impl Editor {
                 );
             }
         }
-        self.controls(ui, full, fit, frame, &mut request);
+        self.controls(ui, full, fit, frame, &mut request, floating);
         if !floating {
             ui.set_opacity(1.);
         }
@@ -536,7 +536,15 @@ impl Editor {
         self.dispatch(request, fit)
     }
 
-    fn controls(&mut self, ui: &mut Ui, rect: Rect, fit: f32, frame: Frame, req: &mut Request) {
+    fn controls(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        fit: f32,
+        frame: Frame,
+        req: &mut Request,
+        floating: bool,
+    ) {
         use Request as R;
         let p = ui.painter().clone();
         let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
@@ -546,10 +554,29 @@ impl Editor {
         for y in [t + 64., b - 44.] {
             p.hline(l..=r, y, Stroke::new(1_f32, EDGE));
         }
+        let (left, right) = if floating {
+            (l, r)
+        } else {
+            let (left, right) = if cfg!(target_os = "macos") {
+                (l + 72., r)
+            } else {
+                (l, r - 132.)
+            };
+            let header = Rect::from_min_size(rect.min, vec2(rect.width(), 64.));
+            let tools = [
+                Rect::from_center_size(pos2(left + 36., top), Vec2::splat(36.)),
+                Rect::from_center_size(pos2(right - 156., top), vec2(276., 42.)),
+            ];
+            crate::board::titlebar::glass(&p, header);
+            if crate::board::titlebar::window(ui, header, &tools) {
+                *req = R::Close;
+            }
+            (left, right)
+        };
         let button = |pos| Rect::from_center_size(pos, Vec2::splat(36.));
         if icon_button(
             ui,
-            button(pos2(l + 36., top)),
+            button(pos2(left + 36., top)),
             "x",
             "关闭 (Esc)",
             false,
@@ -557,24 +584,24 @@ impl Editor {
         ) {
             *req = R::Close;
         }
-        text(&p, pos2(l + 98., top), "图片标注", 17., INK);
+        text(&p, pos2(left + 98., top), "图片标注", 17., INK);
         if rect.width() > 560. {
             let size = format!("{} × {}", self.image.width(), self.image.height());
             let label = p.layout_no_wrap(size, FontId::proportional(12.), GRAY);
-            let at = pos2(l + 158., top - label.size().y / 2.);
+            let at = pos2(left + 158., top - label.size().y / 2.);
             let badge = Rect::from_min_size(at, label.size()).expand2(vec2(10., 5.));
-            if badge.right() < r - 300. {
+            if badge.right() < right - 300. {
                 p.rect_filled(badge, 8., Color::from_rgb(243, 247, 252));
                 p.galley(at, label, GRAY);
             }
         }
-        if action_button(ui, pos2(r - 64., top), "check", "保存", true) {
+        if action_button(ui, pos2(right - 64., top), "check", "保存", true) {
             *req = R::Save;
         }
-        if action_button(ui, pos2(r - 156., top), "copy", "复制", false) {
+        if action_button(ui, pos2(right - 156., top), "copy", "复制", false) {
             *req = R::Copy;
         }
-        if action_button(ui, pos2(r - 248., top), "download", "导出", false) {
+        if action_button(ui, pos2(right - 248., top), "download", "导出", false) {
             *req = R::Download;
         }
 

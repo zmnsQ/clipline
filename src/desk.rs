@@ -130,16 +130,6 @@ impl Desk {
             .clamp(15, 100)
     }
 
-    pub(super) fn after_capture(&mut self) {
-        // Native capture may unmap and remap the root. Window managers can
-        // discard both its z-order and its geometry when it returns.
-        if self.saved.is_some() {
-            self.refresh_level = true;
-            self.surface_height = 0.;
-            self.check_at = 0.;
-        }
-    }
-
     pub(super) fn start_sweep(&mut self, now: f64) {
         self.stage.sweep(now, 0.);
     }
@@ -327,11 +317,10 @@ impl Desk {
             }
             self.saved = Some(prev);
             // Some WMs apply the first position using the *old* frame insets.
-            // Reconcile once after the title bar has actually disappeared.
+            // Reconcile once after leaving maximized or full-screen mode.
             self.realign_at = Some(ctx.input(|i| i.time) + 0.16);
             ctx.request_repaint_after(Duration::from_millis(165));
             ctx.send_viewport_cmd(View::MinInnerSize(Vec2::ZERO));
-            ctx.send_viewport_cmd(View::Decorations(false));
             ctx.send_viewport_cmd(View::Resizable(false));
 
             self.fit(ctx, frame, pet);
@@ -365,7 +354,6 @@ impl Desk {
             self.editing = false;
             set_level(ctx, level);
             ctx.send_viewport_cmd(View::Resizable(true));
-            ctx.send_viewport_cmd(View::Decorations(true));
             ctx.send_viewport_cmd(View::MinInnerSize(vec2(850., 600.)));
             ctx.send_viewport_cmd(View::InnerSize(prev.size));
             ctx.send_viewport_cmd(View::OuterPosition(prev.origin));

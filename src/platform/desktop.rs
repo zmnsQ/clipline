@@ -236,6 +236,10 @@ pub(crate) fn reference_drag(ctx: &Context) -> Option<(Pos2, bool)> {
     if ctx.viewport_id() == egui::ViewportId::ROOT {
         return None;
     }
+    window_drag(ctx)
+}
+
+pub(crate) fn window_drag(ctx: &Context) -> Option<(Pos2, bool)> {
     #[cfg(target_os = "linux")]
     let (pos, down) = native::drag_pointer()?;
     #[cfg(any(windows, target_os = "macos"))]

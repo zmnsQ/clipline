@@ -93,7 +93,14 @@ fn real_pointer_edits_text_and_export() {
     drag(&ctx, &mut editor, start, start);
     frame(&ctx, &mut editor, vec![Event::Text("晾剪".into())]);
     assert_eq!(editor.layers.draft.as_ref().unwrap().text, "晾剪");
-    let save = pos2(936., 32.);
+    let save = pos2(
+        if cfg!(target_os = "macos") {
+            936.
+        } else {
+            804.
+        },
+        32.,
+    );
     let Some(Action::Save(image)) = drag(&ctx, &mut editor, save, save) else {
         panic!("missing save action")
     };

@@ -2,12 +2,11 @@ use super::selection::{Snapshot, cocoa_origin};
 use image::RgbaImage;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{
-    NSApplication, NSPasteboard, NSPopUpMenuWindowLevel, NSScreen, NSView,
+    NSApplication, NSPasteboard, NSPopUpMenuWindowLevel, NSScreen,
     NSWindowCollectionBehavior as Behavior,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use raw_window_handle::RawWindowHandle;
-use std::{ffi::c_void, ptr::null, thread::sleep, time::Duration};
+use std::{ffi::c_void, ptr::null};
 
 pub struct Watch;
 impl Watch {
@@ -119,36 +118,28 @@ fn display_at_pointer() -> u32 {
     }
 }
 
-pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
-    let RawWindowHandle::AppKit(handle) = handle else {
-        return Err("找不到应用窗口".into());
-    };
-    // SAFETY: eframe passes the live NSView on the main thread during update.
-    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    let window = view.window().ok_or("找不到应用窗口")?;
+pub(super) type Display = u32;
+
+pub(super) fn read_screen(id: Display) -> Result<RgbaImage, String> {
+    // SAFETY: CG returns null if the original monitor disappeared.
+    let source =
+        Owned::take(unsafe { CGDisplayCreateImage(id) }).ok_or("截图失败，请检查屏幕录制权限")?;
+    rgba(&source).ok_or_else(|| "无法读取截图像素".into())
+}
+
+pub fn snapshot() -> Result<Snapshot, String> {
     // SAFETY: no pointers involved. Request only in response to a screenshot.
     if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
         return Err("请在系统设置的「隐私与安全性」里允许晾剪录制屏幕，然后重启应用".into());
     }
     let id = display_at_pointer();
-    let visible = window.isVisible() && !window.isMiniaturized();
-    if visible {
-        window.orderOut(None);
-        sleep(Duration::from_millis(150));
-    }
-    // SAFETY: id was supplied by CG. If the display was disconnected in the
-    // meantime, CGDisplayCreateImage returns null, which Owned::take handles.
-    let source = Owned::take(unsafe { CGDisplayCreateImage(id) });
-    if visible {
-        window.makeKeyAndOrderFront(None);
-    }
-    let source = source.ok_or("截图失败，请检查屏幕录制权限")?;
-    let image = rgba(&source).ok_or("无法读取截图像素")?;
+    let image = read_screen(id)?;
     let rect = unsafe { CGDisplayBounds(id) };
     if rect.width <= 0. || rect.height <= 0. {
         return Err("显示器已断开，请重新截图".into());
     }
     Ok(Snapshot {
+        source: id,
         position: egui::pos2(rect.origin.x as f32, rect.origin.y as f32),
         size: egui::vec2(rect.width as f32, rect.height as f32),
         image,

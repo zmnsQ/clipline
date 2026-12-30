@@ -1,6 +1,5 @@
 //! Native X11 fallback for development and testing.
 use super::selection::Snapshot;
-use raw_window_handle::RawWindowHandle;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -62,29 +61,25 @@ pub fn private_entry() -> bool {
     false
 }
 
-pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
-    let window = match handle {
-        RawWindowHandle::Xlib(handle) => handle.window as u32,
-        RawWindowHandle::Xcb(handle) => handle.window.get(),
-        _ => return Err("请在 X11 会话中使用截图".into()),
-    };
+pub(super) type Display = u32;
+
+pub(super) fn read_screen(source: Display) -> Result<image::RgbaImage, String> {
+    let snapshot = snapshot()?;
+    if snapshot.source != source {
+        return Err("显示器已切换，请重新截图".into());
+    }
+    Ok(snapshot.image)
+}
+
+pub fn snapshot() -> Result<Snapshot, String> {
     let (conn, index) = x11rb::connect(None).map_err(|e| e.to_string())?;
     let setup = conn.setup();
     let screen = &setup.roots[index];
     let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
-    conn.unmap_window(window)
-        .map_err(|e| e.to_string())?
-        .check()
-        .map_err(|e| e.to_string())?;
-    std::thread::sleep(std::time::Duration::from_millis(120));
     let result = conn
         .get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, w, h, !0)
         .map_err(|e| e.to_string())
         .and_then(|cookie| cookie.reply().map_err(|e| e.to_string()));
-    conn.map_window(window)
-        .map_err(|e| e.to_string())?
-        .check()
-        .map_err(|e| e.to_string())?;
     let mut pixels = result?.data;
     if pixels.len() != w as usize * h as usize * 4
         || setup.image_byte_order != ImageOrder::LSB_FIRST
@@ -96,6 +91,7 @@ pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
         pixel[3] = 255;
     }
     Ok(Snapshot {
+        source: screen.root,
         position: egui::Pos2::ZERO,
         size: egui::vec2(w as f32, h as f32),
         image: image::RgbaImage::from_raw(w.into(), h.into(), pixels).ok_or("截图失败")?,

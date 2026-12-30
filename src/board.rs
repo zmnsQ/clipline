@@ -5,7 +5,9 @@ use crate::shortcuts::Action as Shortcut;
 use egui::*;
 use std::collections::HashSet;
 
+mod launch;
 mod ropes;
+pub(crate) mod titlebar;
 pub(crate) use ropes::Ropes;
 
 const SORT: [&str; 3] = ["最新优先", "最早优先", "收藏优先"];
@@ -234,7 +236,7 @@ impl App {
         let short = h < 765.;
         let nav = if short { 65. } else { 78. };
         let toolbar = if short { 57. } else { 79. };
-        let footer = if short { 39. } else { 48. };
+        let footer = launch::height(short, self.store.data.list);
         image(ui.painter(), &self.art.sky, screen);
         // Consume configured chords before the text editor handles them.
         let ctx = ui.ctx();
@@ -245,7 +247,7 @@ impl App {
                 self.write(None);
             }
         }
-        self.header(ui, side, nav, frame);
+        self.header(ui, nav, frame);
         self.filters(ui, side, nav + toolbar * 0.52);
         let q = self.query.trim().to_lowercase();
         let mut items: Vec<&Item> = self
@@ -559,6 +561,14 @@ impl App {
             self.sweep_control(&control, anchor, scale, !self.ropes.held() && cmd.is_none())
         });
         self.footer(ui, side, screen.bottom() - footer / 2., n);
+        if !list {
+            self.launch_corner(
+                ui,
+                side,
+                visible.bottom(),
+                n <= columns && grid.row_h + 135. < visible.height(),
+            );
+        }
         if let Some(action) = cmd {
             self.operate(action);
             if let Operation::Mark(_, Some(from)) = action
@@ -582,6 +592,10 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(search));
         }
         if ids.is_empty() {
+            return None;
+        }
+        let launch_id = launch::id(ctx);
+        if ctx.memory(|m| m.has_focus(launch_id)) {
             return None;
         }
         if self.focus.is_some_and(|f| f >= ids.len()) {
@@ -622,40 +636,37 @@ impl App {
         }
         None
     }
-    fn header(&mut self, ui: &mut Ui, side: f32, h: f32, frame: &eframe::Frame) {
+    fn header(&mut self, ui: &mut Ui, h: f32, frame: &eframe::Frame) {
         let w = ui.max_rect().width();
-        let end = w - side;
         let cy = h * 0.5;
         let p = ui.painter().clone();
-        p.rect_filled(rect(0., 0., w, h), 0, white(237));
-        p.hline(
-            0.0..=w,
-            h,
-            Stroke::new(1_f32, Color32::from_rgba_unmultiplied(65, 100, 139, 23)),
-        );
-        // Reserve the desktop action and the right toolbar first. At the
-        // minimum window width, shorten the search hint instead of hiding
-        // the only label that tells new users how to enter desktop mode.
-        let brand = egui::remap_clamp(w, 850.0..=950., 0.82..=1.);
-        let logo = 40. * brand;
+        let bounds = rect(0., 0., w, h);
+        titlebar::glass(&p, bounds);
+        let (start, end) = titlebar::content(w, cfg!(target_os = "macos"));
+        let wide = w >= 1000.;
+        let logo = if wide { 37. } else { 34. };
+        let left = start + if wide { 145. } else { 47. };
+        let (badge, sr, shot) = header_actions(w, left, end, cy);
+        let tools = rect(shot.left(), cy - 22., end - shot.left() + 4., 44.);
+        if titlebar::window(ui, bounds, &[badge, sr, tools]) {
+            ui.ctx().send_viewport_cmd(View::Close);
+            ui.ctx().request_repaint();
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
         image(
             &p,
             &self.art.logo,
-            center(side + logo * 0.5, cy, logo, logo),
+            center(start + logo * 0.5, cy, logo, logo),
         );
-        let left = if w < 820. {
-            side + logo + 14.
-        } else {
+        if wide {
             p.text(
-                pos2(side + 50. * brand, cy - 1.),
+                pos2(start + 47., cy - 1.),
                 Align2::LEFT_CENTER,
                 "Clipline",
-                bold(25. * brand),
-                rgb(0x1a253b),
+                bold(23.),
+                rgb(0x192e51),
             );
-            side + 161. * brand
-        };
-        let (badge, sr, shot) = header_actions(w, left, end, cy);
+        }
         if self.desktop_entry(ui, badge) {
             self.switch_mode(ui.ctx(), !self.store.data.immersive);
         }
@@ -1001,7 +1012,7 @@ impl App {
         if res.clicked() {
             self.monitor()
         }
-        let mut x = w - side;
+        let mut x = w - side - launch::reserve(self.store.data.list);
         for (action, fixed, text) in [
             (Some(Shortcut::Capture), "", "截图"),
             (Some(Shortcut::Show), "", "唤起"),
@@ -1051,13 +1062,15 @@ mod tests {
     #[test]
     fn desktop_entry_keeps_the_search_and_capture_hit_boxes_clear() {
         for w in (850..=1920).chain([3840]).map(|w| w as f32) {
-            let side = ((w - 1500.) / 2.).max(0.044 * w);
-            let brand = remap_clamp(w, 850.0..=950., 0.82..=1.);
-            let (entry, search, shot) = header_actions(w, side + 161. * brand, w - side, 32.5);
-            assert!(entry.width() >= 187.99);
-            assert!(search.width() >= 119.);
-            assert!(entry.right() + 14.9 <= search.left());
-            assert!(search.right() + 14.9 <= shot.left());
+            for mac in [true, false] {
+                let (start, end) = titlebar::content(w, mac);
+                let left = start + if w >= 1000. { 145. } else { 47. };
+                let (entry, search, shot) = header_actions(w, left, end, 32.5);
+                assert!(entry.width() >= 187.99);
+                assert!(search.width() >= 109.);
+                assert!(entry.right() + 14.9 <= search.left());
+                assert!(search.right() + 14.9 <= shot.left());
+            }
         }
     }
 

@@ -93,7 +93,7 @@ pub(super) struct Windows {
     search: bool,
     bounds: Option<Rect>,
     mounted: bool,
-    pub(super) capture: Option<(bool, f64)>,
+    pub(super) capture: Option<bool>,
     shot_on_desktop: bool,
     pending_export: Option<RgbaImage>,
     #[cfg(target_os = "macos")]
@@ -106,9 +106,7 @@ pub(super) struct Windows {
 
 impl Windows {
     fn present_library(&self) -> bool {
-        self.library
-            && self.capture.is_none()
-            && (self.mounted || self.focus || !self.desktop.busy())
+        self.library && (self.mounted || self.focus || !self.desktop.busy())
     }
 }
 
@@ -221,21 +219,9 @@ impl App {
             self.error("请先完成当前编辑");
             return;
         }
-        // Omit the separate library and reference windows for a frame before the OS reads the screen.
-        // The native capture function already hides the root window.
-        self.windows.capture = Some((
-            desktop,
-            self.clock
-                + if self.windows.library
-                    || self.desk.pet_window_open()
-                    || !self.pins.is_empty()
-                    || !self.stickies.is_empty()
-                {
-                    0.12
-                } else {
-                    0.
-                },
-        ));
+        // Create the selection surface on the root pass regardless of
+        // which viewport the user invoked the command from.
+        self.windows.capture = Some(desktop);
         ctx.request_repaint_of(ViewportId::ROOT);
     }
 
@@ -251,76 +237,73 @@ impl App {
         target.editor_kind = Kind::Shot;
     }
 
-    fn selecting(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
-        if let Some((desktop, after)) = self.windows.capture {
-            if self.clock < after {
-                ctx.request_repaint_after(Duration::from_secs_f64(after - self.clock));
-                return true;
-            }
-            self.windows.capture = None;
+    fn selecting(&mut self, ctx: &Context) {
+        if let Some(desktop) = self.windows.capture.take() {
             self.windows.shot_on_desktop = desktop;
-            self.desk.after_capture();
-            match platform::Selection::start(ctx, frame) {
+            match platform::Selection::start(ctx) {
                 Ok(selection) => self.selection = Some(selection),
                 Err(err) => self.error(err),
             }
         }
         let Some(selection) = &mut self.selection else {
-            return false;
+            return;
         };
         if let Some(result) = selection.update(ctx) {
             let selection = self.selection.take().unwrap();
-            if let Ok((command, img)) = result {
-                use editor::quick::Finish;
-                let desktop = self.windows.shot_on_desktop;
-                match command {
-                    Finish::Edit => self.edit_shot(selection.into_editor(img)),
-                    Finish::Save | Finish::Pin => {
-                        if let Some(id) = self.add_image(&img, Kind::Shot, "截图".into()) {
-                            if self.store.data.immersive {
-                                self.desk.reveal_latest();
-                                if desktop && command == Finish::Save {
-                                    self.summon_line(ctx);
+            match result {
+                platform::Capture::Cancelled => {}
+                platform::Capture::Failed(err) => self.error(err),
+                platform::Capture::Image(command, img) => {
+                    use editor::quick::Finish;
+                    let desktop = self.windows.shot_on_desktop;
+                    match command {
+                        Finish::Edit => self.edit_shot(selection.into_editor(img)),
+                        Finish::Save | Finish::Pin => {
+                            if let Some(id) = self.add_image(&img, Kind::Shot, "截图".into()) {
+                                if self.store.data.immersive {
+                                    self.desk.reveal_latest();
+                                    if desktop && command == Finish::Save {
+                                        self.summon_line(ctx);
+                                    }
                                 }
-                            }
-                            if !desktop {
-                                self.show_latest();
-                            }
-                            if command == Finish::Pin {
-                                self.pins.request(id, desktop);
-                            } else {
-                                // Hand the exact annotated pixels to the clipboard worker.
-                                // It suppresses its own write in the history listener.
-                                let surface = if desktop {
-                                    &self.windows.desktop
+                                if !desktop {
+                                    self.show_latest();
+                                }
+                                if command == Finish::Pin {
+                                    self.pins.request(id, desktop);
                                 } else {
-                                    &self.tools
-                                };
-                                self.platform
-                                    .copy_image(img, surface.copy_source(Some(id), None));
+                                    // Hand the exact annotated pixels to the clipboard worker.
+                                    // It suppresses its own write in the history listener.
+                                    let surface = if desktop {
+                                        &self.windows.desktop
+                                    } else {
+                                        &self.tools
+                                    };
+                                    self.platform
+                                        .copy_image(img, surface.copy_source(Some(id), None));
+                                }
+                            } else {
+                                self.edit_shot(editor::Editor::new(img, CJK));
                             }
-                        } else {
-                            self.edit_shot(editor::Editor::new(img, CJK));
                         }
+                        Finish::Copy => {
+                            let surface = if desktop {
+                                &self.windows.desktop
+                            } else {
+                                &self.tools
+                            };
+                            self.platform
+                                .copy_image(img, surface.copy_source(None, None));
+                        }
+                        // Wait until the top-level selection has been removed.
+                        // In particular, AppKit's save panel sits below its level.
+                        Finish::Export => self.windows.pending_export = Some(img),
+                        Finish::Cancel => {}
                     }
-                    Finish::Copy => {
-                        let surface = if desktop {
-                            &self.windows.desktop
-                        } else {
-                            &self.tools
-                        };
-                        self.platform
-                            .copy_image(img, surface.copy_source(None, None));
-                    }
-                    // Wait until the top-level selection has been removed.
-                    // In particular, AppKit's save panel sits below its level.
-                    Finish::Export => self.windows.pending_export = Some(img),
-                    Finish::Cancel => {}
                 }
             }
             ctx.request_repaint();
         }
-        true
     }
 
     pub(super) fn copy_result(
@@ -349,7 +332,10 @@ impl App {
     }
 
     pub(super) fn busy_for_sweep(&self) -> bool {
-        self.tools.busy() || self.windows.desktop.busy() || self.windows.capture.is_some()
+        self.tools.busy()
+            || self.windows.desktop.busy()
+            || self.windows.capture.is_some()
+            || self.selection.is_some()
     }
 
     pub(super) fn clear_selection_after_sweep(&mut self) {
@@ -376,21 +362,18 @@ impl App {
                 toast
             });
         }
-        if self.selecting(ctx, frame) {
-            self.platform.recording(false);
-            self.desk.unmount_pet();
-            self.pins.unmount();
-            self.stickies.unmount();
-            self.windows.mounted = false;
-            return;
-        }
+        // Keep all existing surfaces mounted and animating behind the
+        // transparent selector. It owns mouse and keyboard input.
+        let selecting = self.windows.capture.is_some() || self.selection.is_some();
+        self.selecting(ctx);
         let desk = self.store.data.immersive;
         let locked = if desk {
             self.windows.desktop.busy()
         } else {
             self.tools.busy()
         };
-        if !locked
+        if !selecting
+            && !locked
             && self
                 .store
                 .data
@@ -438,8 +421,6 @@ impl App {
             self.outbound(ctx, frame);
             self.desktop_surface(ctx, frame);
             std::mem::swap(&mut self.tools, &mut self.windows.desktop);
-            // A library hidden during capture must not reopen on top of the
-            // desktop annotation sheet. An explicit open request still wins.
             if self.windows.present_library() && self.store.data.immersive {
                 if keep_settings {
                     self.windows.focus = true;
@@ -452,10 +433,7 @@ impl App {
             self.windows.mounted = false;
             self.library_surface(ctx, frame);
         }
-        if self.windows.capture.is_some() {
-            self.pins.unmount();
-            self.stickies.unmount();
-        } else if let Err((desktop, err)) = self.pins.show(ctx, frame, &self.store) {
+        if let Err((desktop, err)) = self.pins.show(ctx, frame, &self.store) {
             let target = if desktop {
                 &mut self.windows.desktop
             } else {
@@ -468,7 +446,7 @@ impl App {
             ));
             ctx.request_repaint();
         }
-        if self.windows.capture.is_none() && !self.stickies.is_empty() {
+        if !self.stickies.is_empty() {
             match self.stickies.show(ctx, frame, &mut self.store) {
                 Ok(true) => {
                     self.show_latest();
@@ -502,6 +480,9 @@ impl App {
             .clamp(work.min, (work.max - size - vec2(0., 34.)).max(work.min));
         let mut window = ViewportBuilder::default()
             .with_title("Clipline 晾剪 · 主窗口")
+            .with_decorations(false)
+            .with_titlebar_shown(false)
+            .with_transparent(true)
             .with_min_inner_size([850., 600.])
             .with_drag_and_drop(true)
             .with_window_level(level(&self.store.data, false, false));
@@ -614,12 +595,13 @@ impl App {
 mod tests {
     use super::*;
     #[test]
-    fn capture_restores_only_an_open_library_and_never_covers_a_draft() {
+    fn capture_keeps_an_open_library_visible_without_opening_a_closed_one() {
         let mut windows = Windows::default();
         assert!(!windows.present_library());
-        windows.library = true;
-        windows.capture = Some((true, 0.));
+        windows.capture = Some(true);
         assert!(!windows.present_library());
+        windows.library = true;
+        assert!(windows.present_library());
         windows.capture = None;
         windows.desktop.dialog = Some(Dialog::Detail(1));
         assert!(!windows.present_library());
