@@ -49,6 +49,7 @@ pub(super) fn draw(p: &Painter, glyph: &str, c: Pos2, scale: f32, hot: f32, pres
             }
             dot(-1.7, 1.45, 1.1, white(158));
         }
+        "tools" => toolbox(p, c, 0.85 * scale, hot - press),
         "ball" => {
             play::toy(p, c, scale * 9.4, 0.58 + hot * 0.83 + press * 0.44);
             dot(-3.9, -4.8, 1.65, white(200));
@@ -123,6 +124,35 @@ fn sticky(p: &Painter, c: Pos2, scale: f32, hot: f32, press: f32) {
             rgb(color),
             Stroke::NONE,
         ));
+    }
+}
+
+// The lid and handle lift together as the pointer arrives.
+fn toolbox(p: &Painter, c: Pos2, s: f32, hot: f32) {
+    let at = |x, y| c + vec2(x, y) * s;
+    let handle = Rect::from_center_size(at(0., -6.8 - hot * 1.5), vec2(9., 5.) * s);
+    p.rect_stroke(
+        handle,
+        2,
+        Stroke::new(2.6 * s, rgb(0xa64d33)),
+        StrokeKind::Middle,
+    );
+    p.rect_filled(
+        Rect::from_center_size(at(0., 2.), vec2(21., 13.5) * s),
+        3,
+        rgb(0xe16a3a),
+    );
+    p.rect_filled(
+        Rect::from_center_size(at(0., -2.5 - hot), vec2(22., 8.5) * s),
+        2,
+        rgb(0xff9852),
+    );
+    for x in [-5.5, 5.5] {
+        p.rect_filled(
+            Rect::from_center_size(at(x, 1.), vec2(3., 5.) * s),
+            1,
+            WHITE,
+        );
     }
 }
 
@@ -211,32 +241,7 @@ impl Badge {
                 }
                 p.circle_filled(pin + vec2(-2.9, -6.1) * s, 1.2 * s, white(186));
             }
-            Self::Tools => {
-                let handle = Rect::from_center_size(at(0., -6.8 - hot * 1.5), vec2(9., 5.) * s);
-                p.rect_stroke(
-                    handle,
-                    2,
-                    Stroke::new(2.6 * s, rgb(0xa64d33)),
-                    StrokeKind::Middle,
-                );
-                p.rect_filled(
-                    Rect::from_center_size(at(0., 2.), vec2(21., 13.5) * s),
-                    3,
-                    rgb(0xe16a3a),
-                );
-                p.rect_filled(
-                    Rect::from_center_size(at(0., -2.5 - hot), vec2(22., 8.5) * s),
-                    2,
-                    rgb(0xff9852),
-                );
-                for x in [-5.5, 5.5] {
-                    p.rect_filled(
-                        Rect::from_center_size(at(x, 1.), vec2(3., 5.) * s),
-                        1,
-                        WHITE,
-                    );
-                }
-            }
+            Self::Tools => toolbox(p, c, s, hot),
             Self::Metrics => {
                 let ripple = vec![
                     at(-10., 1.),

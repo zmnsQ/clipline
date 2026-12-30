@@ -19,8 +19,9 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
 mod fan;
 pub(super) mod reminder;
 mod system;
-use fan::Badge;
 pub(super) use fan::Toolbar;
+pub(super) use fan::headroom;
+use fan::{Badge, Control};
 
 /// A resting animal has a little bed of its own. It never appears during
 /// a rope visit. The transition stops ticking once the pet is asleep.
@@ -709,6 +710,8 @@ impl App {
         let arc = motion::fade(ctx, id.with("status-expand"), self.desk.system_arc, 0.24);
         let fan = (show || progress > 0.001).then(|| fan::Fan::at(c, progress, arc));
         menu.visible = fan;
+        menu.caption = None;
+        let mut caption = None;
         if let Some(fan) = fan {
             let mut overlay = ui.new_child(
                 UiBuilder::new()
@@ -719,47 +722,25 @@ impl App {
                 overlay.disable();
             }
             let folded = self.desk.folded;
-            let actions: [_; fan::COUNT] = [
-                ("panels-top-left", "打开主窗口", Some(Shortcut::Show), false),
-                ("scan", "截图", Some(Shortcut::Capture), false),
-                ("sticky", "新建便利贴", None, false),
-                ("paw", "桌宠与工具箱 · 右键桌宠", None, self.desk.picker),
-                (
-                    "ball",
-                    "点击抛球 · 拖动指定落点",
-                    None,
-                    playing || self.desk.aim,
-                ),
-                (
-                    "line",
-                    "唤起绳子",
-                    Some(Shortcut::Summon),
-                    self.desk.summon.active(),
-                ),
-                (
-                    if folded { "chevron-down" } else { "minus" },
-                    if folded {
-                        "展开绳子"
-                    } else {
-                        "收起绳子"
-                    },
-                    None,
-                    false,
-                ),
-            ];
-            for (i, (button, (name, tip, shortcut, selected))) in
-                fan.buttons.into_iter().zip(actions).enumerate()
-            {
+            for (button, control) in fan.buttons.into_iter().zip(fan::CONTROLS) {
+                let selected = match control {
+                    Control::Pet => self.desk.picker && !self.toolbox.panel,
+                    Control::Tools => self.toolbox.panel || self.toolbox.active(),
+                    Control::Ball => playing || self.desk.aim,
+                    Control::Summon => self.desk.summon.active(),
+                    _ => false,
+                };
                 if button.alpha <= 0.001 {
                     continue;
                 }
-                let res = button.draw(&overlay, i, name, selected, hits);
-                if !speaking && res.hovered() && pointer.is_some_and(|p| button.contains(p)) {
+                let res = button.draw(&overlay, control, folded, selected, hits);
+                if res.hovered() && pointer.is_some_and(|p| button.contains(p)) {
+                    let (_, tip, shortcut, _) = control.appearance(folded);
                     let hint = shortcut
                         .map_or_else(|| tip.to_owned(), |action| self.shortcut_hint(action, tip));
-                    fan::caption(&overlay, c, hint, hits);
+                    caption = Some((fan, button, hint));
                 }
-                if i == fan::BALL && res.drag_started_by(PointerButton::Primary) {
+                if control == Control::Ball && res.drag_started_by(PointerButton::Primary) {
                     self.desk.picker = false;
                     self.desk.pat = None;
                     self.desk.play = None;
@@ -772,31 +753,43 @@ impl App {
                         .interact_pointer_pos()
                         .is_none_or(|p| button.contains(p));
                 if clicked {
-                    match i {
-                        0 => self.open_library(ctx, false),
-                        1 => {
+                    match control {
+                        Control::Library => self.open_library(ctx, false),
+                        Control::Capture => {
                             self.desk.picker = false;
                             self.capture(ctx, frame);
                         }
-                        fan::STICKY => {
+                        Control::Sticky => {
                             self.desk.picker = false;
                             self.stickies.create();
                             ctx.request_repaint_of(ViewportId::ROOT);
                         }
-                        3 => {
+                        Control::Pet | Control::Tools => {
+                            let tools = control == Control::Tools;
+                            let close = self.desk.picker
+                                && tools == self.toolbox.panel
+                                && !self.quotas.panel
+                                && !self.desk.system_options
+                                && !self.desk.perch_options;
                             self.desk.play = None;
-                            self.desk.picker = !self.desk.picker;
+                            self.desk.perch_options = false;
+                            self.desk.system_options = false;
+                            self.quotas.panel = false;
+                            self.toolbox.close_panel();
+                            self.desk.picker = !close;
+                            self.toolbox.panel = tools && !close;
+                            ctx.request_repaint_of(ViewportId::ROOT);
                         }
-                        fan::BALL => {
+                        Control::Ball => {
                             self.desk.picker = false;
                             self.desk.pat = None;
                             self.desk.play = Some(now);
                             self.desk.destination = None;
                             self.desk.check_at = 0.;
                         }
-                        5 => self.desk.summon_line(ctx),
-                        _ if self.desk.folded => self.desk.summon_line(ctx),
-                        _ => {
+                        Control::Summon => self.desk.summon_line(ctx),
+                        Control::Fold if self.desk.folded => self.desk.summon_line(ctx),
+                        Control::Fold => {
                             self.desk.picker = false;
                             self.desk.summon = summon::Summon::Idle;
                             self.desk.folded = true;
@@ -916,6 +909,9 @@ impl App {
                 self.desk.picker = false;
             }
             self.pet_picker(ui, panel, reveal);
+        }
+        if let Some((fan, button, hint)) = caption {
+            self.desk.toolbar.caption = Some(fan.caption(ui, button, hint, hits));
         }
     }
 
@@ -1307,18 +1303,10 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_bubbles_accept_clicks_but_only_the_ball_can_be_dragged() {
-        let glyphs: [&str; fan::COUNT] = [
-            "panels-top-left",
-            "scan",
-            "sticky",
-            "paw",
-            "ball",
-            "line",
-            "minus",
-        ];
-        assert_eq!(glyphs[fan::STICKY], "sticky");
-        for (index, glyph) in glyphs.into_iter().enumerate() {
+    fn all_eight_bubbles_accept_clicks_but_only_the_ball_can_be_dragged() {
+        assert_eq!(fan::CONTROLS[2], Control::Sticky);
+        assert_eq!(fan::CONTROLS[4], Control::Tools);
+        for (index, control) in fan::CONTROLS.into_iter().enumerate() {
             let ctx = Context::default();
             let b = fan::Fan::new(pos2(108., 122.), 1.).buttons[index];
             let mut selected = false;
@@ -1341,8 +1329,9 @@ mod tests {
                         },
                         |ctx| {
                             CentralPanel::default().show(ctx, |ui| {
-                                let response = b.draw(ui, index, glyph, selected, &mut Vec::new());
-                                assert_eq!(response.sense.senses_drag(), glyph == "ball");
+                                let response =
+                                    b.draw(ui, control, false, selected, &mut Vec::new());
+                                assert_eq!(response.sense.senses_drag(), control == Control::Ball);
                                 if response.clicked() {
                                     selected = !selected;
                                 }

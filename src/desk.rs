@@ -135,11 +135,14 @@ impl Desk {
         self.allow_room(size, home_position(size, normalized))
     }
     fn allow_room(&self, size: Vec2, p: Pos2) -> Pos2 {
-        if !self.system_arc && !self.number_rows {
-            return p;
-        }
-        let side = if self.system_arc { 161_f32 } else { 125. };
-        let top = if self.system_arc { 171_f32 } else { 122. };
+        let side = if self.system_arc {
+            161_f32
+        } else if self.number_rows {
+            125.
+        } else {
+            108.
+        };
+        let top = companion::headroom(self.system_arc);
         let bottom = if self.number_rows { 172. } else { 126. };
         let margin = side.min(size.x / 2.);
         pos2(
@@ -912,7 +915,10 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(desk.pet_center(None), size.to_pos2() - vec2(108., 126.));
-            assert_eq!(desk.pet_center(Some([1., 0.])), pos2(size.x - 108., 122.));
+            assert_eq!(
+                desk.pet_center(Some([1., 0.])),
+                pos2(size.x - 108., companion::headroom(false))
+            );
         }
     }
 

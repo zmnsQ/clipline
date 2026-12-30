@@ -5,15 +5,63 @@ use super::*;
 mod icons;
 pub(super) use icons::Badge;
 
-pub(super) const COUNT: usize = 7;
-pub(super) const STICKY: usize = 2;
-pub(super) const BALL: usize = 4;
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) enum Control {
+    Library,
+    Capture,
+    Sticky,
+    Pet,
+    Tools,
+    Ball,
+    Summon,
+    Fold,
+}
+
+pub(super) const CONTROLS: [Control; 8] = [
+    Control::Library,
+    Control::Capture,
+    Control::Sticky,
+    Control::Pet,
+    Control::Tools,
+    Control::Ball,
+    Control::Summon,
+    Control::Fold,
+];
+
+impl Control {
+    pub(super) fn appearance(
+        self,
+        folded: bool,
+    ) -> (&'static str, &'static str, Option<Shortcut>, u32) {
+        match self {
+            Self::Library => (
+                "panels-top-left",
+                "打开主窗口",
+                Some(Shortcut::Show),
+                0x438aff,
+            ),
+            Self::Capture => ("scan", "截图", Some(Shortcut::Capture), 0x8180ef),
+            Self::Sticky => ("sticky", "新建便利贴", Some(Shortcut::Sticky), 0xffbe28),
+            Self::Pet => ("paw", "我的桌宠", None, 0xff7f9c),
+            Self::Tools => ("tools", "工具箱", None, 0xf37353),
+            Self::Ball => ("ball", "点击抛球 · 拖动指定落点", None, 0xff974f),
+            Self::Summon => ("line", "唤起绳子", Some(Shortcut::Summon), 0x19ae95),
+            Self::Fold if folded => ("chevron-down", "展开绳子", None, 0x7793c3),
+            Self::Fold => ("minus", "收起绳子", None, 0x7793c3),
+        }
+    }
+}
+
 const REACH: f32 = 94.;
 const OUTER: f32 = 148.;
-const RADIUS: f32 = 16.5;
-const ACCENTS: [u32; COUNT] = [
-    0x438aff, 0x8180ef, 0xffbe28, 0xff7f9c, 0xff974f, 0x19ae95, 0x7793c3,
-];
+const RADIUS: f32 = 15.5;
+const STEP: f32 = 20.5;
+
+// Reserve the text, its pointer and the spring overshoot even at the
+// top of the work area. The normalized user position stays unchanged.
+pub(in crate::desk) fn headroom(expanded: bool) -> f32 {
+    (if expanded { OUTER } else { REACH }) + RADIUS + 46.5
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Bubble {
@@ -30,7 +78,7 @@ impl Bubble {
     // Use the very same pixel-aligned rows for both native windows. If an
     // edge were fractional, each window could round it outwards and claim
     // the same pixel on Windows or X11.
-    fn rows(self, density: f32) -> impl Iterator<Item = Rect> {
+    fn rows(self, density: f32) -> impl Iterator<Item = Rect> + Clone {
         let c = self.center * density;
         let r = self.radius * density;
         let top = (c.y - r).round() as i32;
@@ -54,26 +102,26 @@ impl Bubble {
     pub(super) fn draw(
         self,
         ui: &Ui,
-        i: usize,
-        glyph: &str,
+        control: Control,
+        folded: bool,
         selected: bool,
         hits: &mut Vec<Rect>,
     ) -> Response {
         let r = self.bounds();
         let ctx = ui.ctx();
         hits.extend(self.rows(ctx.pixels_per_point()));
-        let sense = if i == BALL {
+        let sense = if control == Control::Ball {
             Sense::click_and_drag()
         } else {
             Sense::click()
         };
-        let cursor = if i == BALL {
+        let cursor = if control == Control::Ball {
             CursorIcon::Grab
         } else {
             CursorIcon::PointingHand
         };
         let res = ui
-            .interact(r, ui.id().with(i), sense)
+            .interact(r, ui.id().with(control), sense)
             .on_hover_cursor(cursor);
         let hot = hover(ctx, res.id.with("hot"), res.hovered());
         let active = motion::fade(ctx, res.id.with("active"), selected, 0.16);
@@ -85,7 +133,8 @@ impl Bubble {
         );
         let mut p = ui.painter().clone();
         p.multiply_opacity(self.alpha);
-        let accent = rgb(ACCENTS[i]);
+        let (glyph, _, _, accent) = control.appearance(folded);
+        let accent = rgb(accent);
         let fill = mix(WHITE, accent, 0.055 + 0.085 * hot + 0.15 * active);
         let radius = self.radius - press * 1.45;
         let center = self.center + vec2(0., press * 0.65);
@@ -118,31 +167,88 @@ impl Bubble {
     }
 }
 
-// Keep the caption away from the face, neighbouring controls and the
-// path to them. The native window can clip an ordinary egui tooltip.
-pub(super) fn caption(ui: &Ui, origin: Pos2, text: String, hits: &mut Vec<Rect>) {
-    let p = ui.painter();
-    let galley = p.layout_no_wrap(text, font(12.5), WHITE);
-    let size = galley.size() + vec2(22., 11.);
-    let screen = ui.max_rect().shrink(6.);
-    let left =
-        (origin.x - size.x / 2.).clamp(screen.left(), (screen.right() - size.x).max(screen.left()));
-    let r = Rect::from_min_size(pos2(left, origin.y + 76.), size);
-    if desktop::clips_drawing() {
-        rounded_hits(hits, r, 12., ui.ctx().pixels_per_point());
+#[derive(Clone, Copy)]
+pub(super) struct Caption {
+    body: Rect,
+    arrow: Pos2,
+}
+
+impl Caption {
+    fn append_rows(self, rows: &mut Vec<Rect>, density: f32) {
+        rounded_hits(rows, self.body, 10., density);
+        for y in 0..4 {
+            let half = (4 - y) as f32;
+            rows.push(rect(
+                self.arrow.x - half,
+                self.arrow.y + y as f32,
+                2. * half,
+                1.,
+            ));
+        }
     }
-    p.rect_filled(r, 12, rgb(0x22334d).gamma_multiply(0.91));
-    p.galley(r.min + vec2(11., 5.5), galley, WHITE);
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Fan {
     origin: Pos2,
     reach: f32,
-    pub(super) buttons: [Bubble; COUNT],
+    pub(super) buttons: [Bubble; CONTROLS.len()],
 }
 
 impl Fan {
+    // Follow the chosen bubble horizontally. Clear every other bubble
+    // under a wide label (including a customized shortcut) before drawing.
+    fn label_position(self, button: Bubble, size: Vec2, screen: Rect) -> Caption {
+        let safe = screen.shrink(6.);
+        let left = (button.center.x - size.x * 0.5)
+            .clamp(safe.left(), (safe.right() - size.x).max(safe.left()));
+        let right = left + size.x;
+        let top = self
+            .buttons
+            .iter()
+            .filter(|b| {
+                b.alpha > 0.001 && b.bounds().right() + 3. > left && b.bounds().left() - 3. < right
+            })
+            .map(|b| b.bounds().top())
+            .fold(button.bounds().top(), f32::min);
+        let body = Rect::from_min_size(pos2(left, (top - 9. - size.y).max(safe.top())), size);
+        let arrow = pos2(
+            button.center.x.clamp(left + 12., right - 12.),
+            body.bottom(),
+        );
+        Caption { body, arrow }
+    }
+
+    pub(super) fn caption(
+        self,
+        ui: &Ui,
+        button: Bubble,
+        text: String,
+        hits: &mut Vec<Rect>,
+    ) -> Caption {
+        let mut p = ui.painter().clone();
+        p.multiply_opacity(button.alpha);
+        let galley = p.layout_no_wrap(text, font(12.5), WHITE);
+        let caption = self.label_position(button, galley.size() + vec2(22., 10.), ui.max_rect());
+        let Caption { body, arrow } = caption;
+        if desktop::clips_drawing() {
+            caption.append_rows(hits, ui.ctx().pixels_per_point());
+        }
+        let ink = rgb(0x22334d).gamma_multiply(0.94);
+        p.rect_filled(body, 10, ink);
+        p.add(Shape::convex_polygon(
+            vec![
+                arrow - vec2(5., 0.),
+                arrow + vec2(5., 0.),
+                arrow + vec2(0., 4.),
+            ],
+            ink,
+            Stroke::NONE,
+        ));
+        p.galley(body.min + vec2(11., 5.), galley, WHITE);
+        caption
+    }
+
     // Centre first, then each pair opens out from the ears. A single
     // reversible progress value also handles interrupted fade-outs.
     #[cfg(test)]
@@ -152,8 +258,8 @@ impl Fan {
     pub(super) fn at(origin: Pos2, progress: f32, expanded: f32) -> Self {
         let extent = egui::lerp(REACH..=OUTER, expanded);
         let buttons = std::array::from_fn(|i| {
-            let offset = i as f32 - (COUNT - 1) as f32 * 0.5;
-            let angle = (offset * 23.).to_radians();
+            let offset = i as f32 - (CONTROLS.len() - 1) as f32 * 0.5;
+            let angle = (offset * STEP).to_radians();
             let delay = offset.abs() * 0.055;
             let t = ((progress - delay) / (1. - delay)).clamp(0., 1.);
             let spring = (std::f32::consts::PI * t).sin() * t;
@@ -175,6 +281,7 @@ impl Fan {
 #[derive(Default)]
 pub(in crate::desk) struct Toolbar {
     pub(super) visible: Option<Fan>,
+    pub(super) caption: Option<Caption>,
     pub(super) leaving: Option<f64>,
     pub(in crate::desk) parked: Option<Pos2>,
 }
@@ -185,7 +292,7 @@ impl Toolbar {
     }
 
     // A separately pinned or summoned line can cross the unpinned pet's
-    // controls. Only yield those circles, never the whole hover corridor.
+    // controls. Yield the circles and caption, never the hover corridor.
     pub(in crate::desk) fn yield_buttons(&self, hits: &mut Vec<Rect>, ctx: &Context) {
         use eframe::{
             egui_glow,
@@ -221,14 +328,18 @@ impl Toolbar {
     fn exclude_buttons(&self, hits: &mut Vec<Rect>, density: f32) -> Vec<Rect> {
         let mut cuts = Vec::new();
         let Some(fan) = self.visible else { return cuts };
-        for button in fan.buttons.into_iter().filter(|b| b.alpha > 0.001) {
-            let bounds = button.bounds();
+        fn exclude(
+            hits: &mut Vec<Rect>,
+            cuts: &mut Vec<Rect>,
+            bounds: Rect,
+            rows: impl Iterator<Item = Rect> + Clone,
+        ) {
             for i in (0..hits.len()).rev() {
                 if !bounds.intersects(hits[i]) {
                     continue;
                 }
                 let mut rest = hits.swap_remove(i);
-                for row in button.rows(density) {
+                for row in rows.clone() {
                     let cut = rest.intersect(row);
                     if !cut.is_positive() {
                         continue;
@@ -244,6 +355,18 @@ impl Toolbar {
                 if rest.is_positive() {
                     hits.push(rest);
                 }
+            }
+        }
+        for button in fan.buttons.into_iter().filter(|b| b.alpha > 0.001) {
+            exclude(hits, &mut cuts, button.bounds(), button.rows(density));
+        }
+        if let Some(caption) = self.caption {
+            let bounds = caption.body.expand(4.);
+            if hits.iter().any(|hit| hit.intersects(bounds)) {
+                let mut rows = Vec::new();
+                caption.append_rows(&mut rows, density);
+                rows.sort_unstable_by(|a, b| a.top().total_cmp(&b.top()));
+                exclude(hits, &mut cuts, bounds, rows.iter().copied());
             }
         }
         cuts
@@ -281,6 +404,56 @@ impl Toolbar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_clear_the_whole_fan_at_every_screen_corner() {
+        let size = vec2(1440., 900.);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        for expanded in [false, true] {
+            let desk = Desk {
+                system_arc: expanded,
+                ..Default::default()
+            };
+            for saved in [[0., 0.], [0., 1.], [1., 0.], [1., 1.]] {
+                let c = desk.allow_room(size, position(size, saved));
+                for step in 1..=20 {
+                    let fan = Fan::at(c, step as f32 / 20., u8::from(expanded) as f32);
+                    for b in fan.buttons.into_iter().filter(|b| b.alpha > 0.001) {
+                        // Include a long customized key combination.
+                        for width in [60., 168., 274.] {
+                            let caption = fan.label_position(b, vec2(width, 28.), screen);
+                            assert!(screen.shrink(5.).contains_rect(caption.body));
+                            assert!(caption.arrow.y + 4. < b.bounds().top());
+                            assert!((caption.arrow.x - b.center.x).abs() <= 2.);
+                            assert!(fan.buttons.iter().all(|other| {
+                                other.alpha <= 0.001 || !other.bounds().intersects(caption.body)
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pinned_line_yields_the_caption_without_making_it_a_button() {
+        let fan = Fan::new(pos2(600., headroom(false)), 1.);
+        let caption = fan.label_position(fan.buttons[4], vec2(60., 26.), rect(0., 0., 1200., 800.));
+        let menu = Toolbar {
+            visible: Some(fan),
+            caption: Some(caption),
+            ..Default::default()
+        };
+        let c = caption.body.center();
+        assert!(!menu.contains(c));
+        for density in [1., 1.25, 1.5, 2.] {
+            let mut line = vec![caption.body.expand(5.)];
+            let cuts = menu.exclude_buttons(&mut line, density);
+            assert!(cuts.iter().any(|r| r.contains(c)));
+            assert!(!line.iter().any(|r| r.contains(c)));
+            assert!(line.iter().any(|r| r.contains(caption.body.min)));
+        }
+    }
 
     #[test]
     fn front_line_yields_only_the_visible_pixels_of_the_rear_buttons() {

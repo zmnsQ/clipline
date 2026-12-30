@@ -143,11 +143,12 @@ impl App {
         let free =
             animate && !self.store.data.pet_still && self.desk.rope_reachable(&self.store.data);
         let down = ctx.input(|i| i.pointer.primary_down());
-        let hand = self.desk.grab.as_mut()?;
+        let hand = self.desk.grab.as_ref()?;
         let pointer = mouse.unwrap_or(hand.last);
-        hand.last = pointer;
         let anchor = normalize(size, pointer - hand.body.offset());
-        let home = position(size, anchor);
+        let home = self.desk.allow_room(size, position(size, anchor));
+        let hand = self.desk.grab.as_mut()?;
+        hand.last = pointer;
         let width = ctx.screen_rect().width();
         if self
             .desk
