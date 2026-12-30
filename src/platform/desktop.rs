@@ -13,6 +13,27 @@ mod native;
 #[cfg(target_os = "macos")]
 pub(crate) use native::{offered_drop, wake_desktop};
 
+#[cfg(any(target_os = "macos", test))]
+fn accepts_pointer(
+    window_visible: bool,
+    window_alpha: f64,
+    view_hidden: bool,
+    view_alpha: f64,
+) -> bool {
+    window_visible && window_alpha > 0.01 && !view_hidden && view_alpha > 0.01
+}
+
+#[test]
+fn invisible_desktop_surfaces_cannot_intercept_pointer_events() {
+    assert!(accepts_pointer(true, 1., false, 1.));
+    assert!(!accepts_pointer(false, 1., false, 1.));
+    assert!(!accepts_pointer(true, 1., true, 1.));
+    for alpha in [0., 0.01, f64::NAN] {
+        assert!(!accepts_pointer(true, alpha, false, 1.));
+        assert!(!accepts_pointer(true, 1., false, alpha));
+    }
+}
+
 fn handle(frame: &eframe::Frame) -> Option<RawWindowHandle> {
     Some(frame.window_handle().ok()?.as_raw())
 }

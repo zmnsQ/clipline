@@ -110,7 +110,10 @@ impl Info {
 
 pub(crate) fn configure(opts: &mut NativeOptions, retry: bool) {
     opts.renderer = Renderer::Glow;
-    opts.hardware_acceleration = if retry {
+    // Use the pre-1.11.5 CGL selection policy for macOS. Allow AppKit to
+    // choose a hardware renderer compatible with transparent drawables,
+    // without imposing NSOpenGLPFAAccelerated on every pixel format.
+    opts.hardware_acceleration = if retry || cfg!(target_os = "macos") {
         HardwareAcceleration::Preferred
     } else {
         HardwareAcceleration::Required
@@ -145,6 +148,7 @@ pub(crate) fn run(
     const RETRY: &str = "--auto-gl-format";
     let retry = std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(RETRY));
     configure(&mut opts, retry);
+    let can_retry = matches!(opts.hardware_acceleration, HardwareAcceleration::Required);
     let started = std::cell::Cell::new(false);
     let started_ref = &started;
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -167,10 +171,10 @@ pub(crate) fn run(
             e @ (eframe::Error::NoGlutinConfigs(..)
             | eframe::Error::Glutin(_)
             | eframe::Error::OpenGL(_)),
-        )) if !retry && !started.get() => {
+        )) if can_retry && !started.get() => {
             eprintln!("GPU 初始化失败，尝试由驱动选择像素格式。{e}");
         }
-        Err(reason) if !retry && !started.get() && missing_config(&*reason) => {}
+        Err(reason) if can_retry && !started.get() && missing_config(&*reason) => {}
         Ok(Err(error)) => return Err(error.into()),
         Err(reason) => std::panic::resume_unwind(reason),
     }
@@ -216,12 +220,19 @@ mod tests {
     }
 
     #[test]
-    fn first_choice_is_hardware_and_only_config_errors_can_retry() {
+    fn prefer_native_cgl_formats_and_only_retry_strict_hardware_requests() {
         let mut options = NativeOptions::default();
         configure(&mut options, false);
-        assert!(matches!(
+        assert_eq!(
+            matches!(
+                options.hardware_acceleration,
+                HardwareAcceleration::Preferred
+            ),
+            cfg!(target_os = "macos")
+        );
+        assert!(!matches!(
             options.hardware_acceleration,
-            HardwareAcceleration::Required
+            HardwareAcceleration::Off
         ));
         assert!(options.vsync);
         #[cfg(windows)]

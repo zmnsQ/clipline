@@ -3,7 +3,7 @@ use block2::RcBlock;
 use egui::{pos2, vec2};
 use objc2::{MainThreadMarker, Message, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventMask, NSEventType, NSScreen, NSView, NSWindow,
+    NSApplication, NSColor, NSEvent, NSEventMask, NSEventType, NSScreen, NSView, NSWindow,
     NSWindowCollectionBehavior as Behavior,
 };
 use objc2_foundation::NSTimer;
@@ -107,20 +107,17 @@ pub(crate) fn wake_desktop() {
     for overlay in desktop_overlays() {
         if let Some(guard) = &overlay.screenshot {
             guard.dismiss();
+            guard.restore(&overlay.window);
         }
-        overlay.sync();
         let window = &overlay.window;
-        // Idle dimming is drawn into the line, never NSWindow.alphaValue.
-        if window.alphaValue() <= 0. {
-            window.setAlphaValue(1.);
-        }
         if window.isMiniaturized() {
             window.deminiaturize(None);
         }
         if !window.isVisible() || !window.isOnActiveSpace() {
             window.orderFront(None);
         }
-        overlay.ctx.request_repaint_of(overlay.id);
+        overlay.restore_surface();
+        overlay.sync();
     }
 }
 
@@ -143,6 +140,18 @@ fn hit(areas: &[Rect], p: Pos2) -> bool {
 }
 
 impl Tracking {
+    fn restore_surface(&self) {
+        // Only the background is transparent. Idle fading is drawn directly
+        // into the rope, never applied to its NSWindow or OpenGL content view.
+        self.window.setOpaque(false);
+        self.window.setBackgroundColor(Some(&NSColor::clearColor()));
+        self.window.setAlphaValue(1.);
+        self.view.setHidden(false);
+        self.view.setAlphaValue(1.);
+        self.view.setNeedsDisplay(true);
+        self.ctx.request_repaint_of(self.id);
+    }
+
     fn sync(&self) {
         // Only a press that began here (e.g. repositioning the pet) owns
         // the pointer. Finder drags use the same hit areas as ordinary clicks.
@@ -153,7 +162,18 @@ impl Tracking {
             .screenshot
             .as_ref()
             .is_some_and(|guard| guard.sync(&self.window));
-        let ignore = if selecting || self.outgoing.get() {
+        // A valid hit mask can outlive the presented surface, including
+        // during AppKit hide/show transitions. Never let that mask capture
+        // input while the window or its content view is invisible.
+        let invisible = !self.reference
+            && !accepts_pointer(
+                self.window.isVisible(),
+                self.window.alphaValue(),
+                self.view.isHiddenOrHasHiddenAncestor(),
+                self.view.alphaValue(),
+            );
+        let ignore = if selecting || invisible || self.outgoing.get() {
+            self.local_grab.set(false);
             true
         } else if self.local_grab.get() {
             false
@@ -272,6 +292,7 @@ impl Monitors {
         // Only the line and companion accept files. A reference owns its
         // mouse mask but must not register a pasteboard destination.
         if !reference {
+            tracking.restore_surface();
             tracking.drops.attach(&tracking.view);
         }
         OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
