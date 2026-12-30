@@ -22,12 +22,13 @@ use windows_sys::{
         },
         UI::{
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetCapture, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+                GetActiveWindow, GetAsyncKeyState, GetCapture, ReleaseCapture, VK_LBUTTON,
+                VK_RBUTTON,
             },
             Shell::{BHID_DataObject, SHCreateItemFromParsingName, SHDoDragDrop},
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetCursorPos, GetSystemMetrics, PostMessageW, SM_SWAPBUTTON,
-                WM_LBUTTONUP, WindowFromPoint,
+                GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, PostMessageW,
+                SM_SWAPBUTTON, WM_LBUTTONUP, WindowFromPoint,
             },
         },
     },
@@ -56,6 +57,7 @@ impl Source {
     pub fn start(
         &mut self,
         handle: RawWindowHandle,
+        secondary: bool,
         path: &Path,
         done: Finish,
     ) -> Result<(), String> {
@@ -65,11 +67,34 @@ impl Source {
         if !path.is_absolute() || !path.is_file() {
             return Err("找不到原文件，请重新拖入".into());
         }
-        let hwnd = window.hwnd.get() as HWND;
         if !self.pressed() {
             done.finish(false);
             return Ok(());
         }
+        let root = window.hwnd.get() as HWND;
+        let hwnd = if secondary {
+            // SAFETY: winit captures mouse-down on this UI thread. The
+            // active window on the same thread is a fallback if capture
+            // ended. Never send a synthetic release to another process.
+            unsafe {
+                let capture = GetCapture();
+                let sender = if capture.is_null() {
+                    GetActiveWindow()
+                } else {
+                    capture
+                };
+                if sender.is_null()
+                    || sender == root
+                    || GetWindowThreadProcessId(sender, null_mut())
+                        != GetWindowThreadProcessId(root, null_mut())
+                {
+                    return Err("找不到拖放窗口".into());
+                }
+                sender
+            }
+        } else {
+            root
+        };
         let copied = self.drag(hwnd, path)?;
         done.finish(copied);
         Ok(())
@@ -87,7 +112,6 @@ impl Source {
             Box::into_raw(Box::new(DropSource {
                 vtable: &DROP_SOURCE,
                 references: AtomicU32::new(1),
-                hwnd,
             }))
             .cast(),
         );
@@ -183,7 +207,6 @@ fn file_data(path: &Path) -> Result<Interface, String> {
 struct DropSource {
     vtable: &'static DropSourceVtable,
     references: AtomicU32,
-    hwnd: HWND,
 }
 #[repr(C)]
 struct DropSourceVtable {
@@ -242,25 +265,25 @@ unsafe extern "system" fn release(this: Raw) -> u32 {
     remaining
 }
 
-unsafe extern "system" fn query_continue_drag(this: Raw, escape: BOOL, keys: u32) -> HRESULT {
+unsafe extern "system" fn query_continue_drag(_: Raw, escape: BOOL, keys: u32) -> HRESULT {
     if escape != 0 || keys & MK_RBUTTON != 0 {
         return DRAGDROP_S_CANCEL;
     }
     if keys & MK_LBUTTON != 0 {
         return S_OK;
     }
-    // Dropping back onto our own region would import the same file again.
+    // Dropping onto either of our windows would import the same file again.
     // Resolve only the actual window under the pointer, not its bounding box:
     // transparent portions of the desktop overlay belong to other apps.
     let mut point = POINT::default();
-    // SAFETY: The callback holds a live reference and point is writable.
+    // SAFETY: Both output variables remain live through their Win32 calls.
     unsafe {
         if GetCursorPos(&mut point) == 0 {
             return DRAGDROP_S_CANCEL;
         }
         let hit = WindowFromPoint(point);
-        let source = (*this.cast::<DropSource>()).hwnd;
-        if hit == source || GetAncestor(hit, GA_ROOT) == source {
+        let mut process = 0;
+        if GetWindowThreadProcessId(hit, &mut process) == 0 || process == std::process::id() {
             return DRAGDROP_S_CANCEL;
         }
     }

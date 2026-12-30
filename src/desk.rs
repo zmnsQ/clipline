@@ -1,5 +1,5 @@
 //! The desktop strip reuses the main GL surface and its existing textures.
-//! Temporarily restore the normal window for dialogs and the image editor.
+//! The transparent window owns its own inline dialogs and annotation sheet.
 use super::*;
 use crate::{
     card::Tile,
@@ -44,6 +44,9 @@ impl Parcel {
 #[derive(Default)]
 pub(super) struct Desk {
     saved: Option<Window>,
+    level: Option<WindowLevel>,
+    pub(super) editing: bool,
+    layout_until: f64,
     life: life::Life,
     visits: perch::Visits,
     line: string::Line,
@@ -68,6 +71,15 @@ pub(super) struct Desk {
     check_at: f64,
 }
 
+// Some X11 managers ignore ABOVE until BELOW has been removed.
+fn set_level(ctx: &Context, level: WindowLevel) {
+    #[cfg(target_os = "linux")]
+    if level != WindowLevel::Normal {
+        ctx.send_viewport_cmd(View::WindowLevel(WindowLevel::Normal));
+    }
+    ctx.send_viewport_cmd(View::WindowLevel(level));
+}
+
 impl Desk {
     pub(super) fn reveal_latest(&mut self) {
         self.page = 0;
@@ -81,21 +93,22 @@ impl Desk {
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
-        let height = if self.grab.is_some() || self.aim || self.destination.is_some() {
-            work.height() - 1.
-        } else {
-            let home = position(work.size(), pet.unwrap_or([1., 0.]));
-            (self.life.travel_bottom(home) + 142.)
-                .ceil()
-                .max(if self.visits.falling() {
-                    perch::floor(work.height(), home.y) + 148.
-                } else if self.visits.extended() {
-                    475.
-                } else {
-                    HEIGHT
-                })
-                .min(work.height() - 1.)
-        };
+        let height =
+            if self.editing || self.grab.is_some() || self.aim || self.destination.is_some() {
+                work.height() - 1.
+            } else {
+                let home = position(work.size(), pet.unwrap_or([1., 0.]));
+                (self.life.travel_bottom(home) + 142.)
+                    .ceil()
+                    .max(if self.visits.falling() {
+                        perch::floor(work.height(), home.y) + 148.
+                    } else if self.visits.extended() {
+                        475.
+                    } else {
+                        HEIGHT
+                    })
+                    .min(work.height() - 1.)
+            };
         if self.area != Some(work) || self.surface_height != height {
             ctx.send_viewport_cmd(View::InnerSize(vec2(work.width(), height)));
             ctx.send_viewport_cmd(View::OuterPosition(work.min));
@@ -109,10 +122,21 @@ impl Desk {
         &mut self,
         ctx: &Context,
         frame: &eframe::Frame,
-        active: bool,
-        on_top: bool,
-        pet: Option<[f32; 2]>,
+        data: &Library,
+        editing: bool,
     ) {
+        let active = data.immersive;
+        let pet = data.pet_position;
+        let level = workspace::level(data, active, editing);
+        if active && self.editing != editing {
+            self.editing = editing;
+            self.layout_until = ctx.input(|i| i.time) + 0.3;
+            self.check_at = 0.;
+            self.picker = false;
+            self.grab = None;
+            self.aim = false;
+            ctx.stop_dragging();
+        }
         if active && self.saved.is_none() {
             let prev = ctx.input(|i| {
                 let v = i.viewport();
@@ -140,7 +164,7 @@ impl Desk {
             ctx.send_viewport_cmd(View::MinInnerSize(Vec2::ZERO));
             ctx.send_viewport_cmd(View::Decorations(false));
             ctx.send_viewport_cmd(View::Resizable(false));
-            ctx.send_viewport_cmd(View::WindowLevel(WindowLevel::AlwaysOnTop));
+
             self.fit(ctx, frame, pet);
             self.stage = motion::Stage::default();
             self.greeting = Some(ctx.input(|i| i.time));
@@ -161,11 +185,11 @@ impl Desk {
             self.destination = None;
             self.pat = None;
             self.play = None;
-            ctx.send_viewport_cmd(View::WindowLevel(if on_top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            }));
+            if self.level.take() == Some(WindowLevel::AlwaysOnBottom) {
+                desktop::background(frame, false);
+            }
+            self.editing = false;
+            set_level(ctx, level);
             ctx.send_viewport_cmd(View::Resizable(true));
             ctx.send_viewport_cmd(View::Decorations(true));
             ctx.send_viewport_cmd(View::MinInnerSize(vec2(850., 600.)));
@@ -178,19 +202,39 @@ impl Desk {
                 ctx.send_viewport_cmd(View::Fullscreen(true));
             }
             ctx.request_repaint();
+            ctx.send_viewport_cmd(View::Focus);
         } else if active && ctx.input(|i| i.time) >= self.check_at {
             self.fit(ctx, frame, pet);
         }
+        if active && self.level != Some(level) {
+            let behind = level == WindowLevel::AlwaysOnBottom;
+            if behind || self.level == Some(WindowLevel::AlwaysOnBottom) {
+                desktop::background(frame, behind);
+            }
+            set_level(ctx, level);
+            if editing {
+                ctx.send_viewport_cmd(View::Focus);
+            }
+            self.level = Some(level);
+        }
+    }
+
+    pub(super) fn work_rect(&self, ctx: &Context) -> Rect {
+        self.area.unwrap_or_else(|| ctx.screen_rect())
     }
 }
 
 impl App {
     pub(super) fn switch_mode(&mut self, ctx: &Context, active: bool) {
+        if self.editing_desktop() && !active {
+            self.error("请先完成桌面上的编辑");
+            return;
+        }
         if self.store.data.immersive != active && self.change(|s| s.immersive = active) {
             self.desk.reveal_latest();
-            self.toast = None;
+            self.tools.toast = None;
             ctx.memory_mut(|m| m.surrender_focus(Id::new("search")));
-            ctx.request_repaint();
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
 
@@ -221,7 +265,54 @@ impl App {
         })
     }
 
-    pub(super) fn desktop(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+    pub(super) fn desktop_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let editing = self.desk.editing;
+        if !editing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.write(None);
+            ctx.request_repaint();
+        }
+        let mut hits = CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                if editing {
+                    ui.disable();
+                    ui.set_opacity(1.);
+                }
+                self.desktop(ui, frame)
+            })
+            .inner;
+        if editing {
+            self.tools.bounds = None;
+            // Wait for the native strip to grow before centring the sheet.
+            if ctx.screen_rect().height() + 2. < self.desk.surface_height
+                && self.clock < self.desk.layout_until
+            {
+                ctx.request_repaint_after(Duration::from_millis(24));
+            } else if self.tools.editor.is_some() {
+                self.tools.bounds = Some(workspace::editor_bounds(ctx.screen_rect()));
+                self.annotate(ctx);
+            } else {
+                self.dialogs(ctx);
+            }
+            if !matches!(self.tools.dialog, Some(Dialog::Detail(_))) {
+                self.tools.preview = None;
+            }
+            if let Some(bounds) = self.tools.bounds {
+                hits.push(bounds.expand(23.));
+            }
+            if self.tools.toast.is_some() {
+                hits.push(center(
+                    ctx.screen_rect().center().x,
+                    ctx.screen_rect().bottom() - 82.,
+                    720.,
+                    98.,
+                ));
+            }
+        }
+        self.desk.hit.update(frame, ctx, &hits);
+    }
+
+    fn desktop(&mut self, ui: &mut Ui, frame: &eframe::Frame) -> Vec<Rect> {
         let ctx = ui.ctx().clone();
         let w = ui.max_rect().width();
         let pet_pos = self.desk.pet_center(self.store.data.pet_position);
@@ -232,7 +323,7 @@ impl App {
         } else {
             ctx.input(|i| i.pointer.hover_pos())
         };
-        if !dropped.is_empty() {
+        if !self.desk.editing && !dropped.is_empty() {
             let paths: Vec<_> = dropped.into_iter().filter_map(|f| f.path).collect();
             if let Some(mut parcel) = self.collect_files(&paths) {
                 parcel.origin = pointer
@@ -242,7 +333,7 @@ impl App {
                 self.desk.parcel = Some(parcel);
                 self.desk.play = None;
                 self.desk.pat = None;
-                self.toast = None;
+                self.tools.toast = None;
             }
         }
         if self.desk.grab.is_some()
@@ -257,7 +348,7 @@ impl App {
             ctx.stop_dragging();
             ctx.request_repaint();
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if !self.desk.editing && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.desk.tug.held()
                 || self.desk.grab.take().is_some()
                 || std::mem::take(&mut self.desk.aim)
@@ -286,7 +377,8 @@ impl App {
         let layout = Layout::new(w);
         let total = self.store.data.items.len();
         let pages = total.div_ceil(layout.count).max(1);
-        if !self.desk.picker
+        if !self.desk.editing
+            && !self.desk.picker
             && !self.desk.folded
             && !self.desk.tug.held()
             && self.desk.grab.is_none()
@@ -335,7 +427,8 @@ impl App {
         let line = rect(0., 21. - fold * 265., w, 38.);
         let desk = &mut self.desk;
         let pet = desk.visits.hit(desk.life.center(pet_pos));
-        let available = !desk.picker
+        let available = !desk.editing
+            && !desk.picker
             && !desk.folded
             && fold == 0.
             && !desk.aim
@@ -455,6 +548,7 @@ impl App {
                 if let Some(action) = t.hang(&tile, &mut self.desk.paper)
                     && !v.leaving
                     && !self.desk.picker
+                    && !self.desk.editing
                     && !self.desk.tug.held()
                     && self.desk.grab.is_none()
                 {
@@ -480,7 +574,7 @@ impl App {
                 );
                 hits.push(hint.expand2(vec2(6., 32.)));
             }
-            if pages > 1 && self.toast.is_none() {
+            if pages > 1 && self.tools.toast.is_none() {
                 let bx = (w - GUTTER) * 0.5;
                 let bar = center(
                     bx + self.desk.line.shift(bx).x,
@@ -528,10 +622,10 @@ impl App {
         if self.desk.tug.held() {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
-        if self.toast.is_some() {
+        if self.tools.toast.is_some() {
             hits.push(center((w - GUTTER) * 0.5, HEIGHT - 34., 490., 66.));
         }
-        self.desk.hit.update(frame, &ctx, &hits);
+        hits
     }
 }
 

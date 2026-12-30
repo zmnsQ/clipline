@@ -1,0 +1,340 @@
+//! One event loop, renderer, clipboard worker and library. Each surface keeps
+//! its own modal state so opening the library never takes over a desktop draft.
+use super::*;
+use egui::{Id, Key, Modifiers, Rect, ViewportBuilder, ViewportId, WindowLevel, vec2};
+
+pub(super) struct Tools {
+    pub desktop: bool,
+    pub dialog: Option<Dialog>,
+    pub preview: Option<(u64, egui::TextureHandle)>,
+    pub editor: Option<editor::Editor>,
+    pub editor_kind: Kind,
+    pub toast: Option<(String, f64, bool)>,
+    pub bounds: Option<Rect>,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            desktop: false,
+            dialog: None,
+            preview: None,
+            editor: None,
+            editor_kind: Kind::Shot,
+            toast: None,
+            bounds: None,
+        }
+    }
+}
+
+impl Tools {
+    pub fn busy(&self) -> bool {
+        self.dialog.is_some() || self.editor.is_some()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Windows {
+    desktop: Tools,
+    library: bool,
+    focus: bool,
+    search: bool,
+    bounds: Option<Rect>,
+    mounted: bool,
+    capture: Option<(bool, f64)>,
+    shot_on_desktop: bool,
+}
+
+impl Windows {
+    fn present_library(&self) -> bool {
+        self.library
+            && self.capture.is_none()
+            && (self.mounted || self.focus || !self.desktop.busy())
+    }
+}
+
+pub(super) fn level(data: &Library, desktop: bool, editing: bool) -> WindowLevel {
+    if desktop {
+        if data.desktop_on_top {
+            WindowLevel::AlwaysOnTop
+        } else if editing {
+            WindowLevel::Normal
+        } else {
+            WindowLevel::AlwaysOnBottom
+        }
+    } else if data.on_top {
+        WindowLevel::AlwaysOnTop
+    } else {
+        WindowLevel::Normal
+    }
+}
+
+pub(super) fn editor_bounds(work: Rect) -> Rect {
+    let size = (work.size() - vec2(52., 56.))
+        .min(vec2(1040., 702.))
+        .max(vec2(1., 1.));
+    let offset = ((work.height() - size.y) * 0.5 - 28.).clamp(0., 108.);
+    Rect::from_center_size(work.center() + vec2(0., offset), size)
+}
+
+fn toggle(ctx: &Context) -> bool {
+    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I))
+}
+
+impl App {
+    pub(super) fn editing_desktop(&self) -> bool {
+        if self.tools.desktop {
+            self.tools.busy()
+        } else {
+            self.windows.desktop.busy()
+        }
+    }
+
+    pub(super) fn open_library(&mut self, ctx: &Context, search: bool) {
+        if self.store.data.immersive {
+            self.windows.library = true;
+        }
+        self.windows.search = search;
+        self.windows.focus = true;
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    pub(super) fn capture(&mut self, ctx: &Context, _frame: &eframe::Frame) {
+        let desktop = self.store.data.immersive && ctx.viewport_id() == ViewportId::ROOT;
+        let target = if desktop && !self.tools.desktop {
+            &self.windows.desktop
+        } else {
+            &self.tools
+        };
+        if self.selection.is_some() || self.windows.capture.is_some() || target.busy() {
+            self.error("请先完成当前编辑");
+            return;
+        }
+        // Omit the separate library for a frame before the OS reads the screen.
+        // The native capture function already hides the root window.
+        self.windows.capture = Some((
+            desktop,
+            self.clock + if self.windows.library { 0.12 } else { 0. },
+        ));
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    fn selecting(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
+        if let Some((desktop, after)) = self.windows.capture {
+            if self.clock < after {
+                ctx.request_repaint_after(Duration::from_secs_f64(after - self.clock));
+                return true;
+            }
+            self.windows.capture = None;
+            self.windows.shot_on_desktop = desktop;
+            match platform::Selection::start(ctx, frame) {
+                Ok(selection) => self.selection = Some(selection),
+                Err(err) => self.error(err),
+            }
+        }
+        let Some(selection) = &mut self.selection else {
+            return false;
+        };
+        if let Some(result) = selection.update(ctx) {
+            self.selection = None;
+            if let Ok(img) = result {
+                let target = if self.windows.shot_on_desktop {
+                    &mut self.windows.desktop
+                } else {
+                    self.windows.focus = true;
+                    &mut self.tools
+                };
+                target.editor = Some(editor::Editor::new(img, CJK));
+                target.editor_kind = Kind::Shot;
+            }
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    pub(super) fn views(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        self.native(ctx, frame);
+        // Worker messages belong on the visible surface even before the
+        // library has been opened in this session.
+        if self.store.data.immersive && !self.windows.library && self.tools.toast.is_some() {
+            self.windows.desktop.toast = self.tools.toast.take();
+        }
+        if self.selecting(ctx, frame) {
+            self.windows.mounted = false;
+            return;
+        }
+        let desk = self.store.data.immersive;
+        let locked = if desk {
+            self.windows.desktop.busy()
+        } else {
+            self.tools.busy()
+        };
+        if !locked && toggle(ctx) {
+            self.switch_mode(ctx, !desk);
+        }
+        let active = self.store.data.immersive;
+        self.desk
+            .sync(ctx, frame, &self.store.data, self.windows.desktop.busy());
+        if active {
+            self.windows.desktop.desktop = true;
+            std::mem::swap(&mut self.tools, &mut self.windows.desktop);
+            self.outbound(ctx, frame);
+            self.desktop_surface(ctx, frame);
+            self.notify(ctx, !self.desk.editing);
+            std::mem::swap(&mut self.tools, &mut self.windows.desktop);
+            // A library hidden during capture must not reopen on top of the
+            // desktop annotation sheet. An explicit open request still wins.
+            if self.windows.present_library() && self.store.data.immersive {
+                self.library_window(ctx, frame);
+            }
+        } else {
+            self.windows.library = false;
+            self.windows.mounted = false;
+            self.library_surface(ctx, frame);
+        }
+        ctx.request_repaint_after(Duration::from_secs(30));
+    }
+
+    fn library_window(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let id = ViewportId::from_hash_of("clipline-library");
+        let work = self.desk.work_rect(ctx);
+        let default_size = (work.size() - vec2(104., 256.))
+            .min(vec2(1240., 812.))
+            .max(vec2(850., 600.));
+        let start = self.windows.bounds.unwrap_or_else(|| {
+            Rect::from_center_size(
+                egui::pos2(work.center().x, work.bottom() - default_size.y * 0.5 - 24.),
+                default_size,
+            )
+        });
+        let size = start.size().min(work.size()).max(vec2(850., 600.));
+        let origin = start
+            .min
+            .clamp(work.min, (work.max - size - vec2(0., 34.)).max(work.min));
+        let mut window = ViewportBuilder::default()
+            .with_title("Clipline 晾剪 · 主窗口")
+            .with_min_inner_size([850., 600.])
+            .with_drag_and_drop(true)
+            .with_window_level(level(&self.store.data, false, false));
+        if !self.windows.mounted {
+            // Apply geometry only on creation; never fight OS resizing or movement.
+            self.windows.mounted = true;
+            window = window
+                .with_inner_size(size)
+                .with_position(origin)
+                .with_active(self.windows.focus);
+        }
+        ctx.show_viewport_immediate(id, window, |ctx, _| {
+            let (close, bounds) = ctx.input(|i| {
+                let v = i.viewport();
+                let r = if v.minimized == Some(true) || v.maximized == Some(true) {
+                    None
+                } else {
+                    v.inner_rect
+                        .zip(v.outer_rect)
+                        .map(|(inner, outer)| Rect::from_min_size(outer.min, inner.size()))
+                };
+                (v.close_requested(), r)
+            });
+            if let Some(r) = bounds.filter(|r| r.width() >= 840. && r.height() >= 580.) {
+                self.windows.bounds = Some(r);
+            }
+            if close {
+                // Preserve drafts even when the library is dismissed from the OS.
+                self.windows.library = false;
+                self.windows.mounted = false;
+                self.windows.focus = false;
+                ctx.request_repaint_of(ViewportId::ROOT);
+                return;
+            }
+            if !self.tools.busy() && toggle(ctx) {
+                self.switch_mode(ctx, false);
+            }
+            self.library_surface(ctx, frame);
+        });
+    }
+
+    fn library_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        if std::mem::take(&mut self.windows.focus) {
+            ctx.send_viewport_cmd(View::Minimized(false));
+            ctx.send_viewport_cmd(View::Visible(true));
+            ctx.send_viewport_cmd(View::Focus);
+            if std::mem::take(&mut self.windows.search) && !self.tools.busy() {
+                self.show_latest();
+                ctx.memory_mut(|m| m.request_focus(Id::new("search")));
+            }
+        }
+        self.outbound(ctx, frame);
+        if self.tools.editor.is_some() {
+            self.annotate(ctx);
+        } else {
+            if self.tools.dialog.is_none() {
+                for file in ctx.input(|i| i.raw.dropped_files.clone()) {
+                    if let Some(path) = file.path {
+                        self.import(&path);
+                    }
+                }
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| self.board(ui, frame));
+            if let Some(transfer) = &mut self.returning
+                && (self.tools.busy() || !transfer.paint(ctx))
+            {
+                self.returning = None;
+            }
+            self.dialogs(ctx);
+            if !matches!(self.tools.dialog, Some(Dialog::Detail(_))) {
+                self.tools.preview = None;
+            }
+        }
+        self.notify(ctx, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_restores_only_an_open_library_and_never_covers_a_draft() {
+        let mut windows = Windows::default();
+        assert!(!windows.present_library());
+        windows.library = true;
+        windows.capture = Some((true, 0.));
+        assert!(!windows.present_library());
+        windows.capture = None;
+        windows.desktop.dialog = Some(Dialog::Detail(1));
+        assert!(!windows.present_library());
+        windows.focus = true;
+        assert!(windows.present_library());
+        windows.focus = false;
+        windows.mounted = true;
+        assert!(windows.present_library());
+        windows.mounted = false;
+        windows.desktop.dialog = None;
+        assert!(windows.present_library());
+    }
+
+    #[test]
+    fn desktop_pin_never_follows_the_library_pin() {
+        let mut data = Library::default();
+        for pin in [true, false] {
+            data.on_top = pin;
+            assert_eq!(level(&data, true, false), WindowLevel::AlwaysOnBottom);
+            assert_eq!(level(&data, true, true), WindowLevel::Normal);
+            data.desktop_on_top = true;
+            assert_eq!(level(&data, true, false), WindowLevel::AlwaysOnTop);
+            assert_eq!(level(&data, false, false) == WindowLevel::AlwaysOnTop, pin);
+            data.desktop_on_top = false;
+        }
+    }
+    #[test]
+    fn desktop_editor_leaves_room_for_shadow_and_controls() {
+        for size in [vec2(800., 540.), vec2(1280., 720.), vec2(1920., 1080.)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let sheet = editor_bounds(screen);
+            assert!(sheet.width() >= 680. && sheet.height() >= 380.);
+            assert!(screen.contains_rect(sheet.expand(20.)));
+        }
+    }
+}

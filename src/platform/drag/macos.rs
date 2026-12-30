@@ -109,6 +109,7 @@ impl Source {
     pub fn start(
         &mut self,
         handle: RawWindowHandle,
+        secondary: bool,
         path: &Path,
         done: Finish,
     ) -> Result<(), String> {
@@ -120,8 +121,21 @@ impl Source {
             return Err("上一次拖放尚未结束".into());
         }
         // SAFETY: eframe supplies a live AppKit NSView on the main thread.
-        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let window = view.window().ok_or("找不到拖放窗口")?;
+        let root = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let root_window = root.window().ok_or("找不到拖放窗口")?;
+        let event = self.event.take().ok_or("请按住鼠标左键拖出文件")?;
+        let window = event.window(mtm).ok_or("找不到拖放窗口")?;
+        let from_root = window.windowNumber() == root_window.windowNumber();
+        if from_root == secondary || !self.pressed() {
+            return Err("拖放已取消".into());
+        }
+        // The recorded local mouse event identifies the actual sender even
+        // when the pointer has already crossed into another application.
+        let view = if secondary {
+            window.contentView().ok_or("找不到拖放窗口")?
+        } else {
+            root.retain()
+        };
         let url = NSURL::from_file_path(path).ok_or("无法创建文件链接")?;
         let filename = url.path().ok_or("文件路径无效")?;
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
@@ -129,10 +143,6 @@ impl Source {
             NSDraggingItem::alloc(),
             ProtocolObject::from_ref(&*url),
         );
-        let event = self.event.take().ok_or("请按住鼠标左键拖出文件")?;
-        if event.windowNumber() != window.windowNumber() || !self.pressed() {
-            return Err("拖放已取消".into());
-        }
         let point = view.convertPoint_fromView(event.locationInWindow(), None);
         let frame = NSRect::new(
             NSPoint::new(point.x - 24., point.y - 24.),

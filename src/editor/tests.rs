@@ -234,3 +234,73 @@ fn photo_opens_from_its_card_and_releases_the_transfer_after_save() {
         assert_eq!(ed.last_rect.size(), vec2(680., 420.));
     });
 }
+
+#[test]
+fn desktop_annotation_and_discard_stay_in_one_transparent_surface() {
+    let ctx = Context::default();
+    crate::motion::set_enabled(&ctx, false);
+    let mut editor = Editor::new(source(), FONT);
+    // Intentionally offset so screen-relative controls and dialogs fail.
+    let bounds = Rect::from_min_size(pos2(135., 222.), vec2(754., 532.));
+    let frame = |editor: &mut Editor, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 900.))),
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let output = ctx.run(input, |ctx| {
+            action = editor.show_desktop(ctx, bounds);
+            assert!(!ctx.input(|i| i.key_pressed(Key::Escape)));
+        });
+        assert_eq!(output.viewport_output.len(), 1);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .is_empty()
+        );
+        for item in output.shapes {
+            let ink = item.shape.visual_bounding_rect().intersect(item.clip_rect);
+            assert!(
+                !ink.is_positive() || bounds.expand(20.).contains_rect(ink),
+                "{ink:?}"
+            );
+        }
+        action
+    };
+    let click = |editor: &mut Editor, pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(editor, vec![Event::PointerMoved(pos)]);
+        frame(editor, vec![button(true)]);
+        frame(editor, vec![button(false)])
+    };
+    frame(&mut editor, vec![]);
+    frame(&mut editor, vec![]);
+    assert!(bounds.contains_rect(editor.last_rect));
+    let mid = editor.last_rect.center();
+    click(&mut editor, mid);
+    assert_eq!(editor.cursor, 1);
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(frame(&mut editor, vec![escape]).is_none());
+    assert!(editor.confirm);
+    frame(&mut editor, vec![]);
+    click(&mut editor, bounds.center() + vec2(92., 42.));
+    assert!(!editor.confirm);
+    let save = bounds.right_top() + vec2(-64., 32.);
+    let Some(Action::Save(image)) = click(&mut editor, save) else {
+        panic!("desktop save button missed")
+    };
+    assert!(image != source());
+    assert_eq!(image.dimensions(), (680, 420));
+}

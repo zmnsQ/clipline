@@ -32,7 +32,7 @@ impl App {
             .and_then(|v| self.store.data.find(v))
             .map(|c| (c.text.clone(), c.color))
             .unwrap_or((String::new(), 1));
-        self.dialog = Some(Dialog::Write {
+        self.tools.dialog = Some(Dialog::Write {
             edit: id,
             text,
             color,
@@ -40,7 +40,7 @@ impl App {
         })
     }
     pub fn dialogs(&mut self, ctx: &Context) {
-        let Some(mut dialog) = self.dialog.take() else {
+        let Some(mut dialog) = self.tools.dialog.take() else {
             return;
         };
         let tag = match &dialog {
@@ -58,8 +58,8 @@ impl App {
             }
             Dialog::Detail(_) => "detail",
         };
-        let panel = Id::new(("dialog", tag));
-        let state = Id::new("dialog-transition");
+        let panel = Id::new(("dialog", ctx.viewport_id(), tag));
+        let state = Id::new(("dialog-transition", ctx.viewport_id()));
         let now = ctx.input(|i| i.time);
         let animate = enabled(ctx);
         let previous = ctx.data(|d| d.get_temp::<Transition>(state));
@@ -91,7 +91,11 @@ impl App {
                     .fade_in(false)
                     .anchor(Align2::CENTER_CENTER, vec2(0., slide)),
             )
-            .backdrop_color(Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim))
+            .backdrop_color(if self.tools.desktop {
+                Color32::TRANSPARENT
+            } else {
+                Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim)
+            })
             .frame(
                 Frame::new()
                     .fill(WHITE.gamma_multiply(alpha))
@@ -115,17 +119,20 @@ impl App {
             ui.set_opacity(alpha);
             self.dialog_content(ctx, ui, &mut dialog)
         });
+        if self.tools.desktop {
+            self.tools.bounds = Some(modal.response.rect);
+        }
         let dismissed = if matches!(&dialog, Dialog::Write { .. }) {
             ctx.input(|i| i.key_pressed(Key::Escape))
         } else {
             modal.should_close()
         };
-        if self.editor.is_some() {
+        if self.tools.editor.is_some() {
             ctx.data_mut(|d| d.remove::<Transition>(state));
             ctx.request_repaint();
             return;
         }
-        if self.dialog.is_some() {
+        if self.tools.dialog.is_some() {
             ctx.request_repaint();
         } else if !closing && (modal.inner || dismissed) {
             ctx.request_repaint();
@@ -136,8 +143,8 @@ impl App {
             transition.start = now;
             transition.closing_from = Some(alpha);
         }
-        if self.dialog.is_none() {
-            self.dialog = Some(dialog);
+        if self.tools.dialog.is_none() {
+            self.tools.dialog = Some(dialog);
         }
         ctx.data_mut(|d| d.insert_temp(state, transition));
     }
@@ -507,7 +514,13 @@ impl App {
             // Reuse the board texture during entry. Decoding a full screenshot
             // in the first pass would skip the transition on slower machines.
             let entering = ui.opacity() < 1. && self.thumbs.contains_key(&id);
-            if !entering && !self.preview.as_ref().is_some_and(|(key, _)| *key == id) {
+            if !entering
+                && !self
+                    .tools
+                    .preview
+                    .as_ref()
+                    .is_some_and(|(key, _)| *key == id)
+            {
                 if let Ok(img) = self.store.image(id, false) {
                     let texture = if img.width().max(img.height()) > 1920 {
                         let thumb = image::DynamicImage::ImageRgba8(img)
@@ -517,13 +530,14 @@ impl App {
                     } else {
                         texture(ui.ctx(), "preview", &img)
                     };
-                    self.preview = Some((id, texture));
+                    self.tools.preview = Some((id, texture));
                 } else {
                     self.error("找不到原始图片");
                     return true;
                 }
             }
             if let Some(t) = self
+                .tools
                 .preview
                 .as_ref()
                 .filter(|(key, _)| *key == id)
@@ -668,9 +682,15 @@ impl App {
             ),
             (
                 "pin",
-                "窗口置顶",
-                "将晾剪显示在其他窗口上方",
+                "主窗口置顶",
+                "让主窗口保持在其他应用上方",
                 self.store.data.on_top,
+            ),
+            (
+                "panel-top",
+                "桌面模式置顶",
+                "开启后，绳子、卡片和桌宠会盖在工作窗口上方",
+                self.store.data.desktop_on_top,
             ),
             (
                 "mouse-pointer-click",
@@ -690,14 +710,18 @@ impl App {
             ),
         ];
         for (i, (glyph, title, desc, active)) in entries.into_iter().enumerate() {
-            let cy = y + 88. + i as f32 * 65.;
-            let hit = center(r.center().x, cy, r.width() + 16., 60.);
+            let cy = y + 79. + i as f32 * 53.;
+            let hit = center(r.center().x, cy, r.width() + 16., 51.);
             let row = area(ui, ("toggle", i), hit, "");
             if row.clicked() {
                 match i {
                     0 => self.monitor(),
                     1 => self.on_top(ctx),
                     2 => {
+                        self.change(|s| s.desktop_on_top = !active);
+                        ctx.request_repaint_of(ViewportId::ROOT);
+                    }
+                    3 => {
                         self.change(|s| s.reduce_motion = !active);
                     }
                     _ => {
@@ -752,7 +776,7 @@ impl App {
         label(
             p,
             pos2(x + 17., info.top() + 78.),
-            "最小化后仍可监听，关闭窗口即退出。",
+            "桌面模式开启时，关闭主窗口后仍会继续运行。",
             13.5,
             SUB,
         );
@@ -780,7 +804,7 @@ impl App {
                 WHITE,
             )
         {
-            self.dialog = Some(Dialog::Remove(Remove::Samples));
+            self.tools.dialog = Some(Dialog::Remove(Remove::Samples));
         }
         if !items.is_empty() {
             let clear = rect(right - 144., r.bottom() - 39., 144., 39.);
@@ -797,7 +821,7 @@ impl App {
             icon(p, "trash-2", clear.center() - vec2(46., 0.), 17., tint);
             label(p, clear.center() - vec2(29., 0.), "清空全部记录", 15., tint);
             if response.clicked() {
-                self.dialog = Some(Dialog::Remove(Remove::All));
+                self.tools.dialog = Some(Dialog::Remove(Remove::All));
             }
         }
     }

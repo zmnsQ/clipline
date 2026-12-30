@@ -409,7 +409,7 @@ impl App {
             hits.push(controls.expand(13.));
             glass(p, controls, 20);
             for (i, (name, tip)) in [
-                ("panels-top-left", "返回主窗口 (Esc)"),
+                ("panels-top-left", "打开主窗口"),
                 ("scan", "截图"),
                 ("paw", "更换伙伴"),
                 ("ball", "抛球"),
@@ -448,7 +448,7 @@ impl App {
                 };
                 if clicked {
                     match i {
-                        0 => self.switch_mode(ctx, false),
+                        0 => self.open_library(ctx, false),
                         1 => {
                             self.desk.picker = false;
                             self.capture(ctx, frame);

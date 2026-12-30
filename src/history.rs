@@ -146,6 +146,8 @@ pub struct Library {
     pub pet_still: bool,
     #[serde(default)]
     pub immersive: bool,
+    #[serde(default)]
+    pub desktop_on_top: bool,
     pub list: bool,
     pub on_top: bool,
     pub sort: u8,
@@ -215,6 +217,7 @@ impl Default for Library {
             pet_position: None,
             pet_still: false,
             immersive: false,
+            desktop_on_top: false,
             on_top: false,
             sort: 0,
             next_id: 9,
@@ -653,6 +656,20 @@ mod tests {
         assert!(db.data.reduce_motion);
         assert_eq!(db.data.items.len(), 8);
     }
+    #[test]
+    fn the_desktop_and_board_have_independent_pins() {
+        let mut legacy = serde_json::to_value(Library::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("desktop_on_top");
+        legacy["on_top"] = true.into();
+        legacy["immersive"] = true.into();
+        let mut data: Library = serde_json::from_value(legacy).unwrap();
+        assert!(data.on_top && data.immersive && !data.desktop_on_top);
+        data.desktop_on_top = true;
+        data.on_top = false;
+        let result: Library = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(result.desktop_on_top && !result.on_top);
+    }
+
     #[test]
     fn persists() {
         let temp = tempfile::tempdir().unwrap();

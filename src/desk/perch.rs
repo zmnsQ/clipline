@@ -539,6 +539,9 @@ impl App {
         let recent = pulling || self.desk.visits.released.is_some_and(|t| now - t < 1.4);
         let enabled = motion::enabled(ctx) && !self.store.data.pet_still;
         let request = self.desk.visits.request.take().or_else(|| {
+            if self.desk.editing {
+                return None;
+            }
             ctx.input(|i| {
                 i.events.iter().find_map(|ev| match ev {
                     Event::Key {

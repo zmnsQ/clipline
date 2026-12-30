@@ -2,13 +2,19 @@ use super::*;
 use egui::pos2;
 use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
         ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, ScreenToClient,
         SetWindowRgn,
     },
-    UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect},
+    UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            GetCursorPos, GetWindowRect, HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+        },
+    },
 };
 
 fn hwnd(handle: RawWindowHandle) -> Option<HWND> {
@@ -16,6 +22,61 @@ fn hwnd(handle: RawWindowHandle) -> Option<HWND> {
         return None;
     };
     Some(handle.hwnd.get() as HWND)
+}
+
+// winit applies HWND_BOTTOM only once. Keep subsequent activations from
+// raising the entire strip when a visible card or the pet is clicked.
+// Allow normal focus and mouse capture so keyboard and drag gestures work.
+unsafe extern "system" fn keep_below(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    match message {
+        WM_WINDOWPOSCHANGING if lparam != 0 => {
+            // SAFETY: this message supplies a writable WINDOWPOS until return.
+            // Change the proposed order in place to avoid recursive SetWindowPos.
+            let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
+            if pos.flags & SWP_NOZORDER == 0 {
+                pos.hwndInsertAfter = HWND_BOTTOM;
+            }
+        }
+        WM_NCDESTROY => {
+            // SAFETY: detach this exact callback on the window's owning thread.
+            unsafe { RemoveWindowSubclass(window, Some(keep_below), id) };
+        }
+        _ => {}
+    }
+    // SAFETY: forward the original arguments once to the next window procedure.
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
+}
+
+pub(super) fn background(handle: RawWindowHandle, active: bool) {
+    const ID: usize = 1;
+    let Some(window) = hwnd(handle) else { return };
+    // SAFETY: only called from eframe on the owning thread at mode changes.
+    // The static callback retains no references to application data.
+    unsafe {
+        if active {
+            SetWindowSubclass(window, Some(keep_below), ID, 0);
+        } else {
+            RemoveWindowSubclass(window, Some(keep_below), ID);
+        }
+        // Restoring Normal alone can leave an already focused window at the
+        // bottom. Raise it once on exit without making it permanently topmost.
+        SetWindowPos(
+            window,
+            if active { HWND_BOTTOM } else { HWND_TOP },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 pub fn work_area(handle: RawWindowHandle) -> Option<Rect> {

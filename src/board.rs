@@ -145,10 +145,9 @@ impl App {
                     rope_height * 3.31,
                 );
                 if pullable {
-                    let available = self.dialog.is_none()
+                    let available = self.tools.dialog.is_none()
                         && !Popup::is_any_open(ui.ctx())
-                        && !self.outgoing.active()
-                        && !self.store.data.immersive;
+                        && !self.outgoing.active();
                     self.ropes.update(ui, &mut visuals, offset, available);
                 }
                 let held = self.ropes.held();
@@ -251,7 +250,7 @@ impl App {
         if let Some(action) = cmd {
             self.operate(action);
             if let Operation::Mark(_, Some(from)) = action
-                && let Some(editor) = &mut self.editor
+                && let Some(editor) = &mut self.tools.editor
             {
                 editor.open_from_card(ui.ctx(), from);
                 ui.ctx().request_repaint();
@@ -260,7 +259,7 @@ impl App {
     }
     fn keyboard(&mut self, ui: &Ui, ids: &[u64], columns: usize) -> Option<Operation> {
         let ctx = ui.ctx();
-        if self.dialog.is_some() || Popup::is_any_open(ctx) {
+        if self.tools.dialog.is_some() || Popup::is_any_open(ctx) {
             return None;
         }
         let search = Id::new("search");
@@ -349,10 +348,26 @@ impl App {
             ui,
             "enter-desktop",
             badge,
-            &format!("切换桌面模式  {MOD} Shift I"),
+            &format!(
+                "{}桌面模式  {MOD} Shift I",
+                if self.store.data.immersive {
+                    "关闭"
+                } else {
+                    "开启"
+                }
+            ),
         );
         let glow = hover(ui.ctx(), tap.id.with("hover"), tap.hovered());
-        p.rect_filled(badge, 12, mix(rgb(0xeaf2ff), rgb(0xd9e8ff), glow));
+        let active = self.store.data.immersive;
+        p.rect_filled(
+            badge,
+            12,
+            if active {
+                mix(BLUE, rgb(0x2863db), glow)
+            } else {
+                mix(rgb(0xeaf2ff), rgb(0xd9e8ff), glow)
+            },
+        );
         pet::paint(
             &p,
             self.store.data.pet,
@@ -367,13 +382,17 @@ impl App {
             centered(
                 &p,
                 pos2(badge.left() + 73., cy),
-                "桌面模式",
+                if active {
+                    "桌面已开"
+                } else {
+                    "桌面模式"
+                },
                 14.,
-                rgb(0x2455a9),
+                if active { WHITE } else { rgb(0x2455a9) },
             );
         }
         if tap.clicked() {
-            self.switch_mode(ui.ctx(), true);
+            self.switch_mode(ui.ctx(), !active);
         }
         let focused = ui.memory(|m| m.has_focus(Id::new("search")));
         let t = hover(ui.ctx(), Id::new("search-focus"), focused);
@@ -443,13 +462,13 @@ impl App {
             "设置",
             false,
         ) {
-            self.dialog = Some(Dialog::Settings);
+            self.tools.dialog = Some(Dialog::Settings);
         }
         if tool(
             ui,
             center(end - 61., cy, 36., 36.),
             "pin",
-            "窗口置顶",
+            "主窗口置顶",
             self.store.data.on_top,
         ) {
             self.on_top(ui.ctx());

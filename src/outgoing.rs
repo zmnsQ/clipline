@@ -15,6 +15,7 @@ pub struct Outgoing {
 }
 
 struct Session {
+    secondary: bool,
     id: u64,
     pull: f32,
     phase: Phase,
@@ -29,12 +30,13 @@ impl Outgoing {
     pub fn active(&self) -> bool {
         self.current.is_some()
     }
-    pub fn begin(&mut self, id: u64, now: f64) {
+    pub fn begin(&mut self, id: u64, now: f64, secondary: bool) {
         if !matches!(
             self.current.as_ref().map(|s| &s.phase),
             Some(Phase::Native(..))
         ) {
             self.current = Some(Session {
+                secondary,
                 id,
                 pull: 0.,
                 phase: Phase::Lift(now),
@@ -85,6 +87,19 @@ impl App {
         if self.outgoing.cleanup <= now && self.outgoing.current.is_none() {
             self.outgoing.cleanup = now + self.store.clean_exports();
         }
+        let secondary = ctx.viewport_id() != egui::ViewportId::ROOT;
+        if self
+            .outgoing
+            .current
+            .as_ref()
+            .is_some_and(|s| s.secondary != secondary)
+        {
+            ctx.input_mut(|i| {
+                i.raw.hovered_files.clear();
+                i.raw.dropped_files.clear();
+            });
+            return;
+        }
         let Some(mut s) = self.outgoing.current.take() else {
             return;
         };
@@ -126,7 +141,9 @@ impl App {
                         if !self.outgoing.source.pressed() {
                             return Ok(None);
                         }
-                        self.outgoing.source.start(handle, payload.path(), done)?;
+                        self.outgoing
+                            .source
+                            .start(handle, secondary, payload.path(), done)?;
                         Ok(Some(payload))
                     });
                     match result {
@@ -134,7 +151,11 @@ impl App {
                             ctx.stop_dragging();
                             #[cfg(target_os = "macos")]
                             {
-                                self.outgoing.release = true;
+                                if secondary {
+                                    ctx.input_mut(|i| i.pointer = Default::default());
+                                } else {
+                                    self.outgoing.release = true;
+                                }
                             }
                             s.phase = Phase::Native(payload, rx);
                         }

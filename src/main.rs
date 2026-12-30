@@ -11,11 +11,13 @@ mod desk;
 mod dialogs;
 mod outgoing;
 mod pet;
+mod workspace;
 use card::Operation;
 use egui::{Context, ViewportCommand as View};
 use history::{Item, Kind, Library, Store};
 use image::RgbaImage;
 use std::{collections::HashMap, time::Duration};
+use workspace::{Tools, Windows};
 
 const MOD: &str = if cfg!(target_os = "macos") {
     "⌘"
@@ -60,9 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
-    if store.data.on_top {
-        opts.viewport = opts.viewport.with_always_on_top();
-    }
+    let level = workspace::level(&store.data, store.data.immersive, false);
+    opts.viewport = opts
+        .viewport
+        .with_window_level(level)
+        .with_active(level != egui::WindowLevel::AlwaysOnBottom);
     Ok(eframe::run_native(
         "Clipline 晾剪",
         opts,
@@ -103,14 +107,11 @@ struct App {
     store: Store,
     platform: platform::Platform,
     thumbs: HashMap<u64, egui::TextureHandle>,
-    preview: Option<(u64, egui::TextureHandle)>,
+    windows: Windows,
+    tools: Tools,
     tab: Tab,
     query: String,
     selection: Option<platform::Selection>,
-    editor: Option<editor::Editor>,
-    editor_kind: Kind,
-    dialog: Option<Dialog>,
-    toast: Option<(String, f64, bool)>,
     clock: f64,
     copied: Option<(u64, f64)>,
     focus: Option<usize>,
@@ -133,14 +134,11 @@ impl App {
             store,
             platform,
             thumbs: HashMap::new(),
-            preview: None,
+            windows: Windows::default(),
+            tools: Tools::default(),
             tab: Tab::All,
             query: String::new(),
             selection: None,
-            editor: None,
-            editor_kind: Kind::Shot,
-            dialog: None,
-            toast: None,
             clock: 0.,
             copied: None,
             focus: None,
@@ -149,16 +147,20 @@ impl App {
         }
     }
     fn message(&mut self, text: impl Into<String>) {
-        self.toast = Some((text.into(), self.clock, false))
+        self.tools.toast = Some((text.into(), self.clock, false))
     }
     fn error(&mut self, text: impl ToString) {
-        self.toast = Some((text.to_string(), self.clock, true))
+        self.tools.toast = Some((text.to_string(), self.clock, true))
     }
     fn reset(&mut self) {
         self.focus = None;
         self.reset_scroll = true;
     }
     fn show_latest(&mut self) {
+        if self.tools.desktop {
+            self.desk.reveal_latest();
+            return;
+        }
         self.tab = Tab::All;
         self.query.clear();
         self.reset();
@@ -263,16 +265,6 @@ impl App {
             });
         }
     }
-    fn capture(&mut self, ctx: &Context, frame: &eframe::Frame) {
-        if self.selection.is_some() || self.editor.is_some() {
-            self.error("请先完成当前标注");
-            return;
-        }
-        match platform::Selection::start(ctx, frame) {
-            Ok(s) => self.selection = Some(s),
-            Err(e) => self.error(e),
-        }
-    }
     fn native(&mut self, ctx: &Context, frame: &eframe::Frame) {
         use platform::Event;
         for event in self.platform.poll() {
@@ -283,16 +275,7 @@ impl App {
                 Event::Image(img) => {
                     self.add_image(&img, Kind::Image, String::new());
                 }
-                Event::Show => {
-                    self.switch_mode(ctx, false);
-                    ctx.send_viewport_cmd(View::Minimized(false));
-                    ctx.send_viewport_cmd(View::Visible(true));
-                    ctx.send_viewport_cmd(View::Focus);
-                    if self.editor.is_none() && self.dialog.is_none() {
-                        self.show_latest();
-                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
-                    }
-                }
+                Event::Show => self.open_library(ctx, true),
                 Event::Capture => self.capture(ctx, frame),
                 Event::Copied(source) => {
                     self.copied = source.map(|id| (id, self.clock));
@@ -305,7 +288,11 @@ impl App {
     fn operate(&mut self, op: Operation) {
         use Operation::*;
         match op {
-            Lift(id) => self.outgoing.begin(id, self.clock),
+            Lift(id) => self.outgoing.begin(
+                id,
+                self.clock,
+                self.store.data.immersive && !self.tools.desktop,
+            ),
             Star(id) => {
                 self.change(|s| {
                     if let Some(i) = s.get_mut(id) {
@@ -332,7 +319,7 @@ impl App {
                     }
                 });
             }
-            Detail(id) => self.dialog = Some(Dialog::Detail(id)),
+            Detail(id) => self.tools.dialog = Some(Dialog::Detail(id)),
             Copy(id) => {
                 if let Some(item) = self.store.data.find(id) {
                     if item.kind == Kind::File {
@@ -349,35 +336,46 @@ impl App {
             }
             Mark(id, _) => {
                 if let Some(c) = self.store.data.find(id) {
-                    self.editor_kind = c.kind;
+                    self.tools.editor_kind = c.kind;
                 }
                 match self.store.image(id, false) {
                     Ok(img) => {
-                        self.dialog = None;
-                        self.editor = Some(editor::Editor::new(img, CJK));
+                        self.tools.dialog = None;
+                        self.tools.editor = Some(editor::Editor::new(img, CJK));
                     }
                     Err(e) => self.error(e),
                 }
             }
-            Delete(id) => self.dialog = Some(Dialog::Remove(Remove::One(id))),
+            Delete(id) => self.tools.dialog = Some(Dialog::Remove(Remove::One(id))),
         }
     }
     fn annotate(&mut self, ctx: &Context) {
-        if let Some(action) = self.editor.as_mut().unwrap().show(ctx) {
+        let ed = self.tools.editor.as_mut().unwrap();
+        let action = if self.tools.desktop {
+            ed.show_desktop(ctx, workspace::editor_bounds(ctx.screen_rect()))
+        } else {
+            ed.show(ctx)
+        };
+        if let Some(action) = action {
             use editor::Action::*;
             match action {
-                Close => self.editor = None,
+                Close => self.tools.editor = None,
                 Save(img) => {
-                    if let Some(id) = self.add_image(&img, self.editor_kind, "标注图片".into())
+                    if let Some(id) =
+                        self.add_image(&img, self.tools.editor_kind, "标注图片".into())
                     {
+                        if !self.tools.desktop
+                            && motion::enabled(ctx)
+                            && self.tools.dialog.is_none()
+                        {
+                            self.returning = self.tools.editor.as_ref().and_then(|ed| ed.saved(id));
+                        }
+                        self.tools.editor = None;
+                        if self.tools.dialog.is_none() {
+                            self.show_latest();
+                        }
                         if self.store.data.immersive {
                             self.desk.reveal_latest();
-                        } else if motion::enabled(ctx) && self.dialog.is_none() {
-                            self.returning = self.editor.as_ref().and_then(|ed| ed.saved(id));
-                        }
-                        self.editor = None;
-                        if self.dialog.is_none() {
-                            self.show_latest();
                         }
                         self.message("已保存到晾衣绳")
                     }
@@ -404,69 +402,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.clock = ctx.input(|i| i.time);
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
-        self.outbound(ctx, frame);
-        self.native(ctx, frame);
-        if let Some(selection) = &mut self.selection {
-            if let Some(result) = selection.update(ctx) {
-                self.selection = None;
-                if let Ok(img) = result {
-                    self.editor = Some(editor::Editor::new(img, CJK));
-                    self.editor_kind = Kind::Shot;
-                }
-                ctx.request_repaint();
-            }
-            return;
-        }
-        let free = self.editor.is_none() && self.dialog.is_none();
-        if free
-            && ctx.input_mut(|i| {
-                i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::I,
-                )
-            })
-        {
-            self.switch_mode(ctx, !self.store.data.immersive);
-        }
-        let immersive = self.store.data.immersive && free;
-        self.desk.sync(
-            ctx,
-            frame,
-            immersive,
-            self.store.data.on_top,
-            self.store.data.pet_position,
-        );
-        if immersive {
-            self.returning = None;
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| self.desktop(ui, frame));
-            ctx.request_repaint_after(Duration::from_secs(30));
-        } else if self.editor.is_some() {
-            self.annotate(ctx)
-        } else {
-            if self.dialog.is_none() {
-                for file in ctx.input(|i| i.raw.dropped_files.clone()) {
-                    if let Some(path) = file.path {
-                        self.import(&path);
-                    }
-                }
-            }
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| self.board(ui, frame));
-            if let Some(transfer) = &mut self.returning
-                && (self.dialog.is_some() || self.editor.is_some() || !transfer.paint(ctx))
-            {
-                self.returning = None;
-            }
-            self.dialogs(ctx);
-            if !matches!(self.dialog, Some(Dialog::Detail(_))) {
-                self.preview = None
-            }
-            ctx.request_repaint_after(Duration::from_secs(30));
-        }
-        if let Some((msg, time, error)) = &self.toast {
+        self.views(ctx, frame);
+    }
+}
+
+impl App {
+    fn notify(&mut self, ctx: &Context, immersive: bool) {
+        if let Some((msg, time, error)) = &self.tools.toast {
             let duration = Duration::from_millis(if *error { 4200 } else { 1600 });
             let age = Duration::from_secs_f64((self.clock - time).max(0.));
             if let Some(left) = duration.checked_sub(age) {
@@ -527,7 +469,7 @@ impl eframe::App for App {
                     }));
                 }
             } else {
-                self.toast = None
+                self.tools.toast = None
             }
         }
     }

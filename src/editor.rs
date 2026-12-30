@@ -14,6 +14,7 @@ use image::RgbaImage;
 pub use transitions::ReturnFlight;
 use transitions::{Frame, Opening, Transitions, feedback};
 const CANVAS: Color = Color::from_rgb(241, 246, 252);
+const SHEET_RADIUS: u8 = 19;
 
 const BLUE: Color = Color::from_rgb(57, 120, 246);
 const INK: Color = Color::from_rgb(34, 48, 71);
@@ -396,57 +397,43 @@ impl Editor {
     }
 
     pub fn show(&mut self, ctx: &Context) -> Option<Action> {
-        let mut action = None;
+        self.show_in(ctx, None)
+    }
+
+    /// Paint over the desktop in the root viewport. The board's transfer
+    /// animation would otherwise replay a frame across the transparent area.
+    pub fn show_desktop(&mut self, ctx: &Context, bounds: Rect) -> Option<Action> {
+        self.opening = None;
+        let result = self.show_in(ctx, Some(bounds));
+        // Esc belongs to the current draft, confirmation or editor only.
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        result
+    }
+
+    fn show_in(&mut self, ctx: &Context, desktop: Option<Rect>) -> Option<Action> {
         let was_confirming = self.confirm;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let full = ui.max_rect();
-                let view =
-                    egui::Rect::from_min_max(full.min + vec2(0., 64.), full.max - vec2(0., 121.));
-                let limits = (view.size() - Vec2::splat(48.)).max(Vec2::splat(1.));
-                let fit = (limits / self.size())
-                    .min_elem()
-                    .min((680. / self.size().max_elem()).clamp(1., 48.))
-                    .max(0.001);
-                if self.confirm {
-                    ui.disable();
-                    ui.set_opacity(1.);
-                }
-                let mut request = if self.confirm {
-                    Request::None
-                } else {
-                    self.keyboard(ctx)
-                };
-                let index = TOOLS.iter().position(|tool| tool.0 == self.tool).unwrap();
-                let frame = self.transitions.frame(
-                    ctx,
-                    self.zoom.unwrap_or(fit),
-                    index as f32,
-                    self.drawing,
-                );
-                if frame.entrance >= 1. || ctx.input(|i| i.pointer.any_down()) {
-                    self.opening = None;
-                }
-                if let Some(opening) = &self.opening {
-                    opening.paint(ctx);
-                    ui.painter()
-                        .rect_filled(full, 0, CANVAS.gamma_multiply(frame.entrance));
-                    ui.set_opacity(frame.entrance);
-                } else {
-                    ui.painter().rect_filled(full, 0, CANVAS);
-                }
-                self.controls(ui, full, fit, frame, &mut request);
-                ui.set_opacity(1.);
-                self.canvas(ui, view, fit, frame);
-                if request != Request::None {
-                    action = self.dispatch(request, fit);
-                    ctx.request_repaint();
-                }
-            });
+        let mut action = if let Some(bounds) = desktop {
+            let sheet = egui::Area::new(egui::Id::new("desktop-annotation"))
+                .order(egui::Order::Middle)
+                .fixed_pos(bounds.min)
+                .default_size(bounds.size())
+                .fade_in(false);
+            ctx.memory_mut(|memory| memory.set_modal_layer(sheet.layer()));
+            sheet
+                .show(ctx, |ui| {
+                    ui.set_min_size(bounds.size());
+                    self.panel(ui, bounds, true)
+                })
+                .inner
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| self.panel(ui, ui.max_rect(), false))
+                .inner
+        };
         let reveal = self.transitions.dialog(ctx, self.confirm);
         if self.confirm {
-            match confirm_dialog(ctx, reveal) {
+            match confirm_dialog(ctx, reveal, desktop) {
                 Request::Close => action = Some(Action::Close),
                 Request::Escape => self.confirm = false,
                 _ if was_confirming && ctx.input(|i| i.key_pressed(Key::Escape)) => {
@@ -458,6 +445,72 @@ impl Editor {
         action
     }
 
+    fn panel(&mut self, ui: &mut Ui, full: Rect, floating: bool) -> Option<Action> {
+        let ctx = &ui.ctx().clone();
+        let view = egui::Rect::from_min_max(full.min + vec2(0., 64.), full.max - vec2(0., 121.));
+        let limits = (view.size() - Vec2::splat(48.)).max(Vec2::splat(1.));
+        let fit = (limits / self.size())
+            .min_elem()
+            .min((680. / self.size().max_elem()).clamp(1., 48.))
+            .max(0.001);
+        if self.confirm {
+            ui.disable();
+            ui.set_opacity(1.);
+        }
+        let mut request = if self.confirm {
+            Request::None
+        } else {
+            self.keyboard(ctx)
+        };
+        let index = TOOLS.iter().position(|tool| tool.0 == self.tool).unwrap();
+        let frame =
+            self.transitions
+                .frame(ctx, self.zoom.unwrap_or(fit), index as f32, self.drawing);
+        if frame.entrance >= 1. || ctx.input(|i| i.pointer.any_down()) {
+            self.opening = None;
+        }
+        if floating {
+            // Fade the shell without moving the input transform under the pen.
+            ui.multiply_opacity(frame.entrance);
+            ui.shrink_clip_rect(full.expand(20.));
+            shadow(ui.painter(), full, SHEET_RADIUS, [0, 5], 25, 56);
+            shadow(ui.painter(), full, SHEET_RADIUS, [0, 1], 5, 32);
+            ui.shrink_clip_rect(full);
+            ui.painter().rect_filled(full, SHEET_RADIUS, Color::WHITE);
+            ui.painter().rect_filled(
+                Rect::from_min_max(view.min, full.max - vec2(0., 44.)),
+                0.,
+                CANVAS,
+            );
+        } else {
+            if let Some(opening) = &self.opening {
+                opening.paint(ctx);
+                ui.painter()
+                    .rect_filled(full, 0, CANVAS.gamma_multiply(frame.entrance));
+                ui.set_opacity(frame.entrance);
+            } else {
+                ui.painter().rect_filled(full, 0, CANVAS);
+            }
+            for (y, h) in [(full.top() + 32., 64.), (full.bottom() - 22., 44.)] {
+                ui.painter().rect_filled(
+                    Rect::from_center_size(pos2(full.center().x, y), vec2(full.width(), h)),
+                    0.,
+                    Color::WHITE,
+                );
+            }
+        }
+        self.controls(ui, full, fit, frame, &mut request);
+        if !floating {
+            ui.set_opacity(1.);
+        }
+        self.canvas(ui, view, fit, frame);
+        if request == Request::None {
+            return None;
+        }
+        ctx.request_repaint();
+        self.dispatch(request, fit)
+    }
+
     fn controls(&mut self, ui: &mut Ui, rect: Rect, fit: f32, frame: Frame, req: &mut Request) {
         use Request as R;
         let p = ui.painter().clone();
@@ -465,13 +518,6 @@ impl Editor {
         let top = t + 32. - 4. * (1. - frame.entrance);
         let bottom = b - 22.;
         let center = rect.center().x;
-        for (y, h) in [(t + 32., 64.), (bottom, 44.)] {
-            p.rect_filled(
-                Rect::from_center_size(pos2(center, y), vec2(rect.width(), h)),
-                0.,
-                Color::WHITE,
-            );
-        }
         for y in [t + 64., b - 44.] {
             p.hline(l..=r, y, Stroke::new(1_f32, EDGE));
         }
@@ -1016,17 +1062,29 @@ fn action_button(ui: &mut Ui, at: Pos2, name: &str, title: &str, primary: bool) 
     resp.clicked()
 }
 
-fn confirm_dialog(ctx: &Context, reveal: f32) -> Request {
+fn confirm_dialog(ctx: &Context, reveal: f32, desktop: Option<Rect>) -> Request {
+    let offset = desktop.map_or(Vec2::ZERO, |r| r.center() - ctx.screen_rect().center());
     let id = egui::Id::new("editor-discard");
     let area = egui::Modal::default_area(id)
-        .anchor(Align2::CENTER_CENTER, vec2(0., 10. * (1. - reveal)))
+        .anchor(
+            Align2::CENTER_CENTER,
+            offset + vec2(0., 10. * (1. - reveal)),
+        )
         .fade_in(false);
     let shade = Color::from_rgba_unmultiplied(18, 37, 65, (88. * reveal) as u8);
     let modal = egui::Modal::new(id)
         .area(area)
         .frame(egui::Frame::NONE)
-        .backdrop_color(shade)
+        .backdrop_color(if desktop.is_some() {
+            Color::TRANSPARENT
+        } else {
+            shade
+        })
         .show(ctx, |ui| {
+            if let Some(bounds) = desktop {
+                ui.shrink_clip_rect(bounds);
+                ui.painter().rect_filled(bounds, SHEET_RADIUS, shade);
+            }
             ui.multiply_opacity(reveal);
             let (rect, _) = ui.allocate_exact_size(vec2(340., 160.), Sense::hover());
             let p = ui.painter();

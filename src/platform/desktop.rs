@@ -36,6 +36,15 @@ pub fn work_area(frame: &eframe::Frame, ctx: &Context) -> Rect {
     )
 }
 
+pub fn background(frame: &eframe::Frame, active: bool) {
+    #[cfg(windows)]
+    if let Some(handle) = handle(frame) {
+        native::background(handle, active);
+    }
+    #[cfg(not(windows))]
+    let _ = (frame, active);
+}
+
 pub fn pointer(frame: &eframe::Frame, ctx: &Context) -> Option<Pos2> {
     Some(native::pointer(handle(frame)?)? / scale(ctx))
 }

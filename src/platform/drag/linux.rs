@@ -24,6 +24,7 @@ x11rb::atom_manager! {
         XdndAware, XdndEnter, XdndLeave, XdndPosition, XdndStatus, XdndDrop,
         XdndFinished, XdndActionCopy, XdndActionList, XdndSelection, TARGETS,
         uri: b"text/uri-list",
+        pid: b"_NET_WM_PID",
     }
 }
 
@@ -54,6 +55,7 @@ impl Source {
     pub fn start(
         &mut self,
         handle: RawWindowHandle,
+        _secondary: bool,
         path: &Path,
         done: super::Finish,
     ) -> Result<(), String> {
@@ -170,6 +172,20 @@ impl Drag {
         Ok(())
     }
 
+    // Xdnd uses its own source window. Exclude both winit viewports as
+    // destinations regardless of which one initiated the gesture.
+    fn ours(&self, window: Window) -> bool {
+        window == self.owner
+            || window == self.source
+            || self
+                .conn
+                .get_property(false, window, self.atoms.pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .and_then(|reply| reply.value32()?.next())
+                == Some(std::process::id())
+    }
+
     // A reparenting window manager may put one or more frame windows
     // between the root and the actual Xdnd-aware client.
     fn target(&self, mut child: Window) -> Option<(Window, u32)> {
@@ -184,7 +200,7 @@ impl Drag {
                 .reply()
                 .ok()?;
             if let Some(version) = property.value32().and_then(|mut v| v.next()) {
-                return (version >= 3).then_some((child, version.min(5)));
+                return (version >= 3 && !self.ours(child)).then_some((child, version.min(5)));
             }
             child = self.conn.query_pointer(child).ok()?.reply().ok()?.child;
         }
@@ -208,7 +224,7 @@ impl Drag {
             req.property
         };
         let to = req.requestor;
-        if req.selection != a.XdndSelection || to == self.owner {
+        if req.selection != a.XdndSelection || self.ours(to) {
             property = NONE;
         } else if req.target == a.uri {
             self.conn
