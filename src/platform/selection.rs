@@ -72,10 +72,14 @@ impl Selection {
     /// None while selecting. A completed interaction returns the original-size
     /// crop, or Err(()) if cancelled. Never crop the potentially scaled preview.
     pub fn update(&mut self, ctx: &Context) -> Option<Result<RgbaImage, ()>> {
+        // The window manager may give the freshly restored root keyboard
+        // focus. During selection both windows route these two keys here.
+        let (cancel, capture) =
+            ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         let result = ctx.show_viewport_immediate(
             ViewportId::from_hash_of("clipline-region"),
             self.window.clone(),
-            |overlay, _| self.draw(overlay),
+            |overlay, _| self.draw(overlay, cancel, capture),
         );
         if result.is_some() {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -84,15 +88,22 @@ impl Selection {
         result
     }
 
-    fn draw(&mut self, ctx: &Context) -> Option<Result<RgbaImage, ()>> {
-        if ctx.input(|i| {
-            i.viewport().close_requested()
-                || i.key_pressed(Key::Escape)
-                || i.pointer.secondary_clicked()
-        }) {
+    fn draw(
+        &mut self,
+        ctx: &Context,
+        cancel: bool,
+        capture: bool,
+    ) -> Option<Result<RgbaImage, ()>> {
+        if cancel
+            || ctx.input(|i| {
+                i.viewport().close_requested()
+                    || i.key_pressed(Key::Escape)
+                    || i.pointer.secondary_clicked()
+            })
+        {
             return Some(Err(()));
         }
-        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+        if capture || ctx.input(|i| i.key_pressed(Key::Enter)) {
             return Some(Ok(std::mem::take(&mut self.pixels)));
         }
         ctx.set_cursor_icon(CursorIcon::Crosshair);

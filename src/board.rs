@@ -8,6 +8,44 @@ mod ropes;
 pub(crate) use ropes::Ropes;
 
 const SORT: [&str; 3] = ["最新优先", "最早优先", "收藏优先"];
+/// Scale a card from its natural size at 100%. Reflowing the row must
+/// change the gaps, never cancel out a size adjustment.
+struct Grid {
+    columns: usize,
+    pitch: f32,
+    card: Vec2,
+    row_h: f32,
+    rope_height: f32,
+}
+
+impl Grid {
+    fn new(visible: Rect, side: f32, scale: f32) -> Self {
+        let w = visible.width();
+        let available = w - 2. * side;
+        let base = if w < 1080. { 3. } else { 4. };
+        let pitch = (available / base).min(415.);
+        let tw = (pitch * 0.854).min(346.);
+        let rope_height = (visible.height() * 0.081).clamp(34., 57.);
+        let row_h = (visible.height() / 2.)
+            .max(190. + rope_height + 57.)
+            .min(tw * 0.95 + rope_height + 63.);
+        let th = (row_h - rope_height - 49.).min(tw * 0.902).max(179.);
+        let columns = (base / scale)
+            .round()
+            .min(((available + side) / ((tw + 16.) * scale)).floor())
+            .max(1.);
+        Self {
+            columns: columns as usize,
+            pitch: (available / columns)
+                .min(415. * scale)
+                .max((tw + 16.) * scale),
+            card: vec2(tw, th) * scale,
+            row_h: row_h * scale,
+            rope_height: rope_height * scale,
+        }
+    }
+}
+
 impl App {
     pub fn board(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let screen = ui.max_rect();
@@ -44,13 +82,9 @@ impl App {
         let top = nav + toolbar;
         let visible = rect(0., top, w, h - top - footer);
         let list = self.store.data.list;
-        let columns = if list {
-            1
-        } else if w < 1080. {
-            3
-        } else {
-            4
-        };
+        let scale = self.store.data.rope_scale();
+        let grid = Grid::new(visible, side, scale);
+        let columns = if list { 1 } else { grid.columns };
         let mut cmd = self.keyboard(ui, &ids, columns);
         let mut track = HashSet::new();
         {
@@ -78,20 +112,20 @@ impl App {
                     });
                 }
                 let rows = n.div_ceil(columns);
-                let pitch = ((w - 2. * side) / columns as f32).min(415.);
-                let tw = (pitch * 0.854).min(346.);
-                let rope_height = (visible.height() * 0.081).clamp(34., 57.);
-                let row_h = (visible.height() / 2.)
-                    .max(190. + rope_height + 57.)
-                    .min(tw * 0.95 + rope_height + 63.);
-                let th = (row_h - rope_height - 49.).min(tw * 0.902).max(179.);
-                let first_offset = (visible.height() / 2. - row_h).clamp(0., 68.);
+                let Grid {
+                    pitch,
+                    card,
+                    row_h,
+                    rope_height,
+                    ..
+                } = grid;
+                let first_offset = (visible.height() / 2. - row_h / scale).clamp(0., 68.) * scale;
                 let mut height: f32 = 0.;
                 for row in 0..rows {
                     let row_y = first_offset + row as f32 * row_h;
                     let line = rect(
                         -4.,
-                        row_y + if short { 19. } else { 25. },
+                        row_y + scale * if short { 19. } else { 25. },
                         w + 8.,
                         rope_height,
                     );
@@ -114,13 +148,13 @@ impl App {
                         let r = if list {
                             rect(side, 7. + idx as f32 * 82., w - side * 2., 72.)
                         } else {
-                            rect(x - tw / 2., anchor + 7., tw, th)
+                            rect(x - card.x / 2., anchor + 7. * scale, card.x, card.y)
                         };
-                        height = height.max(r.bottom() + 16.);
+                        height = height.max(r.bottom() + 16. * if list { 1. } else { scale });
                         if self.follow_focus && self.focus == Some(idx) {
                             ui.scroll_to_rect(r.translate(offset).expand(10.), None);
                         }
-                        if !ui.is_rect_visible(r.translate(offset).expand(42.)) {
+                        if !ui.is_rect_visible(r.translate(offset).expand(42. * scale)) {
                             continue;
                         }
                         let id = ids[idx];
@@ -148,17 +182,26 @@ impl App {
                     let available = self.tools.dialog.is_none()
                         && !Popup::is_any_open(ui.ctx())
                         && !self.outgoing.active();
-                    self.ropes.update(ui, &mut visuals, offset, available);
+                    self.ropes
+                        .update(ui, &mut visuals, offset, available, scale);
                 }
                 let held = self.ropes.held();
+                let mut cards = (scale != 1.).then(|| scaled_layer(ui, "board-cards", scale));
+                let to_screen = emath::TSTransform::from_scaling(scale);
                 for visual in visuals {
                     let motion::Visual {
                         pose,
                         slot,
                         leaving,
                     } = visual;
-                    let r = pose.rect.translate(offset);
-                    let mut tile_ui = ui.new_child(UiBuilder::new().id_salt(slot.key).max_rect(r));
+                    let screen = pose.rect.translate(offset);
+                    let (parent, r) = if let SlotKey::Card(..) = slot.key {
+                        (cards.as_mut().unwrap_or(ui), to_screen.inverse() * screen)
+                    } else {
+                        (&mut *ui, screen)
+                    };
+                    let mut tile_ui =
+                        parent.new_child(UiBuilder::new().id_salt(slot.key).max_rect(r));
                     if leaving || pose.opacity < 0.3 || held {
                         tile_ui.disable();
                     }
@@ -169,7 +212,8 @@ impl App {
                             continue;
                         }
                         SlotKey::Rope(_) => {
-                            self.ropes.paint(tile_ui.painter(), &self.art, slot.key, r);
+                            self.ropes
+                                .paint(tile_ui.painter(), &self.art, slot.key, r, scale);
                             continue;
                         }
                         SlotKey::Card(id, _) | SlotKey::List(id) => id,
@@ -184,7 +228,7 @@ impl App {
                         transfer.target = Some(if matches!(slot.key, SlotKey::List(_)) {
                             center(r.left() + 46., r.center().y, 64., 48.)
                         } else {
-                            card::image_box(r)
+                            to_screen * card::image_box(r)
                         });
                     }
                     if entry.kind.image() {
@@ -627,7 +671,13 @@ impl App {
     fn empty(&mut self, ui: &Ui, r: Rect) {
         let p = ui.painter();
         let c = r.center() - vec2(0., 40.);
-        self.ropes.paint(p, &self.art, SlotKey::Empty, r);
+        self.ropes.paint(
+            p,
+            &self.art,
+            SlotKey::Empty,
+            r,
+            self.store.data.rope_scale(),
+        );
         let search = !self.query.trim().is_empty();
         let text = if search {
             "没有匹配的内容"
@@ -723,6 +773,34 @@ impl App {
             );
             centered(p, keycap.center(), key, 11.8, SUB);
             x -= 20.;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflow_keeps_the_requested_paper_size_and_gap() {
+        for width in [850_f32, 1079., 1080., 1340., 1920., 3840.] {
+            let side = ((width - 1500.) * 0.5).max(0.044 * width);
+            for height in [439., 655., 888.] {
+                let visible = rect(0., 0., width, height);
+                let base = Grid::new(visible, side, 1.);
+                let mut previous = usize::MAX;
+                for percent in (70..=140).step_by(5) {
+                    let scale = percent as f32 / 100.;
+                    let g = Grid::new(visible, side, scale);
+                    assert_eq!(g.card, base.card * scale);
+                    assert_eq!(g.rope_height, base.rope_height * scale);
+                    assert!(g.columns <= previous && g.columns > 0);
+                    previous = g.columns;
+                    assert!(g.pitch > g.card.x + 10.);
+                    assert!(g.pitch * (g.columns - 1) as f32 + g.card.x <= width - 30.);
+                    assert!(g.row_h > g.rope_height + g.card.y + 20.);
+                }
+            }
         }
     }
 }

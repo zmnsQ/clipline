@@ -148,11 +148,18 @@ pub struct Library {
     pub immersive: bool,
     #[serde(default)]
     pub desktop_on_top: bool,
+    #[serde(default = "default_rope_percent")]
+    pub rope_percent: u16,
     pub list: bool,
     pub on_top: bool,
     pub sort: u8,
     next_id: u64,
 }
+
+fn default_rope_percent() -> u16 {
+    100
+}
+
 impl Default for Library {
     fn default() -> Self {
         use Kind::*;
@@ -218,6 +225,7 @@ impl Default for Library {
             pet_still: false,
             immersive: false,
             desktop_on_top: false,
+            rope_percent: default_rope_percent(),
             on_top: false,
             sort: 0,
             next_id: 9,
@@ -226,6 +234,13 @@ impl Default for Library {
 }
 
 impl Library {
+    pub const ROPE_MIN: u16 = 70;
+    pub const ROPE_MAX: u16 = 140;
+
+    pub fn rope_scale(&self) -> f32 {
+        self.rope_percent.clamp(Self::ROPE_MIN, Self::ROPE_MAX) as f32 / 100.
+    }
+
     pub fn find(&self, id: u64) -> Option<&Item> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -656,6 +671,25 @@ mod tests {
         assert!(db.data.reduce_motion);
         assert_eq!(db.data.items.len(), 8);
     }
+    #[test]
+    fn rope_scale_defaults_for_legacy_data_and_survives_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let mut legacy = serde_json::to_value(Library::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("rope_percent");
+        fs::write(root.join("history.json"), legacy.to_string()).unwrap();
+        let mut db = Store::open(root.clone()).unwrap();
+        assert_eq!(db.data.rope_scale(), 1.);
+        db.change(|s| s.rope_percent = 85).unwrap();
+        drop(db);
+        let mut data = Store::open(root).unwrap().data;
+        assert_eq!(data.rope_scale(), 0.85);
+        data.rope_percent = 0;
+        assert_eq!(data.rope_scale(), 0.70);
+        data.rope_percent = u16::MAX;
+        assert_eq!(data.rope_scale(), 1.40);
+    }
+
     #[test]
     fn the_desktop_and_board_have_independent_pins() {
         let mut legacy = serde_json::to_value(Library::default()).unwrap();

@@ -74,7 +74,7 @@ fn perch_at(line: &Line, width: f32, mouse: Pos2) -> Option<f32> {
     if width < 550. || mouse.x < 0. || mouse.x > width || mouse.y < 0. {
         return None;
     }
-    let (x, d) = tug::nearest(rect(0., 21., width, 38.), line, mouse);
+    let (x, d) = tug::nearest(line.rect(width), line, mouse);
     (d <= 36.).then(|| x.clamp(82., width - 82.))
 }
 
@@ -82,7 +82,7 @@ fn guide(p: &Painter, line: &Line, width: f32, x: f32, hits: &mut Vec<Rect>) {
     let mut points = Vec::with_capacity(13);
     for n in -6..=6 {
         let t = x + 11. * n as f32;
-        points.push(pos2(t, Line::y(width, t)) + line.shift(t));
+        points.push(line.point(width, t));
     }
     let r = Rect::from_points(&points).expand(10.);
     hits.push(r);
@@ -239,11 +239,15 @@ mod tests {
         for i in 0..240 {
             line.update(i as f64 / 60., w, &[], None);
         }
-        let point = pos2(x, Line::y(w, x)) + line.shift(x);
-        let actual = perch_at(&line, w, point).unwrap();
-        assert!((actual - x).abs() < 0.1);
-        assert!(perch_at(&line, w, point + vec2(0., 15.)).is_some());
-        assert!(perch_at(&line, w, pos2(x, Line::y(w, x))).is_none());
+        for scale in [0.7, 1., 1.4] {
+            line.set_scale(scale);
+            let rest = pos2(x, Line::y(w, x) * scale);
+            let point = rest + line.shift(x);
+            let actual = perch_at(&line, w, point).unwrap();
+            assert!((actual - x).abs() < 0.1);
+            assert!(perch_at(&line, w, point + vec2(0., 15.)).is_some());
+            assert!(perch_at(&line, w, rest).is_none());
+        }
         assert!(perch_at(&line, w, pos2(200., 510.)).is_none());
         assert!(perch_at(&line, w, pos2(-5., 30.)).is_none());
         assert_eq!(perch_at(&line, w, pos2(8., 26.)), Some(82.));

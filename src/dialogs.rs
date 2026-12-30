@@ -536,6 +536,14 @@ impl App {
                     return true;
                 }
             }
+            let pin = button(
+                ui,
+                rect(right - 183., y, 132., 36.),
+                "pin",
+                "置顶参考图",
+                WHITE,
+            );
+            let mut double_clicked = false;
             if let Some(t) = self
                 .tools
                 .preview
@@ -544,7 +552,14 @@ impl App {
                 .map(|(_, texture)| texture)
                 .or_else(|| self.thumbs.get(&id))
             {
-                image(&p, t, contain(t, image_area.shrink(6.)));
+                let photo = contain(t, image_area.shrink(6.));
+                image(&p, t, photo);
+                double_clicked =
+                    area(ui, ("pin-preview", id), photo, "双击置顶参考图").double_clicked();
+            }
+            if pin || double_clicked {
+                self.operate(Operation::Pin(id));
+                return true;
             }
             if button(
                 ui,
@@ -710,8 +725,8 @@ impl App {
             ),
         ];
         for (i, (glyph, title, desc, active)) in entries.into_iter().enumerate() {
-            let cy = y + 79. + i as f32 * 53.;
-            let hit = center(r.center().x, cy, r.width() + 16., 51.);
+            let cy = y + 76. + i as f32 * 49.;
+            let hit = center(r.center().x, cy, r.width() + 16., 47.);
             let row = area(ui, ("toggle", i), hit, "");
             if row.clicked() {
                 match i {
@@ -735,8 +750,8 @@ impl App {
             let on = fade(ctx, row.id.with("value"), active, 0.17);
             p.rect_filled(hit, 12, rgb(0xf5f8fd).gamma_multiply(over));
             icon(p, glyph, pos2(x + 17., cy), 20., mix(SUB, BLUE, over));
-            label(p, pos2(x + 46., cy - 11.), title, 16., INK);
-            label(p, pos2(x + 46., cy + 13.), desc, 13.5, DIM);
+            label(p, pos2(x + 46., cy - 10.), title, 16., INK);
+            label(p, pos2(x + 46., cy + 11.), desc, 13.5, DIM);
 
             let c = pos2(right - 24., cy);
             let track = Rect::from_center_size(c, vec2(44., 25.));
@@ -753,14 +768,20 @@ impl App {
             p.circle_filled(knob, size, WHITE);
         }
 
-        let info = rect(x, y + 322., r.width(), 129.);
+        if let Some(percent) = rope_slider(ui, pos2(x, y + 324.), self.store.data.rope_percent)
+            && self.change(|s| s.rope_percent = percent)
+        {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+
+        let info = rect(x, y + 356., r.width(), 106.);
         p.rect_filled(info, 15, rgb(0xf5f8fc));
-        icon(p, "hard-drive", pos2(x + 26., info.top() + 24.), 18., SUB);
-        label(p, pos2(x + 44., info.top() + 24.), "本地存储", 15., INK);
+        icon(p, "hard-drive", pos2(x + 26., info.top() + 20.), 18., SUB);
+        label(p, pos2(x + 44., info.top() + 20.), "本地存储", 15., INK);
         let items = &self.store.data.items;
         let stars = items.iter().filter(|item| item.star).count();
         p.text(
-            pos2(right - 17., info.top() + 24.),
+            pos2(right - 17., info.top() + 20.),
             Align2::RIGHT_CENTER,
             format!("共 {} 条  ·  收藏 {} 条", items.len(), stars),
             font(13.),
@@ -768,14 +789,14 @@ impl App {
         );
         label(
             p,
-            pos2(x + 17., info.top() + 54.),
+            pos2(x + 17., info.top() + 45.),
             "数据仅保存在本机，保留最近 200 条记录，收藏不受限制。",
             13.5,
             SUB,
         );
         label(
             p,
-            pos2(x + 17., info.top() + 78.),
+            pos2(x + 17., info.top() + 66.),
             "桌面模式开启时，关闭主窗口后仍会继续运行。",
             13.5,
             SUB,
@@ -783,13 +804,13 @@ impl App {
         icon(
             p,
             "circle-alert",
-            pos2(x + 25., info.top() + 104.),
+            pos2(x + 25., info.top() + 87.),
             15.,
             rgb(0xc4872c),
         );
         label(
             p,
-            pos2(x + 39., info.top() + 104.),
+            pos2(x + 39., info.top() + 87.),
             "记录未加密，复制密码等敏感信息前请暂停监听。",
             13.5,
             SUB,
@@ -825,6 +846,117 @@ impl App {
             }
         }
     }
+}
+
+/// The knob previews the gesture locally. Commit once on release so dragging
+/// never rewrites the clipboard history or reflows both windows per frame.
+fn rope_slider(ui: &Ui, origin: Pos2, saved: u16) -> Option<u16> {
+    const STEP: u16 = 5;
+    let ctx = ui.ctx();
+    let p = ui.painter();
+    let x = origin.x;
+    let y = origin.y;
+    let rail = rect(x + 186., y - 3., 216., 6.);
+    let slider = ui
+        .interact(
+            rail.expand2(vec2(12., 16.)),
+            ui.id().with("rope-size"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let reset_box = center(x + 464., y, 84., 34.);
+    let reset = area(ui, "reset-rope-size", reset_box, "恢复为 100%");
+    let mut value = saved.clamp(Library::ROPE_MIN, Library::ROPE_MAX);
+    let release =
+        slider.clicked_by(PointerButton::Primary) || slider.drag_stopped_by(PointerButton::Primary);
+    if release {
+        slider.request_focus();
+    }
+    if slider.has_focus() {
+        ctx.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                slider.id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+    }
+    let held = slider.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_down());
+    let mut commit = release;
+    if reset.clicked() {
+        value = 100;
+        commit = true;
+    } else if held || release {
+        if let Some(pos) = slider
+            .interact_pointer_pos()
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+        {
+            let fraction = remap_clamp(pos.x, rail.x_range(), 0.0..=1.0);
+            let steps = (Library::ROPE_MAX - Library::ROPE_MIN) / STEP;
+            value = Library::ROPE_MIN + STEP * (fraction * f32::from(steps)).round() as u16;
+        }
+    } else if slider.has_focus() {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            value = (value - STEP).max(Library::ROPE_MIN);
+            commit = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            value = (value + STEP).min(Library::ROPE_MAX);
+            commit = true;
+        }
+    }
+    let hot = hover(
+        ctx,
+        slider.id.with("over"),
+        held || slider.hovered() || slider.has_focus(),
+    );
+    icon(p, "maximize", pos2(x + 17., y), 19., mix(SUB, BLUE, hot));
+    label(p, pos2(x + 46., y - 10.), "晾衣绳大小", 16., INK);
+    label(p, pos2(x + 46., y + 11.), "桌面与主窗口同步", 13.5, DIM);
+    let point = |n: u16| {
+        let t = f32::from(n - Library::ROPE_MIN) / f32::from(Library::ROPE_MAX - Library::ROPE_MIN);
+        pos2(lerp(rail.x_range(), t), y)
+    };
+    let thumb = point(value);
+    p.rect_filled(rail, 3, rgb(0xe3ebf7));
+    if value > Library::ROPE_MIN {
+        p.rect_filled(
+            Rect::from_min_max(rail.min, pos2(thumb.x, rail.bottom())),
+            3,
+            BLUE,
+        );
+    }
+    p.circle_filled(
+        point(100),
+        2.,
+        if value > 100 { WHITE } else { rgb(0x92a6c2) },
+    );
+    p.circle_filled(thumb, 15., BLUE.gamma_multiply(0.12 * hot));
+    p.circle_filled(thumb + vec2(0., 1.5), 10., Color32::from_black_alpha(21));
+    p.circle_filled(thumb, 9. + hot, BLUE);
+    p.circle_filled(thumb, 6. + hot, WHITE);
+    let over = hover(
+        ctx,
+        reset.id.with("over"),
+        reset.hovered() || reset.has_focus(),
+    );
+    p.rect_filled(reset_box, 10, mix(FAINT, rgb(0xd5e6ff), over));
+    centered(
+        p,
+        reset_box.center() - vec2(10., 0.),
+        &format!("{value}%"),
+        14.,
+        BLUE,
+    );
+    icon(
+        p,
+        "rotate-ccw",
+        reset_box.center() + vec2(26., 0.),
+        15. + over,
+        BLUE,
+    );
+    (commit && saved != value).then_some(value)
 }
 
 fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
@@ -889,6 +1021,57 @@ fn reveal_file(path: &str) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_size_drags_commit_once_and_the_percent_resets() {
+        let ctx = Context::default();
+        let mut saved = 100;
+        let mut frame = |event| {
+            let mut change = None;
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        change = rope_slider(ui, pos2(0., 40.), saved);
+                    });
+                },
+            );
+            if let Some(value) = change {
+                saved = value;
+            }
+            change
+        };
+        let pointer = |x| Event::PointerMoved(pos2(x, 40.));
+        let button = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 40.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(pointer(279.)), None);
+        assert_eq!(frame(button(279., true)), None);
+        assert_eq!(frame(pointer(390.)), None);
+        assert_eq!(frame(pointer(525.)), None);
+        assert_eq!(frame(button(525., false)), Some(140));
+        assert_eq!(frame(pointer(231.)), None);
+        assert_eq!(frame(button(231., true)), None);
+        assert_eq!(frame(button(231., false)), Some(85));
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(key(Key::ArrowRight)), Some(90));
+        assert_eq!(frame(key(Key::ArrowLeft)), Some(85));
+        assert_eq!(frame(pointer(464.)), None);
+        assert_eq!(frame(button(464., true)), None);
+        assert_eq!(frame(button(464., false)), Some(100));
+    }
 
     #[test]
     fn dismissing_during_entry_keeps_current_opacity() {

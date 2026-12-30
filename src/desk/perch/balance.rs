@@ -220,7 +220,7 @@ mod tests {
                     balance.sample(t, velocity, time >= 0.);
                 },
             );
-            let anchor = pos2(x, Line::y(SCREEN.x, x)) + line.shift(x);
+            let anchor = line.point(SCREEN.x, x);
             if let Some(pic) = balance.respond(time, anchor, SCREEN, HOME) {
                 match pic.a {
                     Action::Hold => seen.0 = true,
@@ -278,7 +278,8 @@ mod tests {
     #[test]
     fn catching_is_immediate_and_requires_a_new_press_on_the_airborne_pet() {
         let mut desk = Desk::default();
-        desk.visits.choose(0., SCREEN.x, HOME, &[], None, 0);
+        desk.visits
+            .choose(0., &desk.line, SCREEN.x, HOME, &[], None, 0);
         let fall = Fall::new(1., pos2(615., 140.), vec2(140., 120.), SCREEN, HOME);
         let airborne = fall.pose(1.38);
         let landing = fall.pose(1.92);

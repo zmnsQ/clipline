@@ -110,11 +110,16 @@ impl App {
             self.error("请先完成当前编辑");
             return;
         }
-        // Omit the separate library for a frame before the OS reads the screen.
+        // Omit the separate library and reference windows for a frame before the OS reads the screen.
         // The native capture function already hides the root window.
         self.windows.capture = Some((
             desktop,
-            self.clock + if self.windows.library { 0.12 } else { 0. },
+            self.clock
+                + if self.windows.library || !self.pins.is_empty() {
+                    0.12
+                } else {
+                    0.
+                },
         ));
         ctx.request_repaint_of(ViewportId::ROOT);
     }
@@ -160,6 +165,7 @@ impl App {
             self.windows.desktop.toast = self.tools.toast.take();
         }
         if self.selecting(ctx, frame) {
+            self.pins.unmount();
             self.windows.mounted = false;
             return;
         }
@@ -191,6 +197,17 @@ impl App {
             self.windows.library = false;
             self.windows.mounted = false;
             self.library_surface(ctx, frame);
+        }
+        if self.windows.capture.is_some() {
+            self.pins.unmount();
+        } else if let Err((desktop, err)) = self.pins.show(ctx, frame, &self.store) {
+            let target = if desktop {
+                &mut self.windows.desktop
+            } else {
+                &mut self.tools
+            };
+            target.toast = Some((format!("无法打开参考图，{err}"), self.clock, true));
+            ctx.request_repaint();
         }
         ctx.request_repaint_after(Duration::from_secs(30));
     }

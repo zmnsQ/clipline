@@ -396,3 +396,20 @@ pub fn scroll_fade(p: &Painter, sky: &TextureHandle, screen: Rect, edge: f32, de
     mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
     p.add(mesh);
 }
+
+/// Leave page controls, scrolling, pet physics and hit regions in screen
+/// coordinates. Only the paper, clip and contents use local drawing units.
+pub fn scaled_layer(ui: &mut Ui, name: &'static str, scale: f32) -> Ui {
+    let layer = LayerId::new(ui.layer_id().order, ui.ctx().viewport_id().0.with(name));
+    let transform = emath::TSTransform::from_scaling(scale);
+    ui.ctx().set_sublayer(ui.layer_id(), layer);
+    ui.ctx().set_transform_layer(layer, transform);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(name)
+            .layer_id(layer)
+            .max_rect(transform.inverse() * ui.max_rect()),
+    );
+    child.set_clip_rect(transform.inverse() * ui.clip_rect());
+    child
+}

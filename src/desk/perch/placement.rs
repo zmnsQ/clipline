@@ -200,7 +200,7 @@ mod tests {
         for x in [505., 750., 995., 261.] {
             visits.pulling = true;
             visits.released = Some(now);
-            let anchor = pos2(x, Line::y(WIDTH, x)) + line.shift(x);
+            let anchor = line.point(WIDTH, x);
             visits.place(
                 now,
                 WIDTH,

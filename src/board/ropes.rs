@@ -20,16 +20,27 @@ struct Row {
     pegs: Vec<(u64, f32)>,
 }
 
-fn cord(key: SlotKey, bounds: Rect) -> Rect {
+fn cord(key: SlotKey, bounds: Rect, scale: f32) -> Rect {
     if key == SlotKey::Empty {
-        rect(-3., bounds.top() + 16., bounds.width() + 6., 46.)
+        rect(
+            -3.,
+            bounds.top() + 16. * scale,
+            bounds.width() + 6.,
+            46. * scale,
+        )
     } else {
         bounds
     }
 }
 
-fn spare_peg(bounds: Rect, shift: Vec2) -> Rect {
-    center(bounds.center().x, bounds.top() + 55., 22., 55.).translate(shift)
+fn spare_peg(bounds: Rect, shift: Vec2, scale: f32) -> Rect {
+    center(
+        bounds.center().x,
+        bounds.top() + 55. * scale,
+        22. * scale,
+        55. * scale,
+    )
+    .translate(shift)
 }
 
 impl Ropes {
@@ -60,7 +71,14 @@ impl Ropes {
         pose
     }
 
-    pub(super) fn update(&mut self, ui: &Ui, visuals: &mut [Visual], offset: Vec2, allowed: bool) {
+    pub(super) fn update(
+        &mut self,
+        ui: &Ui,
+        visuals: &mut [Visual],
+        offset: Vec2,
+        allowed: bool,
+        scale: f32,
+    ) {
         // Keep only visible rows whose screen-space anchors survived the
         // latest scroll/resize. A held grip can never jump to another row.
         let window = ui.ctx().screen_rect().size();
@@ -72,7 +90,7 @@ impl Ropes {
             visuals.iter().any(|v| {
                 !v.leaving
                     && v.slot.key == key
-                    && cord(key, v.pose.rect.translate(offset)) == row.rect
+                    && cord(key, v.pose.rect.translate(offset), scale) == row.rect
             })
         });
         // Card bounds come from the last paint, before scrolling or advancing
@@ -80,7 +98,9 @@ impl Ropes {
         let spare = visuals
             .iter()
             .find(|v| v.slot.key == SlotKey::Empty)
-            .map(|v| spare_peg(v.pose.rect.translate(offset), self.middle_shift()).expand(5.));
+            .map(|v| {
+                spare_peg(v.pose.rect.translate(offset), self.middle_shift(), scale).expand(5.)
+            });
         let right_limit = ui.clip_rect().right() - 16.;
         let blocked = |p: Pos2| {
             p.x >= right_limit
@@ -98,7 +118,7 @@ impl Ropes {
             .filter(|v| !v.leaving && matches!(v.slot.key, SlotKey::Rope(_) | SlotKey::Empty))
         {
             let key = v.slot.key;
-            let r = cord(key, v.pose.rect.translate(offset));
+            let r = cord(key, v.pose.rect.translate(offset), scale);
             let row = self.rows.entry(key).or_insert_with(|| Row {
                 rect: r,
                 line: Line::default(),
@@ -138,8 +158,8 @@ impl Ropes {
             .map_or(Vec2::ZERO, |row| row.line.shift(row.rect.width() * 0.5))
     }
 
-    pub(super) fn paint(&self, p: &Painter, art: &Art, key: SlotKey, bounds: Rect) {
-        let r = cord(key, bounds);
+    pub(super) fn paint(&self, p: &Painter, art: &Art, key: SlotKey, bounds: Rect, scale: f32) {
+        let r = cord(key, bounds, scale);
         if let Some(row) = self.rows.get(&key) {
             if row.moving || row.tug.held() {
                 row.line.paint(p, &art.rope, r, &mut vec![]);
@@ -151,7 +171,7 @@ impl Ropes {
             image(p, &art.rope, r);
         }
         if key == SlotKey::Empty {
-            image(p, &art.peg, spare_peg(bounds, self.middle_shift()));
+            image(p, &art.peg, spare_peg(bounds, self.middle_shift(), scale));
         }
     }
 }
@@ -203,7 +223,7 @@ mod tests {
                         .scroll_source(ropes.scroll_source())
                         .show(ui, |ui| {
                             let offset = vec2(0., ui.max_rect().top() - dy);
-                            ropes.update(ui, &mut visuals, offset, true);
+                            ropes.update(ui, &mut visuals, offset, true, 1.);
                             let card = visuals[2].pose.rect.translate(offset);
                             ropes
                                 .papers

@@ -91,6 +91,12 @@ enum Arrival {
     Placed(Placement),
 }
 
+// The dive is taller than the seated pose. Keep ears clear of the screen
+// edge as the paws touch the strand, then relax the clearance while settling.
+fn landing_y(surface: f32) -> f32 {
+    (surface + 6.).max(54.)
+}
+
 fn weight(kind: u8) -> f32 {
     [0.94, 0.91, 1.09, 1.025][kind.min(3) as usize]
 }
@@ -254,9 +260,11 @@ impl Visits {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn choose(
         &mut self,
         now: f64,
+        line: &Line,
         width: f32,
         start: Pos2,
         slots: &[Slot],
@@ -326,7 +334,7 @@ impl Visits {
         };
         let up = Flight::new(
             start,
-            pos2(x, (Line::y(width, x) + 6.).max(54.)),
+            pos2(x, landing_y(line.anchor(width, x))),
             now + 0.28 + 0.14 * rng.f64(),
             2050. + rng.f32() * 430.,
         );
@@ -383,7 +391,7 @@ impl Visit {
 
     fn perched(&self, line: &Line, age: f32) -> Picture {
         let x = self.x;
-        let surface = |at: f32| Line::y(self.width, at) + line.offset(at);
+        let surface = |at: f32| line.anchor(self.width, at) + line.offset(at);
         let settle = smooth(age / 0.24);
         let tilt = ((surface(x + 30.) - surface(x - 30.)) / 60.)
             .atan()
@@ -401,7 +409,10 @@ impl Visit {
         let nudge = 7. * reach - 4. * gather;
         let width = 108. + 5. * settle;
         let launch = smooth((age - self.leave + 0.26) / 0.16) * smooth((self.leave - age) / 0.10);
-        let y = surface(x) + 6. - settle * (25. + 15. * sleep) + nudge + 6. * launch;
+        let surface = surface(x);
+        let y = egui::lerp(landing_y(surface)..=surface - 19. - 15. * sleep, settle)
+            + nudge
+            + 6. * launch;
         let mut pose = Picture {
             at: pos2(x + line.shift(x).x + dir * nudge, y.max(46.)),
             right: self.right,
@@ -414,7 +425,6 @@ impl Visit {
         };
         match self.arrival {
             Arrival::Jump(up) if age < 0.10 => {
-                pose.at.y += (up.to.y - Line::y(self.width, x) - 6.) * (1. - settle);
                 pose.a = Action::Dive;
                 pose.b = Action::Rest;
                 pose.blend = smooth(age / 0.10);
@@ -423,7 +433,7 @@ impl Visit {
                 }
             }
             Arrival::Placed(placement) if age < 0.45 => {
-                let anchor = pos2(x + line.shift(x).x, surface(x));
+                let anchor = line.point(self.width, x);
                 return placement.settle(pose, anchor, age);
             }
             _ => {}
@@ -451,7 +461,26 @@ impl Visit {
             && age < 0.
         {
             if now >= up.start {
-                return (up.sample(now), 0.);
+                let mut pic = up.sample(now);
+                // Follow the same moving strand through the final approach,
+                // including a resize or a tug while the pet is airborne.
+                if age > -0.20 {
+                    let at = line.point(self.width, self.x);
+                    let delta = pos2(at.x, landing_y(at.y)) - up.to;
+                    let follow = smooth(1. + age / 0.20);
+                    pic.at.x += delta.x * follow;
+                    // A shrinking line can rise past the planned apex.
+                    // Compress only the descent, keeping the arc on-screen.
+                    let descent = ((pic.at.y - 45.) / (up.to.y - 45.)).clamp(0., 1.);
+                    pic.at.y += delta.y
+                        * if delta.y < 0. {
+                            descent * follow
+                        } else {
+                            follow
+                        };
+                    pic.width = pic.width.min((pic.at.y - 1.) * 1.94);
+                }
+                return (pic, 0.);
             }
             let t = smooth(1. - (up.start - now) as f32 / 0.27);
             let right = up.to.x > up.from.x;
@@ -589,7 +618,8 @@ impl App {
                             visit.can_recall(now, s.pos)
                                 && s.pos.distance(at) < 108.
                                 && !s.down
-                                && tug::nearest(rect(0., 21., width, 38.), &self.desk.line, s.pos).1
+                                && tug::nearest(self.desk.line.rect(width), &self.desk.line, s.pos)
+                                    .1
                                     > 45.
                         }));
             }
@@ -605,9 +635,9 @@ impl App {
                     || self.desk.life.pose.expecting
                     || ctx.input(|i| {
                         i.pointer.any_down()
-                            || i.pointer
-                                .hover_pos()
-                                .is_some_and(|p| p.y < HEIGHT || p.distance(ground) < 170.)
+                            || i.pointer.hover_pos().is_some_and(|p| {
+                                p.y < HEIGHT * self.desk.line.scale() || p.distance(ground) < 170.
+                            })
                     });
                 let automatic = visits.idle_due(now, interacting) && self.desk.life.may_visit();
                 if !locked
@@ -617,7 +647,15 @@ impl App {
                 {
                     self.desk.picker = false;
                     self.desk.pat = None;
-                    visits.choose(now, width, ground, slots, request, self.store.data.pet);
+                    visits.choose(
+                        now,
+                        &self.desk.line,
+                        width,
+                        ground,
+                        slots,
+                        request,
+                        self.store.data.pet,
+                    );
                 } else if visits.next > now {
                     ctx.request_repaint_after(Duration::from_secs_f64(visits.next - now));
                 }
@@ -670,7 +708,7 @@ impl App {
                     let age = visit.age(now);
                     let reaction = if age > 0.24 && visit.down.is_none() {
                         let x = visit.x;
-                        let anchor = pos2(x, Line::y(width, x)) + line.shift(x);
+                        let anchor = line.point(width, x);
                         let reaction = visit.balance.respond(now, anchor, area.size(), home);
                         if pulling || visit.balance.holding() {
                             visit.leave = visit.leave.max(age + 1.6);
@@ -770,6 +808,7 @@ mod tests {
     #[test]
     fn visits_vary_and_never_swat_an_empty_line() {
         for w in [850., 1440., 3840.] {
+            let line = Line::default();
             let mut planner = Visits {
                 rng: Rng::with_seed(45),
                 ..Default::default()
@@ -780,6 +819,7 @@ mod tests {
             for round in 0..120 {
                 planner.choose(
                     100. * round as f64,
+                    &line,
                     w,
                     pos2(w - 108., 122.),
                     &cards,
@@ -811,18 +851,75 @@ mod tests {
                 }] = true;
             }
             assert!(outcomes.into_iter().all(|v| v));
-            planner.choose(0., w, pos2(108., 122.), &[], Some(Call::Play), 0);
+            planner.choose(0., &line, w, pos2(108., 122.), &[], Some(Call::Play), 0);
             let v = planner.visit.unwrap();
             assert!(v.target.is_none() && v.taps.is_empty() && v.bed.is_finite());
         }
     }
     #[test]
+    fn approach_and_sleep_track_a_resized_moving_line() {
+        let mut line = Line::default();
+        let width = 1440.;
+        let home = pos2(1120., 620.);
+        let mut visits = Visits {
+            rng: Rng::with_seed(19),
+            ..Default::default()
+        };
+        line.set_scale(0.7);
+        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), 1);
+        let mut v = visits.visit.unwrap();
+        let x = v.x;
+        let t = v.contact_time();
+        let Arrival::Jump(up) = v.arrival else {
+            unreachable!()
+        };
+        assert_eq!(up.to.y, (Line::y(width, x) * 0.7 + 6.).max(54.));
+        line.set_scale(1.4);
+        line.pull(Some((x, vec2(40., 60.))));
+        for i in 0..=120 {
+            line.update(t - 2. + i as f64 / 60., width, &[], None);
+        }
+        let before = v.frame(&mut line, home, t - 0.0001, false).0;
+        let contact = v.frame(&mut line, home, t, false).0;
+        assert!(before.at.distance(contact.at) < 0.1);
+        assert!(contact.at.distance(line.point(width, x) + vec2(0., 6.)) < 0.01);
+        for scale in [0.7, 1., 1.4] {
+            line.set_scale(scale);
+            let nap = v.perched(&line, v.bed + 1.);
+            assert_eq!(nap.sleep, 1.);
+            assert!((nap.at.y - (Line::y(width, x) * scale + line.offset(x) - 34.)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn shrinking_midair_keeps_the_dive_on_screen_until_contact() {
+        let width = 1440.;
+        let home = pos2(1120., 620.);
+        let mut line = Line::default();
+        let mut visits = Visits::default();
+        line.set_scale(1.4);
+        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), 1);
+        let mut v = visits.visit.unwrap();
+        line.set_scale(0.7);
+        let time = v.contact_time();
+        let mut prev = v.frame(&mut line, home, time - 0.2, false).0;
+        for i in 1..=20 {
+            let pose = v
+                .frame(&mut line, home, time - (20 - i) as f64 * 0.01, false)
+                .0;
+            assert!(pose.bounds(Action::Dive).top() > 0.);
+            assert!(pose.at.distance(prev.at) < 18.);
+            prev = pose;
+        }
+    }
+
+    #[test]
     fn a_swat_is_one_impulse_at_contact_even_with_uneven_frames() {
         let mut visits = Visits::default();
         let home = pos2(1120., 620.);
-        visits.choose(0., 1440., home, &slots(1440.), Some(Call::Play), 1);
-        let mut v = visits.visit.unwrap();
         let mut line = Line::default();
+        visits.choose(0., &line, 1440., home, &slots(1440.), Some(Call::Play), 1);
+        let mut v = visits.visit.unwrap();
         let id = v.target.unwrap();
         let t = v.contact_time() + v.taps[0].at as f64;
         let pegs = [(id, 400.)];
@@ -840,11 +937,11 @@ mod tests {
     fn sleeping_has_one_deadline_and_an_interruption_releases_the_load() {
         let mut visits = Visits::default();
         let home = pos2(1120., 620.);
-        visits.choose(0., 1440., home, &slots(1440.), Some(Call::Sleep), 1);
+        let mut line = Line::default();
+        visits.choose(0., &line, 1440., home, &slots(1440.), Some(Call::Sleep), 1);
         let v = visits.visit.as_mut().unwrap();
         let t = v.contact_time() + v.bed as f64 + 3.;
         let x = v.x;
-        let mut line = Line::default();
         for n in 0..=180 {
             line.update(t - 3. + n as f64 / 60., 1440., &[], Some((x, v.weight)));
         }

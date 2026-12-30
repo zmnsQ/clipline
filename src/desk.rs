@@ -103,9 +103,9 @@ impl Desk {
                     .max(if self.visits.falling() {
                         perch::floor(work.height(), home.y) + 148.
                     } else if self.visits.extended() {
-                        475.
+                        HEIGHT * self.line.scale() + 169.
                     } else {
-                        HEIGHT
+                        HEIGHT * self.line.scale()
                     })
                     .min(work.height() - 1.)
             };
@@ -127,6 +127,11 @@ impl Desk {
     ) {
         let active = data.immersive;
         let pet = data.pet_position;
+        if active && self.line.scale() != data.rope_scale() {
+            self.line.set_scale(data.rope_scale());
+            self.check_at = 0.;
+            self.paper.clear();
+        }
         let level = workspace::level(data, active, editing);
         if active && self.editing != editing {
             self.editing = editing;
@@ -374,7 +379,8 @@ impl App {
             .filter(|_| animate)
             .map(|v| v.age(self.clock))
             .unwrap_or(f32::INFINITY);
-        let layout = Layout::new(w);
+        let scale = self.desk.line.scale();
+        let layout = Layout::scaled(w, scale);
         let total = self.store.data.items.len();
         let pages = total.div_ceil(layout.count).max(1);
         if !self.desk.editing
@@ -424,7 +430,8 @@ impl App {
             .collect();
 
         let entering = waiting.is_some();
-        let line = rect(0., 21. - fold * 265., w, 38.);
+        let lift = -fold * 265. * scale;
+        let line = self.desk.line.rect(w).translate(vec2(0., lift));
         let desk = &mut self.desk;
         let pet = desk.visits.hit(desk.life.center(pet_pos));
         let available = !desk.editing
@@ -449,7 +456,6 @@ impl App {
         }
         let pet_pos = self.rope_pet(&ctx, frame, pet_pos, hovering, &slots, w);
         if fold < 1. {
-            let lift = -fold * 265.;
             let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
             let over_pet = pointer.is_some_and(|pt| {
                 self.desk.visits.hit(pet_pos).contains(pt)
@@ -473,10 +479,16 @@ impl App {
             if entering {
                 target = Some(layout.slot(0, 0).rect);
             }
-            let visuals =
-                self.desk
-                    .stage
-                    .arrange(&ctx, &ids, false, vec2(w, HEIGHT), &slots, 38. * 3.31);
+            let visuals = self.desk.stage.arrange(
+                &ctx,
+                &ids,
+                false,
+                vec2(w, HEIGHT * scale),
+                &slots,
+                line.height() * 3.31,
+            );
+            let mut cards = (scale != 1.).then(|| scaled_layer(&mut rail, "desktop-cards", scale));
+            let to_screen = emath::TSTransform::from_scaling(scale);
             for v in visuals {
                 let SlotKey::Card(id, _) = v.slot.key else {
                     continue;
@@ -509,7 +521,11 @@ impl App {
                 if opacity <= 0.001 {
                     continue;
                 }
-                let mut tile = rail.new_child(UiBuilder::new().id_salt(v.slot.key).max_rect(r));
+                let local = to_screen.inverse() * r;
+                let mut tile = cards
+                    .as_mut()
+                    .unwrap_or(&mut rail)
+                    .new_child(UiBuilder::new().id_salt(v.slot.key).max_rect(local));
                 if v.leaving || opacity < 0.3 {
                     tile.disable();
                 }
@@ -519,11 +535,11 @@ impl App {
                 let swing = -pose.angle.sin() * r.height();
                 let dy = 0.5 * r.width() * theta.sin().abs();
                 hits.push(Rect::from_min_max(
-                    r.min - vec2(14. + (-swing).max(0.), 35.),
+                    r.min - vec2(14. * scale + (-swing).max(0.), 35. * scale),
                     r.max
                         + vec2(
-                            14. + swing.max(0.),
-                            18. + dy + 50. * self.outgoing.pull(id).max(0.),
+                            14. * scale + swing.max(0.),
+                            dy + scale * (18. + 50. * self.outgoing.pull(id).max(0.)),
                         ),
                 ));
                 if item.kind.image()
@@ -536,7 +552,7 @@ impl App {
                     entry: item,
                     photo: self.thumbs.get(&id),
                     art: &self.art,
-                    r,
+                    r: local,
                     pose,
                     selected: false,
                     pull: self.outgoing.pull(id),
@@ -562,8 +578,9 @@ impl App {
                 .retain(|id, _| self.store.data.find(*id).is_some());
             if ids.is_empty() && (total == 0 || entering) {
                 let x = (w - GUTTER) * 0.5;
-                let hint = center(x, 103. + lift, 286., 60.).translate(self.desk.line.shift(x));
-                let p = rail.painter();
+                let hint = center(x / scale, 103. + lift / scale, 286., 60.)
+                    .translate(self.desk.line.shift(x) / scale);
+                let p = cards.as_ref().unwrap_or(&rail).painter();
                 shadow(p, hint, 13);
                 p.rect_filled(hint, 13, WHITE);
                 centered(p, hint.center(), "复制内容，或把文件拖给桌宠", 14., SUB);
@@ -572,13 +589,16 @@ impl App {
                     &self.art.peg,
                     center(hint.center().x, hint.top() - 10., 17., 44.),
                 );
-                hits.push(hint.expand2(vec2(6., 32.)));
+                hits.push(to_screen * hint.expand2(vec2(6., 32.)));
             }
             if pages > 1 && self.tools.toast.is_none() {
                 let bx = (w - GUTTER) * 0.5;
                 let bar = center(
                     bx + self.desk.line.shift(bx).x,
-                    272. + lift + self.desk.line.offset(bx).max(0.),
+                    272. * scale
+                        + lift
+                        + self.desk.line.offset(bx).max(0.)
+                        + (1. - scale).max(0.) * 20.,
                     134.,
                     32.,
                 );
@@ -618,12 +638,21 @@ impl App {
             self.operate(op);
             ctx.request_repaint();
         }
-        self.companion(ui, frame, pet_pos, hovering, target, &mut hits);
+        // Keep the companion above the scaled paper without scaling the pet.
+        let mut pet_layer = (scale != 1.).then(|| scaled_layer(ui, "desktop-pet", 1.));
+        self.companion(
+            pet_layer.as_mut().unwrap_or(ui),
+            frame,
+            pet_pos,
+            hovering,
+            target,
+            &mut hits,
+        );
         if self.desk.tug.held() {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
         if self.tools.toast.is_some() {
-            hits.push(center((w - GUTTER) * 0.5, HEIGHT - 34., 490., 66.));
+            hits.push(center((w - GUTTER) * 0.5, HEIGHT * scale - 34., 490., 66.));
         }
         hits
     }
@@ -646,25 +675,39 @@ struct Layout {
     width: f32,
     count: usize,
     pitch: f32,
+    card_width: f32,
+    scale: f32,
 }
 impl Layout {
+    #[cfg(test)]
     fn new(width: f32) -> Self {
+        Self::scaled(width, 1.)
+    }
+
+    fn scaled(width: f32, scale: f32) -> Self {
         let available = (width - GUTTER - 18.).max(100.);
-        let count = ((available / 238.).round() as usize).clamp(1, 12);
+        let base = (available / 238.).round().clamp(1., 12.);
+        let card_width = ((available / base - 34.).clamp(165., 241.) * scale).min(available - 16.);
+        let count = ((base / scale)
+            .round()
+            .min((available / (card_width + 12. * scale)).floor()) as usize)
+            .max(1);
         Self {
             width,
             count,
             pitch: available / count as f32,
+            card_width,
+            scale,
         }
     }
     fn slot(&self, index: usize, id: u64) -> Slot {
         let x = 18. + self.pitch * (0.5 + index as f32);
-        let y = 7. + string::Line::y(self.width, x);
-        let w = (self.pitch - 34.).clamp(165., 241.);
+        let y = (7. + string::Line::y(self.width, x)) * self.scale;
+        let w = self.card_width;
         Slot {
             key: SlotKey::Card(id, 0),
             index,
-            rect: rect(x - w / 2., y, w, 184.),
+            rect: rect(x - w / 2., y, w, 184. * self.scale),
         }
     }
 }
@@ -682,6 +725,27 @@ mod tests {
                 assert!(p.distance(position(size, normalize(size, p))) < 0.01);
             }
             assert_eq!(position(size, [1., 1.]), size.to_pos2() - vec2(108., 126.));
+        }
+    }
+    #[test]
+    fn resized_desktop_keeps_pegs_on_the_cord_without_covering_the_pet() {
+        let mut line = string::Line::default();
+        for w in [800., 1024., 1340., 1440., 1920., 3840.] {
+            let normal = Layout::new(w).slot(0, 0).rect.size();
+            for percent in (70..=140).step_by(5) {
+                let scale = percent as f32 / 100.;
+                line.set_scale(scale);
+                let layout = Layout::scaled(w, scale);
+                let mut right = 0.;
+                for i in 0..layout.count {
+                    let r = layout.slot(i, i as u64).rect;
+                    assert!(r.left() > right && r.right() < w - GUTTER);
+                    assert!((r.size() - normal * scale).length() < 0.001);
+                    assert!((r.top() - 7. * scale - line.anchor(w, r.center().x)).abs() < 0.001);
+                    assert!(r.bottom() < 272. * scale - 15.);
+                    right = r.right();
+                }
+            }
         }
     }
     #[test]

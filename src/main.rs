@@ -11,6 +11,7 @@ mod desk;
 mod dialogs;
 mod outgoing;
 mod pet;
+mod reference;
 mod workspace;
 use card::Operation;
 use egui::{Context, ViewportCommand as View};
@@ -108,6 +109,7 @@ struct App {
     platform: platform::Platform,
     thumbs: HashMap<u64, egui::TextureHandle>,
     windows: Windows,
+    pins: reference::Pins,
     tools: Tools,
     tab: Tab,
     query: String,
@@ -135,6 +137,7 @@ impl App {
             platform,
             thumbs: HashMap::new(),
             windows: Windows::default(),
+            pins: reference::Pins::default(),
             tools: Tools::default(),
             tab: Tab::All,
             query: String::new(),
@@ -320,6 +323,7 @@ impl App {
                 });
             }
             Detail(id) => self.tools.dialog = Some(Dialog::Detail(id)),
+            Pin(id) => self.pins.request(id, self.tools.desktop),
             Copy(id) => {
                 if let Some(item) = self.store.data.find(id) {
                     if item.kind == Kind::File {
@@ -428,7 +432,10 @@ impl App {
                     ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "toast".into()));
                 p.set_opacity(alpha);
                 let c = if immersive {
-                    egui::pos2(ctx.screen_rect().center().x, desk::HEIGHT)
+                    egui::pos2(
+                        ctx.screen_rect().center().x,
+                        desk::HEIGHT * self.store.data.rope_scale(),
+                    )
                 } else {
                     ctx.screen_rect().center_bottom()
                 } - egui::vec2(

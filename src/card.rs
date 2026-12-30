@@ -5,6 +5,7 @@ use crate::{
 };
 use egui::*;
 mod file;
+mod gesture;
 pub use file::file_icon;
 
 #[derive(Clone, Copy)]
@@ -13,6 +14,7 @@ pub enum Operation {
     Lift(u64),
     Star(u64),
     Detail(u64),
+    Pin(u64),
     Mark(u64, Option<Rect>),
     Delete(u64),
     Check(u64, usize),
@@ -185,6 +187,7 @@ pub(crate) struct Paper {
     rect: Rect,
     angle: f32,
     body: Rect,
+    scale: f32,
 }
 
 impl Paper {
@@ -198,7 +201,15 @@ impl Paper {
             rect,
             angle,
             body: body.translate(rot.at(body.center()) - body.center()),
+            scale: 1.,
         }
+    }
+
+    fn transformed(mut self, transform: emath::TSTransform) -> Self {
+        self.rect = transform * self.rect;
+        self.body = transform * self.body;
+        self.scale = transform.scaling;
+        self
     }
 
     pub(crate) fn covers(&self, p: Pos2) -> bool {
@@ -208,7 +219,10 @@ impl Paper {
             angle: -self.angle,
         }
         .at(p);
-        let peg = Rect::from_center_size(origin - vec2(0., 7.), vec2(37., 80.));
+        let peg = Rect::from_center_size(
+            origin - vec2(0., 7.) * self.scale,
+            vec2(37., 80.) * self.scale,
+        );
         self.body.contains(p) || peg.contains(p) || self.rect.expand(0.5).contains(local)
     }
 }
@@ -230,7 +244,11 @@ impl Tile<'_> {
         if self.entry.kind.image() || self.entry.kind == Kind::File {
             ui.interact(r, ui.id().with(key), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab)
-                .on_hover_text("单击查看 · 拖到聊天或文件夹")
+                .on_hover_text(if self.entry.kind.image() {
+                    "单击查看 · 双击置顶 · 拖到聊天或文件夹"
+                } else {
+                    "单击查看 · 拖到聊天或文件夹"
+                })
         } else {
             area(ui, key, r, "")
         }
@@ -302,10 +320,7 @@ impl Tile<'_> {
         icon(p, ic, pos2(r.right() - 314., y), 17., hue);
         label(p, pos2(r.right() - 297., y), entry.kind.label(), 14., SUB);
         label(p, pos2(r.right() - 218., y), &entry.age(), 14., DIM);
-        if res.clicked() || res.secondary_clicked() {
-            op = Some(Operation::Detail(entry.id));
-        }
-        actions(
+        let op = actions(
             ui,
             Rotation {
                 origin: r.center(),
@@ -315,7 +330,8 @@ impl Tile<'_> {
             r,
             true,
         )
-        .or(op)
+        .or(op);
+        gesture::resolve(&res, entry, op)
     }
     pub fn hang(&self, ui: &Ui, papers: &mut Vec<Paper>) -> Option<Operation> {
         let Tile {
@@ -334,7 +350,19 @@ impl Tile<'_> {
         let p = &paper;
         let id = e.id;
         let ctx = ui.ctx();
-        let pointer = ui.is_enabled() && ui.rect_contains_pointer(r.shrink(1.));
+        let layer = ui.layer_id();
+        let to_screen = ctx.layer_transform_to_global(layer).unwrap_or_default();
+        // A scaled child layer paints widgets but owns no Area. egui reports
+        // its parent here, unless a popup or dialog is covering the card.
+        let pointer = ui.is_enabled()
+            && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| {
+                (to_screen * r.shrink(1.).intersect(ui.clip_rect())).contains(p)
+                    && ctx.memory(|m| {
+                        m.layer_id_at(p).is_some_and(|top| {
+                            top == layer || m.areas().parent_layer(layer) == Some(top)
+                        })
+                    })
+            });
         let lift = fade(ctx, ui.id().with(("lift", id)), pointer, 0.215);
         // Keep the hook stationary. The paper draws slightly closer and settles
         // under the peg. Buttons keep the same minimum target throughout.
@@ -346,11 +374,12 @@ impl Tile<'_> {
         };
         let face = Paper::new(r, rot.angle);
         let res = self.body(ui, face.body);
-        papers.push(face);
+        papers.push(face.transformed(to_screen));
         let from_editor_button = e.kind.image()
             && ctx
                 .input(|i| i.pointer.press_origin())
                 .is_some_and(|point| {
+                    let point = to_screen.inverse() * point;
                     Rect::from_center_size(
                         rot.at(pos2(r.right() - 49., r.top() + 37.)),
                         vec2(64., 36.),
@@ -421,7 +450,10 @@ impl Tile<'_> {
                 if edit.clicked() {
                     op = Some(Operation::Mark(
                         id,
-                        Some(display.translate(rot.at(display.center()) - display.center())),
+                        Some(
+                            to_screen
+                                * display.translate(rot.at(display.center()) - display.center()),
+                        ),
                     ))
                 }
             }
@@ -477,9 +509,6 @@ impl Tile<'_> {
         let (ic, hue) = kind_icon(e);
         icon(p, ic, rot.at(pos2(x + 23., baseline)), 17., hue);
         rot.text(p, pos2(x + 40., baseline), &e.age(), font(13.), SUB);
-        if op.is_none() && (res.clicked() || res.secondary_clicked()) {
-            op = Some(Operation::Detail(id))
-        }
         let actions = if pull < 0.32 {
             actions(ui, rot, self, r, false).or(op)
         } else {
@@ -519,7 +548,7 @@ impl Tile<'_> {
             );
         }
         peg.quad(p, &art.peg, peg_rect, uv, WHITE);
-        actions
+        gesture::resolve(&res, e, actions)
     }
 }
 

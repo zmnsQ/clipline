@@ -9,6 +9,9 @@ type Nodes = [Vec2; N + 1];
 #[derive(Default)]
 pub(crate) struct Line {
     width: f32,
+    // The board works in local layout points. Only the desktop stretches
+    // the resting curve in place while its displacement stays in screen points.
+    desktop_scale: Option<f32>,
     last: Option<f64>,
     remainder: f64,
     awake: bool,
@@ -72,7 +75,7 @@ fn profile(at: f32, radius: f32, minimum: f32) -> [f32; N + 1] {
 
 // Bound local strain in both directions, reserving enough rope to reach
 // the far pin. Even a fast reversal cannot invert a textured triangle.
-fn constrain(nodes: &mut Nodes, width: f32) {
+fn constrain(nodes: &mut Nodes, width: f32, scale: f32) {
     let strain = width / N as f32 * 0.68;
     let mut previous = 0.;
     for (i, node) in nodes.iter_mut().enumerate().take(N).skip(1) {
@@ -81,17 +84,46 @@ fn constrain(nodes: &mut Nodes, width: f32) {
             .x
             .clamp(previous - strain, previous + strain)
             .clamp(-reach, reach);
-        node.y = node
-            .y
-            .clamp(20. - Line::y(width, width * i as f32 / N as f32), 155.);
+        let rest = Line::y(width, width * i as f32 / N as f32);
+        node.y = node.y.clamp((20. - rest) * scale, 155.);
         previous = node.x;
     }
 }
 
 impl Line {
+    pub(super) fn scale(&self) -> f32 {
+        self.desktop_scale.unwrap_or(1.)
+    }
+
+    pub(super) fn set_scale(&mut self, scale: f32) {
+        if self.scale() != scale {
+            self.desktop_scale = Some(scale);
+            // A resting line can still be held or loaded during a resize.
+            // Keep the displacement and momentum, updating only its bounds.
+            if self.width > 0. {
+                constrain(&mut self.displacement, self.width, scale);
+                self.balance();
+                self.awake = true;
+            }
+        }
+    }
+
+    pub(super) fn rect(&self, width: f32) -> Rect {
+        let s = self.scale();
+        Rect::from_min_size(pos2(0., 21. * s), Vec2::new(width, 38. * s))
+    }
+
     pub(crate) fn y(width: f32, x: f32) -> f32 {
         let t = x / width.max(1.);
         21. + 38. * (0.07 + 3.31 * t * (1. - t))
+    }
+
+    pub(super) fn anchor(&self, width: f32, x: f32) -> f32 {
+        Self::y(width, x) * self.scale()
+    }
+
+    pub(super) fn point(&self, width: f32, x: f32) -> egui::Pos2 {
+        pos2(x, self.anchor(width, x)) + self.shift(x)
     }
 
     pub(crate) fn offset(&self, x: f32) -> f32 {
@@ -131,7 +163,8 @@ impl Line {
                 self.grip[i] = (1. - distance * distance).max(0.).powi(2);
             }
         }
-        constrain(&mut self.equilibrium, self.width);
+        let scale = self.scale();
+        constrain(&mut self.equilibrium, self.width, scale);
     }
 
     pub(crate) fn angle(&self, id: u64) -> f32 {
@@ -164,7 +197,8 @@ impl Line {
         let resized = self.width != width.max(1.);
         self.width = width.max(1.);
         if resized {
-            constrain(&mut self.displacement, self.width);
+            let scale = self.scale();
+            constrain(&mut self.displacement, self.width, scale);
         }
         self.cards
             .retain(|c| pegs.iter().any(|&(id, _)| id == c.id));
@@ -258,7 +292,7 @@ impl Line {
             let speed = (v + DT * (force - k * residual(i))) / (1. + DT * (damping + DT * k));
             *node += DT * speed.clamp(Vec2::new(-1150., -1500.), Vec2::new(1150., 1500.));
         }
-        constrain(&mut next, self.width);
+        constrain(&mut next, self.width, self.scale());
         let mut acceleration = [Vec2::ZERO; N + 1];
         for (i, a) in acceleration.iter_mut().enumerate().take(N).skip(1) {
             let speed = (next[i] - self.displacement[i]) / DT;
@@ -346,6 +380,32 @@ mod tests {
     use super::*;
 
     const PEGS: [(u64, f32); 5] = [(1, 150.), (2, 325.), (3, 500.), (4, 675.), (5, 850.)];
+
+    #[test]
+    fn resizing_a_held_line_preserves_clearance_for_the_clips() {
+        let mut line = Line::default();
+        assert_eq!(line.scale(), 1.);
+        let width = 1200.;
+        let x = width * 0.5;
+        line.pull(Some((x, Vec2::new(0., -180.))));
+        let mut now = 0.;
+        for scale in [1.4, 0.7, 1., 0.85] {
+            line.set_scale(scale);
+            let rect = line.rect(width);
+            assert_eq!(rect.min, pos2(0., 21. * scale));
+            for _ in 0..120 {
+                now += 1. / 60.;
+                line.update(now, width, &[], None);
+                for i in 0..=N {
+                    let t = i as f32 / N as f32;
+                    let rest = rect.top() + rect.height() * (0.07 + 3.31 * t * (1. - t));
+                    assert!((line.anchor(width, width * t) - rest).abs() < 0.001);
+                    assert!(line.point(width, width * t).y >= 20. * scale - 0.001);
+                }
+            }
+            assert!((line.point(width, x).y - 20. * scale).abs() < 0.01);
+        }
+    }
 
     #[test]
     fn held_rope_follows_absolute_target_then_returns_to_pet_load() {
