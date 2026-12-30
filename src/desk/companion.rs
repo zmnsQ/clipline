@@ -17,6 +17,8 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
 }
 
 mod fan;
+pub(super) mod reminder;
+mod system;
 use fan::Badge;
 pub(super) use fan::Toolbar;
 
@@ -122,7 +124,9 @@ enum Gesture {
 
 impl Desk {
     pub(super) fn pet_hit(&self, p: Pos2) -> bool {
-        self.player.body.contains(p) || self.toolbar.contains(p)
+        self.player.body.contains(p)
+            || self.toolbar.contains(p)
+            || self.reminder.as_ref().is_some_and(|r| r.bounds.contains(p))
     }
 
     // The last drawn frame is the one that received the press. Remember
@@ -308,8 +312,10 @@ impl App {
             local
         };
         if !self.desk.picker {
+            self.toolbox.close_panel();
             self.quotas.panel = false;
             self.desk.perch_options = false;
+            self.desk.system_options = false;
         }
         let enabled = ui.is_enabled()
             && !self.desk.tug.held()
@@ -335,6 +341,7 @@ impl App {
         let mut c = c;
         if self.desk.grab.is_some() {
             self.desk.toolbar = Toolbar::default();
+            self.desk.reminder = None;
             let mouse = drag_position(ctx, frame);
             if let Some(placed) = self.hold_pet(p, size, mouse, hits) {
                 c = placed;
@@ -358,6 +365,7 @@ impl App {
         }
         if self.desk.visits.show(p, &mut self.desk.player, kind, hits) {
             self.desk.toolbar = Toolbar::default();
+            self.desk.reminder = None;
             return;
         }
 
@@ -499,7 +507,23 @@ impl App {
             }
             .as_shape(foot, 7),
         );
-        let pose = pet::Pose {
+        let quota_busy = !enabled
+            || drag
+            || hovered
+            || self.desk.picker
+            || self.desk.editing
+            || self.desk.toolbar.is_open()
+            || self.desk.pet_press.is_some()
+            || self.desk.incoming.busy()
+            || happy
+            || playing
+            || petted
+            || self.desk.aim
+            || behavior.moving
+            || !matches!(behavior.frame, pet::Frame::Sit | pet::Frame::Look(_))
+            || pointer.is_some_and(|pt| center(friend.x, friend.y + 94., 190., 48.).contains(pt));
+        self.update_reminder(ui, friend, quota_busy);
+        let mut pose = pet::Pose {
             welcome: welcome.max(if playing || self.desk.aim { 1. } else { 0. }),
             hug,
             cheer,
@@ -511,6 +535,9 @@ impl App {
             },
             look,
         };
+        if animated && let Some(reminder) = &self.desk.reminder {
+            reminder.react(&mut pose, now);
+        }
         let action = if petted
             || playing
             || self.desk.aim
@@ -637,6 +664,23 @@ impl App {
                 if accent { WHITE } else { INK },
             );
         }
+        if self.desk.system_arc && !drag && !playing && !self.desk.aim && !speaking {
+            system::arc(
+                p,
+                friend,
+                self.store.data.pet_metrics,
+                self.store.data.metric_numbers,
+                self.desk.usage,
+                f32::from(
+                    self.desk
+                        .metric_preview
+                        .unwrap_or(self.store.data.metric_opacity)
+                        .clamp(15, 100),
+                ) / 100.,
+                hits,
+            );
+        }
+        self.show_reminder(ui, friend, hits);
         let over_body = pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
         let menu = &mut self.desk.toolbar;
         // A visible fan has its own hover lifetime. Do not depend on a
@@ -662,7 +706,8 @@ impl App {
         } else {
             u8::from(show) as f32
         };
-        let fan = (show || progress > 0.001).then(|| fan::Fan::new(c, progress));
+        let arc = motion::fade(ctx, id.with("status-expand"), self.desk.system_arc, 0.24);
+        let fan = (show || progress > 0.001).then(|| fan::Fan::at(c, progress, arc));
         menu.visible = fan;
         if let Some(fan) = fan {
             let mut overlay = ui.new_child(
@@ -678,7 +723,7 @@ impl App {
                 ("panels-top-left", "打开主窗口", Some(Shortcut::Show), false),
                 ("scan", "截图", Some(Shortcut::Capture), false),
                 ("sticky", "新建便利贴", None, false),
-                ("paw", "更换伙伴 · 右键桌宠", None, self.desk.picker),
+                ("paw", "桌宠与工具箱 · 右键桌宠", None, self.desk.picker),
                 (
                     "ball",
                     "点击抛球 · 拖动指定落点",
@@ -831,10 +876,21 @@ impl App {
             && !drag
             && !over_controls
             && !self.desk.aim
-            && self.quotas.rings(ui, c, self.store.data.pet_quotas, hits)
+            && self.quotas.rings(
+                ui,
+                c,
+                self.store.data.pet_quotas,
+                self.store
+                    .data
+                    .quota_numbers
+                    .then_some(self.store.data.quota_visible),
+                hits,
+            )
         {
             self.desk.picker = true;
             self.desk.perch_options = false;
+            self.desk.system_options = false;
+            self.toolbox.close_panel();
             self.quotas.panel = true;
             ctx.request_repaint_of(ViewportId::ROOT);
         }
@@ -842,7 +898,8 @@ impl App {
         if reveal > 0. {
             let sign = if c.x > size.x * 0.5 { -1. } else { 1. };
             let mut panel = center(
-                (c.x + sign * (335. - (1. - reveal) * 8.)).clamp(231., (size.x - 231.).max(231.)),
+                (c.x + sign * (335. + 56. * arc - (1. - reveal) * 8.))
+                    .clamp(231., (size.x - 231.).max(231.)),
                 (c.y - 12.).clamp(156., (size.y - 156.).max(156.)),
                 438.,
                 290.,
@@ -926,7 +983,11 @@ impl App {
         p.set_opacity(t);
         glass(&p, r, 20);
         let ctx = ui.ctx();
-        if self.quotas.panel || self.desk.perch_options {
+        if self.quotas.panel
+            || self.desk.perch_options
+            || self.desk.system_options
+            || self.toolbox.panel
+        {
             let back = area(
                 ui,
                 "picker-back",
@@ -940,13 +1001,21 @@ impl App {
                 hover(ctx, back.id.with("hot"), back.hovered()),
             );
             if back.clicked() {
+                self.toolbox.close_panel();
                 self.quotas.panel = false;
                 self.desk.perch_options = false;
+                self.desk.system_options = false;
                 ctx.request_repaint();
                 return;
             }
             if self.quotas.panel {
                 self.quota_picker(ui, &p, r);
+            } else if self.desk.system_options {
+                self.system_picker(ui, &p, r);
+            } else if self.toolbox.panel {
+                if self.toolbox.picker(ui, &p, r, self.desk.picker) {
+                    self.desk.picker = false;
+                }
             } else {
                 self.perch_picker(ui, &p, r);
             }
@@ -1058,51 +1127,44 @@ impl App {
                 }
             }
         }
-        for (i, (name, glyph)) in [("自动上绳", Badge::Jump), ("AI 额度", Badge::Quota)]
-            .into_iter()
-            .enumerate()
+        for (i, (name, glyph, enabled)) in [
+            (
+                "自动上绳",
+                Badge::Jump,
+                self.store.data.auto_perch_play || self.store.data.auto_perch_sleep,
+            ),
+            (
+                "AI 额度",
+                Badge::Quota,
+                self.store.data.pet_quotas.contains(&true),
+            ),
+            (
+                "系统状态",
+                Badge::Metrics,
+                self.store.data.pet_metrics.contains(&true),
+            ),
+            ("工具箱", Badge::Tools, self.toolbox.active()),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let hit = center(
-                r.left() + 114.5 + 208. * i as f32,
-                r.top() + 259.,
-                201.,
-                36.,
-            );
+            let hit = center(r.left() + 62.5 + 104. * i as f32, r.top() + 259., 97., 36.);
             let row = area(ui, ("pet-more", i), hit, "");
             let hot = hover(ctx, row.id.with("hot"), row.hovered());
             p.rect_filled(hit, 11, mix(rgb(0xf4f7fb), FAINT, hot));
             let at = hit.left_center();
-            glyph.draw(&p, at + vec2(20., 0.), 27., hot);
-            label(&p, at + vec2(40., 0.), name, 14., INK);
-            let detail = if i == 0 {
-                match (
-                    self.store.data.auto_perch_play,
-                    self.store.data.auto_perch_sleep,
-                ) {
-                    (false, false) => "已关闭".to_owned(),
-                    (true, true) => "偶尔".to_owned(),
-                    (false, true) => "只打盹".to_owned(),
-                    (true, false) => "只玩耍".to_owned(),
-                }
-            } else {
-                let count = self.store.data.pet_quotas.iter().filter(|a| **a).count();
-                if count == 0 {
-                    "未开启".to_owned()
-                } else {
-                    format!("{count} 项")
-                }
-            };
-            p.text(
-                at + vec2(167., 0.),
-                Align2::RIGHT_CENTER,
-                detail,
-                font(12.),
-                DIM,
-            );
-            Badge::Next.draw(&p, at + vec2(183., 0.), 19., hot);
+            glyph.draw(&p, at + vec2(17., 0.), 24., hot);
+            label(&p, at + vec2(33., 0.), name, 13., INK);
+            if enabled {
+                p.circle_filled(at + vec2(26., -9.), 3.75, WHITE);
+                p.circle_filled(at + vec2(26., -9.), 2.7, BLUE);
+            }
+            Badge::Next.draw(&p, at + vec2(89., 0.), 12., hot);
             if row.clicked() && self.desk.picker {
                 self.desk.perch_options = i == 0;
                 self.quotas.panel = i == 1;
+                self.desk.system_options = i == 2;
+                self.toolbox.panel = i == 3;
                 ctx.request_repaint();
             }
         }

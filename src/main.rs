@@ -2,6 +2,7 @@
 mod art;
 mod card;
 mod editor;
+mod graphics;
 mod history;
 mod motion;
 mod platform;
@@ -17,6 +18,8 @@ mod quota;
 mod reference;
 mod sticky;
 mod sweep;
+mod toolbox;
+mod web;
 mod workspace;
 use card::Operation;
 use egui::{Context, ViewportCommand as View};
@@ -31,6 +34,12 @@ const MOD: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clipline-lid-helper"))
+    {
+        toolbox::lid::windows::helper();
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--claude-statusline")) {
         quota::statusline::receive();
         return Ok(());
@@ -77,11 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .viewport
         .with_window_level(level)
         .with_active(level != egui::WindowLevel::AlwaysOnBottom);
-    Ok(eframe::run_native(
-        "Clipline 晾剪",
-        opts,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, store)))),
-    )?)
+    graphics::run(opts, store)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -91,6 +96,7 @@ enum Tab {
     Stars,
 }
 enum Dialog {
+    Rendering,
     Settings,
     Shortcuts(dialogs::BindingsPanel),
     CardMenu(u64),
@@ -110,6 +116,9 @@ enum Remove {
     All,
 }
 struct App {
+    toolbox: toolbox::Toolbox,
+    web: web::Pages,
+    graphics: graphics::Info,
     desk: desk::Desk,
     ropes: board::Ropes,
     outgoing: outgoing::Outgoing,
@@ -135,13 +144,16 @@ struct App {
     follow_focus: bool,
 }
 impl App {
-    fn new(ctx: &Context, store: Store) -> Self {
+    fn new(ctx: &Context, store: Store, graphics: graphics::Info) -> Self {
         init(ctx);
         let art = Art::new(ctx);
         let platform = platform::Platform::new(ctx, store.data.shortcuts);
         platform.set_monitoring(store.data.monitoring);
         Self {
+            toolbox: toolbox::Toolbox::default(),
+            web: web::Pages::default(),
             art,
+            graphics,
             stage: motion::Stage::default(),
             desk: desk::Desk::default(),
             ropes: board::Ropes::default(),
@@ -393,6 +405,16 @@ impl App {
                 self.tools.dialog = None;
                 self.stickies.open(id);
             }
+            Pin(id)
+                if self
+                    .store
+                    .data
+                    .find(id)
+                    .is_some_and(|item| item.kind == Kind::Link) =>
+            {
+                self.tools.dialog = None;
+                self.web.request(id);
+            }
             Pin(id) => self.pins.request(id, self.tools.desktop),
             Copy(id, button) => {
                 let source = self.tools.copy_source(Some(id), button);
@@ -500,6 +522,7 @@ impl eframe::App for App {
         self.outgoing.release(ctx, input)
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.toolbox.reset();
         self.stickies.flush(&mut self.store);
         self.finish_sweep();
     }
@@ -512,6 +535,24 @@ impl eframe::App for App {
         self.clock = ctx.input(|i| i.time);
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
         self.views(ctx, frame);
+        self.web.show(
+            ctx,
+            frame,
+            &self.store,
+            self.windows.capture.is_some() || self.selection.is_some() || self.toolbox.simulating(),
+        );
+        if self.store.data.immersive && self.windows.capture.is_none() && self.selection.is_none() {
+            self.toolbox.show(ctx, self.desk.work_rect(ctx));
+        } else if !self.store.data.immersive {
+            self.toolbox.reset();
+        } else {
+            self.toolbox.dismiss();
+        }
+        #[cfg(windows)]
+        {
+            graphics::sync(ctx, self.store.data.transparent_compat);
+            graphics::present(ctx, self.store.data.immersive);
+        }
         #[cfg(any(windows, target_os = "macos"))]
         self.platform.sync_menu(&self.store.data);
     }

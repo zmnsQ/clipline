@@ -24,7 +24,7 @@ fn choices(kind: Kind) -> &'static [Choice] {
     use Choice::*;
     match kind {
         Kind::Image | Kind::Shot => &[Copy, Star, Mark, Pin, Detail, Delete],
-        Kind::Link => &[Copy, Star, Edit, OpenLink, Detail, Delete],
+        Kind::Link => &[Copy, Star, Edit, Pin, OpenLink, Detail, Delete],
         Kind::File => &[Copy, Star, CopyPath, Folder, Detail, Delete],
         Kind::Sticky => &[Copy, Star, Pin, Detail, Delete],
         Kind::Text => &[Copy, Star, Edit, Detail, Delete],
@@ -53,9 +53,10 @@ impl Choice {
             Self::Star => ("star", "收藏", rgb(0xe99b0f)),
             Self::Edit => ("square-pen", "编辑", rgb(0x7251cc)),
             Self::Mark => ("pen-line", "标注", rgb(0x7251cc)),
+            Self::Pin if kind == Kind::Link => ("globe", "预览网页", BLUE),
             Self::Pin if kind == Kind::Sticky => ("move-up-right", "移到桌面", rgb(0x159779)),
             Self::Pin => ("pin", "置顶参考图", rgb(0x159779)),
-            Self::OpenLink => ("external-link", "打开链接", rgb(0x159779)),
+            Self::OpenLink => ("external-link", "在浏览器中打开", rgb(0x159779)),
             Self::CopyPath => ("link", "复制路径", rgb(0x7251cc)),
             Self::Folder => ("folder-open", "打开所在文件夹", rgb(0x159779)),
             Self::Detail => ("eye", "查看详情", rgb(0x4278aa)),
@@ -181,7 +182,10 @@ mod tests {
             assert!(rows.starts_with(&[Copy, Star]));
             assert!(rows.ends_with(&[Detail, Delete]));
             assert_eq!(rows.contains(&Mark), kind.image());
-            assert_eq!(rows.contains(&Pin), kind.image() || kind == Kind::Sticky);
+            assert_eq!(
+                rows.contains(&Pin),
+                kind.image() || matches!(kind, Kind::Sticky | Kind::Link)
+            );
             assert_eq!(
                 rows.contains(&Edit),
                 matches!(kind, Kind::Text | Kind::Link)

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-mod controls;
+pub(crate) mod controls;
 
 #[derive(Default)]
 pub(super) struct Pins {
@@ -110,6 +110,8 @@ impl Pins {
             let photo = Arc::clone(photo);
             ctx.show_viewport_deferred(viewport, window, move |ctx, _| {
                 photo.lock().unwrap().render(ctx, &title);
+                #[cfg(windows)]
+                crate::graphics::present(ctx, true);
             });
         }
         result

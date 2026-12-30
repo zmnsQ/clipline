@@ -9,8 +9,11 @@ use std::{
 };
 
 mod agy;
+mod alerts;
+pub(crate) use alerts::{Alert, AlertKind};
 mod cli;
 mod codex;
+mod public;
 mod quosparr;
 pub(crate) mod statusline;
 mod view;
@@ -19,19 +22,19 @@ use cli::{run_cli, run_codex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     Codex,
-    Gemini,
+    Antigravity,
     Claude,
     Grok,
 }
 const ALL: [Provider; 4] = [
     Provider::Codex,
-    Provider::Gemini,
+    Provider::Antigravity,
     Provider::Claude,
     Provider::Grok,
 ];
 const REFRESH: Duration = Duration::from_secs(300);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Reading {
     remaining: f32,
     reset: Option<u64>,
@@ -48,6 +51,51 @@ fn parse_time(s: &str) -> Option<u64> {
 }
 
 impl Reading {
+    fn countdown(&self, stamp: u64) -> String {
+        let Some(reset) = self.reset else {
+            return "暂时查不到重置时间".into();
+        };
+        let seconds = reset.saturating_sub(stamp);
+        let minutes = seconds.div_ceil(60);
+        let time = match seconds {
+            0 => return "正在等待新的额度数据".into(),
+            1..60 => return "距离重置不到 1 分钟".into(),
+            60..3600 if minutes < 60 => format!("{minutes} 分钟"),
+            _ if minutes < 1440 => {
+                let hours = minutes / 60;
+                match minutes % 60 {
+                    0 => format!("{hours} 小时"),
+                    rest => format!("{hours} 小时 {rest} 分钟"),
+                }
+            }
+            _ => {
+                let days = minutes / 1440;
+                match minutes / 60 % 24 {
+                    0 => format!("{days} 天"),
+                    rest => format!("{days} 天 {rest} 小时"),
+                }
+            }
+        };
+        format!("距离重置还有 {time}")
+    }
+
+    fn percent(&self) -> String {
+        if self.remaining > 0. && self.remaining < 1. {
+            "不足 1%".to_owned()
+        } else {
+            format!("{:.0}%", self.remaining)
+        }
+    }
+
+    fn description(&self, stamp: u64) -> String {
+        let gap = if self.remaining > 0. && self.remaining < 1. {
+            ""
+        } else {
+            " "
+        };
+        format!("还剩{gap}{}，{}", self.percent(), self.countdown(stamp))
+    }
+
     fn usable(&self, now: u64) -> bool {
         (0.0..=100.).contains(&self.remaining)
             && self.reset.is_none_or(|t| t > now)
@@ -61,13 +109,18 @@ impl Reading {
 /// from one account snapshot. A missing or expired period is never a zero.
 #[derive(Debug)]
 struct Limits {
+    source: Option<u64>,
     outer: Reading,
     inner: Option<Reading>,
 }
 
 impl Limits {
     fn single(outer: Reading) -> Self {
-        Self { outer, inner: None }
+        Self {
+            source: None,
+            outer,
+            inner: None,
+        }
     }
 
     fn pair(first: Option<Reading>, second: Option<Reading>) -> Option<Self> {
@@ -79,6 +132,7 @@ impl Limits {
                     (a, b)
                 };
                 Some(Self {
+                    source: None,
                     outer,
                     inner: Some(inner),
                 })
@@ -88,10 +142,12 @@ impl Limits {
     }
 
     fn current(self, stamp: u64) -> Option<Self> {
-        Self::pair(
+        let mut limits = Self::pair(
             Some(self.outer).filter(|r| r.usable(stamp)),
             self.inner.filter(|r| r.usable(stamp)),
-        )
+        )?;
+        limits.source = self.source;
+        Some(limits)
     }
 
     fn next_reset(&self) -> Option<u64> {
@@ -109,7 +165,7 @@ fn read(home: &Path, provider: Provider, stamp: u64) -> Option<Limits> {
     }
     match provider {
         Provider::Codex => codex::read(stamp),
-        Provider::Gemini => agy::read(stamp),
+        Provider::Antigravity => agy::read(stamp),
         Provider::Claude => statusline::read(home, stamp),
         Provider::Grok => None,
     }
@@ -118,21 +174,17 @@ fn read(home: &Path, provider: Provider, stamp: u64) -> Option<Limits> {
 
 #[derive(Default)]
 struct Meter {
+    alerts: alerts::Monitor,
+    feed: Option<public::Feed>,
     reading: Option<Limits>,
     pending: Option<mpsc::Receiver<Option<Limits>>>,
     next: Option<Instant>,
 }
 
 impl Meter {
-    fn update(&mut self, ctx: &Context, provider: Provider, instant: Instant, stamp: u64) {
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(value) => self.reading = value,
-                Err(mpsc::TryRecvError::Disconnected) => self.reading = None,
-                Err(mpsc::TryRecvError::Empty) => return,
-            }
-            self.pending = None;
-        }
+    // The first tick at an expiry immediately retires just that window
+    // and reserves a fresh query. Further ticks follow the normal interval.
+    fn defer_refresh(&mut self, instant: Instant, stamp: u64) -> Option<Duration> {
         if self.reading.as_ref().is_some_and(|r| {
             !r.outer.usable(stamp) || r.inner.as_ref().is_some_and(|i| !i.usable(stamp))
         }) {
@@ -145,10 +197,26 @@ impl Meter {
                 .as_ref()
                 .and_then(Limits::next_reset)
                 .map_or(REFRESH, |t| Duration::from_secs(t.saturating_sub(stamp)));
-            ctx.request_repaint_after((next - instant).min(reset));
-            return;
+            return Some((next - instant).min(reset));
         }
         self.next = Some(instant + REFRESH);
+        None
+    }
+
+    fn update(&mut self, ctx: &Context, provider: Provider, instant: Instant, stamp: u64) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(value) => self.reading = value,
+                Err(mpsc::TryRecvError::Disconnected) => self.reading = None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.pending = None;
+            self.alerts.observe(self.reading.as_ref(), stamp);
+        }
+        if let Some(delay) = self.defer_refresh(instant, stamp) {
+            ctx.request_repaint_after(delay);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         if std::thread::Builder::new()
@@ -171,23 +239,50 @@ impl Meter {
 #[derive(Default)]
 pub(crate) struct Quotas {
     meters: [Meter; 4],
+    last_alert: Option<u64>,
     pub(crate) panel: bool,
 }
 
 impl Quotas {
-    pub(crate) fn tick(&mut self, ctx: &Context, enabled: [bool; 4]) {
+    pub(crate) fn tick(
+        &mut self,
+        ctx: &Context,
+        enabled: [bool; 4],
+        public_resets: bool,
+        reminders: bool,
+    ) {
         if !enabled.contains(&true) {
             self.meters = Default::default();
+            self.last_alert = None;
             return;
         }
         let instant = Instant::now();
         let stamp = now();
         for (index, meter) in self.meters.iter_mut().enumerate() {
             if enabled[index] {
-                meter.update(ctx, ALL[index], instant, stamp);
+                let provider = ALL[index];
+                if public_resets && matches!(provider, Provider::Codex | Provider::Antigravity) {
+                    if meter
+                        .feed
+                        .get_or_insert_with(Default::default)
+                        .tick(ctx, provider, instant, stamp)
+                    {
+                        // A platform reset is a reason to recheck, never to top up a ring.
+                        meter.next = None;
+                    }
+                } else {
+                    meter.feed = None;
+                }
+                meter.update(ctx, provider, instant, stamp);
+                meter.alerts.schedule(ctx, meter.reading.as_ref(), stamp);
             } else {
                 *meter = Meter::default();
             }
+        }
+        if reminders {
+            self.schedule_alerts(ctx, stamp);
+        } else {
+            self.clear_alerts();
         }
     }
 }
@@ -205,7 +300,7 @@ mod tests {
             updated: None,
             label: String::new(),
         }));
-        quotas.tick(&Context::default(), [false; 4]);
+        quotas.tick(&Context::default(), [false; 4], true, true);
         assert!(
             quotas
                 .meters

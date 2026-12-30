@@ -129,7 +129,7 @@ impl Photo {
     }
 }
 
-fn slider(
+pub(crate) fn slider(
     ui: &Ui,
     p: &Painter,
     id: Id,

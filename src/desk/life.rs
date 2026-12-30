@@ -1,4 +1,4 @@
-//! An outing is temporary; only a deliberate user drag changes the saved home.
+//! Idle gestures stay at home. Only a file delivery can start a ground trip.
 //! Deadlines are absolute. Neither a sleeping pet nor a parked cursor needs
 //! a stream of animation frames.
 use super::*;
@@ -27,7 +27,7 @@ pub(super) struct Acting {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Wait(f64),
-    Outing(f64, Action),
+    Gesture(f64, Action),
     Attention,
     Meet(Pos2),
     Return { start: f64, from: Pos2 },
@@ -83,7 +83,6 @@ impl Tick {
 // instant depends only on elapsed time, never on how often egui repaints.
 #[derive(Clone, Copy, Debug)]
 enum Action {
-    Walk(Walk),
     Glance(f32),
     Listen(f32),
     Follow(f32),
@@ -93,100 +92,10 @@ enum Action {
     Nap(f32),
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Walk {
-    delta: Vec2,
-    arc: f32,
-    lane: bool,
-    outward: f32,
-    linger: f32,
-    inward: f32,
-    turn: Frame,
-}
-
-impl Walk {
-    fn choose(home: Pos2, size: Vec2, rng: &mut fastrand::Rng) -> Self {
-        let left = home.x - position(size, [0., 0.]).x;
-        let right = position(size, [1., 1.]).x - home.x;
-        // Either direction is possible in the open. Near an edge, walk
-        // towards the roomier side instead of striding against the boundary.
-        let east = if left.min(right) < 104. {
-            right > left
-        } else {
-            rng.bool()
-        };
-        let room = (if east { right } else { -left }).clamp(-274., 274.);
-        let lane = home.y < 334.;
-        let dx = room * (0.47 + rng.f32() * 0.49) * if lane { 0.54 } else { 1. };
-        let (dy, arc, distance) = if lane {
-            // Descend beside the rope before turning into the open desktop.
-            let depth = (size.y - 140.).min(386. + 62. * rng.f32());
-            let dy = depth - home.y;
-            (dy, 0., dy.abs().max(dx.abs() * 1.7))
-        } else {
-            let sign = if home.y > size.y - 178. || (home.y > 385. && rng.bool()) {
-                -1.
-            } else {
-                1.
-            };
-            let dy = sign * (8. + 16. * rng.f32());
-            (dy, sign * (6. + 16. * rng.f32()), dx.abs())
-        };
-        Self {
-            delta: vec2(dx, dy),
-            arc,
-            lane,
-            outward: (distance / (91. + rng.f32() * 49.)).max(0.94),
-            inward: (distance / (97. + rng.f32() * 54.)).max(0.93),
-            linger: 0.56 + rng.f32() * 2.08,
-            turn: if rng.bool() {
-                Frame::Look(rng.bool())
-            } else {
-                Frame::Sit
-            },
-        }
-    }
-
-    fn route(self, home: Pos2, size: Vec2, progress: f32) -> Pos2 {
-        let d = self.delta;
-        let point = if self.lane {
-            home + vec2(
-                d.x * smooth((progress - 0.55) / 0.45),
-                d.y * smooth(progress / 0.79),
-            )
-        } else {
-            let t = smooth(progress);
-            home + d * t + vec2(0., self.arc * (std::f32::consts::PI * t).sin())
-        };
-        point.clamp(position(size, [0., 0.]), position(size, [1., 1.]))
-    }
-}
-
 impl Action {
-    // The only continuous redraws are movement and short transitions. The
-    // destination pause, steady glances, and settled naps use a single wakeup.
-    fn play(self, age: f32, home: Pos2, size: Vec2, right: bool, out: &mut Tick) -> bool {
+    // Gestures can only affect posture. The delivery state owns movement.
+    fn play(self, age: f32, right: bool, out: &mut Tick) -> bool {
         match self {
-            Self::Walk(walk) => {
-                let back = walk.outward + walk.linger;
-                let end = back + walk.inward;
-                if age >= end {
-                    return false;
-                }
-                let progress = if age < walk.outward {
-                    age / walk.outward
-                } else if age < back {
-                    out.at = walk.route(home, size, 1.);
-                    out.pose.frame = walk.turn;
-                    out.after(back - age);
-                    return true;
-                } else {
-                    (end - age) / walk.inward
-                };
-                out.at = walk.route(home, size, progress);
-                out.pose.moving = progress > 0. && progress < 1.;
-                out.animate();
-            }
             // Short, seated gestures share the idle rig instead of changing
             // the entire pose. Each curve starts and ends with zero velocity.
             Self::Listen(seconds) | Self::Follow(seconds) | Self::Sniff(seconds)
@@ -273,25 +182,19 @@ impl Action {
 }
 
 impl Routine {
-    fn choose(&mut self, home: Pos2, size: Vec2) -> Action {
-        // Weight short walks at 30%. The remaining choices stay home.
+    fn choose(&mut self) -> Action {
         // Don't go straight back to sleep after waking from a long nap.
         let rng = &mut self.rng;
         let choice = rng.u8(0..if self.napped { 17 } else { 20 });
         self.napped = choice >= 17;
         self.right = rng.bool();
         match choice {
-            0..=5 => {
-                let walk = Walk::choose(home, size, rng);
-                self.right = walk.delta.x > 0.;
-                Action::Walk(walk)
-            }
-            6..=7 => Action::Glance(1.2 + rng.f32() * 2.8),
-            8..=9 => Action::Stretch(1.7 + rng.f32() * 1.2),
-            10 => Action::Nod(1.55 + rng.f32() * 1.3),
-            11..=12 => Action::Listen(1.5 + rng.f32() * 1.1),
-            13..=14 => Action::Follow(1.8 + rng.f32() * 1.3),
-            15..=16 => Action::Sniff(1.4 + rng.f32() * 0.65),
+            0..=3 => Action::Glance(1.2 + rng.f32() * 2.8),
+            4..=5 => Action::Stretch(1.7 + rng.f32() * 1.2),
+            6..=7 => Action::Nod(1.55 + rng.f32() * 1.3),
+            8..=10 => Action::Listen(1.5 + rng.f32() * 1.1),
+            11..=13 => Action::Follow(1.8 + rng.f32() * 1.3),
+            14..=16 => Action::Sniff(1.4 + rng.f32() * 0.65),
             _ => Action::Nap(17. + rng.f32() * 32.),
         }
     }
@@ -338,7 +241,10 @@ impl Routine {
             } else {
                 NOTICE
             };
-        let offered = hover || pointer.is_some_and(|s| s.drag && s.down);
+        // On macOS the sensor checks the drag pasteboard for files/images.
+        // Other systems expose only a cursor or selection hint until DragEnter.
+        let offered =
+            hover || (cfg!(target_os = "macos") && pointer.is_some_and(|s| s.drag && s.down));
         if offered {
             self.last_hint = now
         }
@@ -392,7 +298,7 @@ impl Routine {
                     from: at,
                 }
             } else {
-                Phase::Outing(now, self.choose(home, size))
+                Phase::Gesture(now, self.choose())
             };
         }
         let mut speed = 0.;
@@ -435,8 +341,8 @@ impl Routine {
                 }
                 out.animate();
             }
-            Phase::Outing(start, action) => {
-                if !action.play((now - start) as f32, home, size, self.right, &mut out) {
+            Phase::Gesture(start, action) => {
+                if !action.play((now - start) as f32, self.right, &mut out) {
                     out.at = home;
                     // Occasionally follow up soon, but usually leave the UI
                     // asleep for a longer interval before choosing anew.
@@ -488,6 +394,7 @@ impl App {
         }
         let busy = self.desk.aim
             || self.desk.picker
+            || self.desk.reminder.is_some()
             || self.desk.parcel.is_some()
             || self
                 .desk
@@ -537,7 +444,9 @@ impl App {
         if tick.next.is_finite() {
             ctx.request_repaint_after(Duration::from_secs_f32(tick.next));
         }
-        if was_active != (tick.at != home) || tick.at.y + 122. > self.desk.surface_height {
+        // The line may be a short strip while the pet lives in its own viewport.
+        let needed = (tick.at.y + 122.).min(ped.height() - 1.);
+        if was_active != (tick.at != home) || needed > self.desk.pet_height {
             self.desk.check_at = 0.;
             ctx.request_repaint();
         }
@@ -581,13 +490,12 @@ impl Life {
         if !self.away() {
             return home.y;
         }
-        // Reserve a lane for the entire outing once. Most walks from the top
-        // of a large screen only need the first few hundred points of it.
+        // Leave room to approach a file without resizing at every stride.
         let y = self.routine.at.unwrap_or(home).y;
         if matches!(self.routine.phase, Phase::Meet(_)) {
             home.y.max(y) + MEET
         } else {
-            home.y.max(y).max(450.) + 48.
+            home.y.max(y)
         }
     }
 }
@@ -625,23 +533,21 @@ mod tests {
     #[test]
     fn varied_plans_and_no_consecutive_naps() {
         let mut r = seeded();
-        let base = idle(0.);
-        let mut seen = [false; 9];
+        let mut seen = [false; 7];
         let mut slept = false;
         for _ in 0..128 {
-            let action = r.choose(base.home, base.size);
+            let action = r.choose();
             let index = match action {
-                Action::Walk(walk) => usize::from(walk.delta.x > 0.),
-                Action::Glance(_) => 2,
-                Action::Stretch(_) => 3,
-                Action::Nod(_) => 4,
-                Action::Nap(_) => 5,
-                Action::Listen(_) => 6,
-                Action::Follow(_) => 7,
-                Action::Sniff(_) => 8,
+                Action::Glance(_) => 0,
+                Action::Stretch(_) => 1,
+                Action::Nod(_) => 2,
+                Action::Nap(_) => 3,
+                Action::Listen(_) => 4,
+                Action::Follow(_) => 5,
+                Action::Sniff(_) => 6,
             };
-            assert!(!slept || index != 5);
-            slept = index == 5;
+            assert!(!slept || index != 3);
+            slept = index == 3;
             seen[index] = true;
         }
         assert!(seen.into_iter().all(|v| v));
@@ -652,7 +558,7 @@ mod tests {
         for action in [Action::Listen(2.), Action::Sniff(2.), Action::Follow(2.)] {
             let mut r = seeded();
             r.tick(idle(0.));
-            r.phase = Phase::Outing(1., action);
+            r.phase = Phase::Gesture(1., action);
             let mut previous = Vec2::ZERO;
             let mut maximum = 0_f32;
             for n in 0..=120 {
@@ -667,7 +573,7 @@ mod tests {
             }
             assert!(maximum > 0.7);
             assert_eq!(previous, Vec2::ZERO);
-            r.phase = Phase::Outing(3., action);
+            r.phase = Phase::Gesture(3., action);
             assert!(matches!(
                 r.tick(cursor(3.5, 1150., false, false)).pose.frame,
                 Frame::Look(true)
@@ -691,30 +597,12 @@ mod tests {
     }
 
     #[test]
-    fn walk_stretch_doze_sleep_then_stop_rendering() {
+    fn stretch_doze_sleep_then_stop_rendering() {
         let mut r = seeded();
-        let home = idle(0.).home;
         assert!((3.5..=6.25).contains(&r.tick(idle(0.)).next));
-        let walk = Walk::choose(home, idle(0.).size, &mut r.rng);
-        r.phase = Phase::Outing(3.5, Action::Walk(walk));
-        let mut seen = [false; 4];
-        let mut prev = home;
-        let frames = ((walk.outward + walk.linger + walk.inward) * 60.).ceil() as usize;
-        for n in 0..=frames {
-            let t = r.tick(idle(3.5 + n as f64 / 60.));
-            assert!(t.at.distance(prev) < 7., "{n} {}", t.at.distance(prev));
-            prev = t.at;
-            match t.pose.frame {
-                Frame::Trot(_, id) => seen[id] = true,
-                Frame::Stretch(_) | Frame::Drowsy | Frame::Nap => assert_eq!(t.at, home),
-                _ => {}
-            }
-        }
-        assert!(seen.into_iter().all(|v| v));
-        assert_eq!(prev, home);
-        r.phase = Phase::Outing(12., Action::Stretch(2.));
+        r.phase = Phase::Gesture(12., Action::Stretch(2.));
         assert!(matches!(r.tick(idle(13.)).pose.frame, Frame::Stretch(_)));
-        r.phase = Phase::Outing(14., Action::Nap(30.));
+        r.phase = Phase::Gesture(14., Action::Nap(30.));
         assert_eq!(r.tick(idle(14.)).pose.frame, Frame::Drowsy);
         let asleep = r.tick(idle(25.));
         assert!(asleep.next > 9.);
@@ -734,12 +622,40 @@ mod tests {
     }
 
     #[test]
-    fn cursor_interrupts_walk_without_jumping_and_the_pet_walks_back() {
+    fn idle_pointer_and_plain_mouse_drags_never_leave_home() {
+        let mut r = seeded();
+        for n in 0..60_000 {
+            let now = f64::from(n) / 10.;
+            let input = match n % 1200 {
+                1130..=1149 => cursor(now, 1150., false, false),
+                1150..=1199 => cursor(now, 1000. + (n % 50) as f32 * 3., true, false),
+                _ => idle(now),
+            };
+            let tick = r.tick(input);
+            assert_eq!(tick.at, input.home);
+            assert!(!tick.pose.expecting && !tick.pose.moving);
+            assert!(!matches!(tick.pose.frame, Frame::Trot(..)));
+            if input.pointer.is_some_and(|p| !p.down) {
+                assert_eq!(tick.pose.frame, Frame::Look(true));
+            }
+        }
+    }
+
+    fn file(now: f64, x: f32) -> Input {
+        Input {
+            hover: true,
+            ..cursor(now, x, true, true)
+        }
+    }
+
+    #[test]
+    fn cancelled_delivery_waits_for_the_pointer_then_returns_without_jumping() {
         let mut r = seeded();
         r.tick(idle(0.));
-        let walk = Walk::choose(idle(0.).home, idle(0.).size, &mut r.rng);
-        r.phase = Phase::Outing(5. - f64::from(walk.outward), Action::Walk(walk));
-        let p = r.tick(idle(5.)).at;
+        let mut p = idle(0.).home;
+        for n in 1..=60 {
+            p = r.tick(file(4. + f64::from(n) / 60., 1220.)).at;
+        }
         assert!(p.distance(idle(0.).home) > 80.);
         assert_eq!(r.tick(cursor(5.01, p.x - 60., false, false)).at, p);
         let stop = r.tick(idle(5.12));
@@ -755,16 +671,25 @@ mod tests {
         let home = idle(0.).home;
         r.tick(idle(0.));
         assert_eq!(r.tick(cursor(0.2, 1210., true, false)).at, home);
-        assert_eq!(r.tick(cursor(0.3, 1360., true, true)).at, home);
+        if !cfg!(target_os = "macos") {
+            // Cursor hints alone do not establish a file transfer.
+            assert_eq!(r.tick(cursor(0.25, 1210., true, true)).at, home);
+        }
+        assert_eq!(r.tick(file(0.3, 1360.)).at, home);
+        let mut seen = [false; 4];
         let mut pos = home;
         for n in 1..=35 {
-            let tick = r.tick(cursor(0.3 + n as f64 / 60., 1220., true, true));
+            let tick = r.tick(file(0.3 + n as f64 / 60., 1220.));
+            if let Frame::Trot(true, id) = tick.pose.frame {
+                seen[id] = true;
+            }
             assert!(tick.pose.expecting);
             assert!(tick.at.distance(pos) < 11.2);
             pos = tick.at;
         }
         assert!(pos.distance(pos2(1220., 550.)) < 44.);
-        let next = r.tick(cursor(1., 1220., true, true));
+        assert!(seen.into_iter().all(|v| v));
+        let next = r.tick(file(1., 1220.));
         assert_eq!(next.at, pos);
         assert!(next.next.is_infinite());
         let dropped = r.tick(Input {
@@ -774,20 +699,43 @@ mod tests {
         assert!(!dropped.pose.expecting);
         assert_eq!(dropped.at, pos);
         assert_eq!(r.home, Some(home));
-        r.tick(idle(1.51));
-        assert_eq!(r.tick(idle(2.51)).at, home);
+        let mut returning = [false; 4];
+        for n in 0..=60 {
+            let tick = r.tick(idle(1.51 + f64::from(n) / 60.));
+            assert!(tick.at.distance(pos) < 7.);
+            if let Frame::Trot(false, id) = tick.pose.frame {
+                returning[id] = true;
+            }
+            pos = tick.at;
+        }
+        assert!(returning.into_iter().all(|v| v));
+        assert_eq!(pos, home);
     }
 
     #[test]
-    fn route_stays_on_the_current_screen() {
+    fn meeting_a_file_stays_on_the_current_screen() {
         let mut rng = fastrand::Rng::with_seed(99);
         for size in [vec2(850., 600.), vec2(1440., 900.), vec2(3840., 2160.)] {
             for base in [[0., 0.], [1., 1.], [0.5, 0.6], [1., 0.]] {
                 let home = position(size, base);
                 for _ in 0..12 {
-                    let walk = Walk::choose(home, size, &mut rng);
+                    let mut r = seeded();
+                    let offset = Vec2::angled(rng.f32() * std::f32::consts::TAU) * 180.;
+                    let pos = (home + offset).clamp(Pos2::ZERO, size.to_pos2());
                     for n in 0..=60 {
-                        let at = walk.route(home, size, n as f32 / 60.);
+                        let at = r
+                            .tick(Input {
+                                home,
+                                size,
+                                pointer: Some(Sample {
+                                    pos,
+                                    down: true,
+                                    drag: true,
+                                }),
+                                hover: true,
+                                ..idle(f64::from(n) / 60.)
+                            })
+                            .at;
                         assert!(
                             at.x >= 107.99
                                 && at.y >= 121.99

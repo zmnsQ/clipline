@@ -142,7 +142,12 @@ impl Notes {
                 paper.mounted = true;
             }
             index += 1;
-            let close = ctx.show_viewport_immediate(id, window, |ctx, _| paper.render(ctx, store));
+            let close = ctx.show_viewport_immediate(id, window, |ctx, _| {
+                let close = paper.render(ctx, store);
+                #[cfg(windows)]
+                crate::graphics::present(ctx, true);
+                close
+            });
             if close {
                 hung |= store.data.find(paper.id).is_some();
                 ctx.request_repaint();

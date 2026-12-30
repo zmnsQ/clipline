@@ -247,3 +247,8 @@ pub(crate) fn forget_reference(title: &str) {
     // AppKit also tears down both event monitors when dropping the region.
     REFERENCES.with_borrow_mut(|items| items.remove(title));
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn owned_window(title: &str) -> Option<RawWindowHandle> {
+    native::owned_window(title)
+}

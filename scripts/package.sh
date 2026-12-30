@@ -13,7 +13,11 @@ trap 'rm -r "$work"' EXIT
 
 write_notices() {
   local target=$1 dest=$2 package release license folder text
-  cp LICENSE assets/*LICENSE*.txt assets/credits.txt "$dest/"
+  cp LICENSE assets/credits.txt "$dest/"
+  for text in assets/*LICENSE*.txt; do
+    [[ "$text" == assets/WEBVIEW2-LICENSE.txt ]] && continue
+    cp "$text" "$dest/"
+  done
   # Include dependency licenses, font notices and source links for this target.
   cargo tree --locked --target "$target" --edges normal --prefix none --format '{p} {l}' |
     sed 's/ (\*)$//' | LC_ALL=C sort -u |
@@ -33,6 +37,24 @@ write_notices() {
     done > "$dest/THIRD_PARTY_NOTICES.txt"
 }
 
+copy_webview_loader() {
+  # The gnullvm bindings import the loader dynamically. Use the x64 SDK
+  # loader from the locked crate, verified against Microsoft's NuGet package.
+  local target=$1 dest=$2 release dll
+  local digest=8427b1fc58ec707813e5c0a51eb5d69397bb333250a7b891be4d3b123f1e0f1c
+  release=$(cargo tree --locked --target "$target" -p webview2-com-sys --depth 0 --prefix none --format '{p}' |
+    sed -n 's/^webview2-com-sys v\([^ ]*\).*$/\1/p')
+  for dll in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"webview2-com-sys-$release"/x64/WebView2Loader.dll; do
+    if [[ -f "$dll" && $(shasum -a 256 < "$dll") == "$digest "* ]]; then
+      install -m 644 "$dll" "$dest/WebView2Loader.dll"
+      cp assets/WEBVIEW2-LICENSE.txt "$dest/"
+      return
+    fi
+  done
+  echo "Missing or unexpected WebView2Loader.dll for webview2-com-sys $release. Check the SDK hash and assets/WEBVIEW2-LICENSE.txt." >&2
+  return 1
+}
+
 archive() {
   local zipfile="Clipline-$version-$1.zip"
   (cd "$work" && zip -qry "$zipfile" "$2" && unzip -tq "$zipfile")
@@ -47,8 +69,12 @@ build_windows() {
   sed "s/@VERSION@/$version/g; s/@NUMERIC_VERSION@/${version//./,},0/g" scripts/Clipline.rc > "$work/icon.rc"
   x86_64-w64-mingw32-windres -i "$work/icon.rc" -O coff -o "$work/icon.o"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-x86_64-w64-mingw32-clang}"
+  # Match the TLS backend's build tools to the Rust target.
+  export CC_x86_64_pc_windows_gnullvm="${CC_x86_64_pc_windows_gnullvm:-x86_64-w64-mingw32-clang}"
+  export AR_x86_64_pc_windows_gnullvm="${AR_x86_64_pc_windows_gnullvm:-x86_64-w64-mingw32-ar}"
   cargo rustc --locked --release --target "$target" --bin clipline -- -C "link-arg=$work/icon.o"
   cp "$CARGO_TARGET_DIR/$target/release/clipline.exe" "$dest/Clipline.exe"
+  copy_webview_loader "$target" "$dest"
   write_notices "$target" "$dest"
   archive win32-x64 Clipline
 }
@@ -60,6 +86,10 @@ build_mac() {
   export MACOSX_DEPLOYMENT_TARGET=11.0
   if [[ $(uname -s) != Darwin ]]; then
     : "${SDKROOT:?Set SDKROOT to the macOS SDK directory}"
+    export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-clang}"
+    export CC_x86_64_apple_darwin="${CC_x86_64_apple_darwin:-clang}"
+    export AR_aarch64_apple_darwin="${AR_aarch64_apple_darwin:-llvm-ar}"
+    export AR_x86_64_apple_darwin="${AR_x86_64_apple_darwin:-llvm-ar}"
     export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld64.lld'
     export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS"
   fi

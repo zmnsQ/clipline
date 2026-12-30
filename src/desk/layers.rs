@@ -188,6 +188,8 @@ impl App {
                 .pet_window
                 .get_or_insert_with(desktop::Companion::default)
                 .update(ctx, frame, &hits, level == WindowLevel::AlwaysOnBottom);
+            #[cfg(windows)]
+            crate::graphics::present(ctx, true);
         });
     }
 }

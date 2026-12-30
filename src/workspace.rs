@@ -93,7 +93,7 @@ pub(super) struct Windows {
     search: bool,
     bounds: Option<Rect>,
     mounted: bool,
-    capture: Option<(bool, f64)>,
+    pub(super) capture: Option<(bool, f64)>,
     shot_on_desktop: bool,
     pending_export: Option<RgbaImage>,
     #[cfg(target_os = "macos")]
@@ -414,7 +414,10 @@ impl App {
             // On a window manager that activates newly created viewports,
             // keep the library's settings sheet focused through a pin change.
             let keep_settings = self.windows.mounted
-                && matches!(self.tools.dialog, Some(Dialog::Settings))
+                && matches!(
+                    self.tools.dialog,
+                    Some(Dialog::Settings | Dialog::Rendering)
+                )
                 && !self.desk.pet_window_open()
                 && self.store.data.pet_on_top != self.store.data.desktop_on_top;
             self.windows.desktop.desktop = true;

@@ -12,6 +12,8 @@ use std::{
 
 #[path = "drop_images.rs"]
 mod drops;
+#[path = "macos/screenshot.rs"]
+mod screenshot;
 pub(crate) use drops::offered as offered_drop;
 
 pub(super) fn incoming(ctx: &Context) -> Option<(bool, Vec<egui::DroppedFile>)> {
@@ -71,6 +73,7 @@ struct Tracking {
     areas: RefCell<Vec<Rect>>,
     local_grab: Cell<bool>,
     outgoing: Cell<bool>,
+    screenshot: Option<screenshot::Guard>,
     drops: drops::Target,
 }
 
@@ -109,7 +112,11 @@ impl Tracking {
         if self.local_grab.get() && NSEvent::pressedMouseButtons() & 1 == 0 {
             self.local_grab.set(false);
         }
-        let ignore = if self.outgoing.get() {
+        let selecting = self
+            .screenshot
+            .as_ref()
+            .is_some_and(|guard| guard.sync(&self.window));
+        let ignore = if selecting || self.outgoing.get() {
             true
         } else if self.local_grab.get() {
             false
@@ -154,6 +161,7 @@ impl Monitors {
             ctx: ctx.clone(),
             id: ctx.viewport_id(),
             reference,
+            screenshot: (!reference).then(|| screenshot::Guard::attach(&window)),
             view,
             window,
             areas: RefCell::default(),
@@ -245,7 +253,8 @@ impl Drop for Monitors {
             // are removed exactly once, on the thread that registered them.
             unsafe { NSEvent::removeMonitor(&token) };
         }
-        if !self.tracking.reference {
+        if let Some(guard) = &self.tracking.screenshot {
+            guard.restore(&self.tracking.window);
             self.tracking.drops.detach(&self.tracking.view);
         }
         // Only the root becomes an ordinary application window. The detached

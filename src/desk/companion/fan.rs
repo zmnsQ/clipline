@@ -9,6 +9,7 @@ pub(super) const COUNT: usize = 7;
 pub(super) const STICKY: usize = 2;
 pub(super) const BALL: usize = 4;
 const REACH: f32 = 94.;
+const OUTER: f32 = 148.;
 const RADIUS: f32 = 16.5;
 const ACCENTS: [u32; COUNT] = [
     0x438aff, 0x8180ef, 0xffbe28, 0xff7f9c, 0xff974f, 0x19ae95, 0x7793c3,
@@ -137,27 +138,37 @@ pub(super) fn caption(ui: &Ui, origin: Pos2, text: String, hits: &mut Vec<Rect>)
 #[derive(Clone, Copy)]
 pub(super) struct Fan {
     origin: Pos2,
+    reach: f32,
     pub(super) buttons: [Bubble; COUNT],
 }
 
 impl Fan {
     // Centre first, then each pair opens out from the ears. A single
     // reversible progress value also handles interrupted fade-outs.
+    #[cfg(test)]
     pub(super) fn new(origin: Pos2, progress: f32) -> Self {
+        Self::at(origin, progress, 0.)
+    }
+    pub(super) fn at(origin: Pos2, progress: f32, expanded: f32) -> Self {
+        let extent = egui::lerp(REACH..=OUTER, expanded);
         let buttons = std::array::from_fn(|i| {
             let offset = i as f32 - (COUNT - 1) as f32 * 0.5;
             let angle = (offset * 23.).to_radians();
             let delay = offset.abs() * 0.055;
             let t = ((progress - delay) / (1. - delay)).clamp(0., 1.);
             let spring = (std::f32::consts::PI * t).sin() * t;
-            let reach = REACH - 21. * (1. - ease_out(t)) + 3.5 * spring;
+            let reach = extent - (21. - 17. * expanded) * (1. - ease_out(t)) + 3.5 * spring;
             Bubble {
                 center: origin + vec2(angle.sin(), -angle.cos()) * reach,
                 radius: RADIUS * (0.66 + 0.34 * ease_out(t)) + spring,
                 alpha: smooth(t * 1.45),
             }
         });
-        Self { origin, buttons }
+        Self {
+            origin,
+            reach: extent,
+            buttons,
+        }
     }
 }
 
@@ -248,7 +259,7 @@ impl Toolbar {
     fn crossing(&self, p: Pos2) -> bool {
         self.visible.is_some_and(|fan| {
             let delta = p - fan.origin;
-            delta.y <= 6. && delta.length_sq() <= (REACH + RADIUS + 5.).powi(2)
+            delta.y <= 6. && delta.length_sq() <= (fan.reach + RADIUS + 5.).powi(2)
         })
     }
 
@@ -375,6 +386,41 @@ mod tests {
             assert!(!menu.reveal(92., false, None));
             assert!(menu.reveal(92.05, false, Some(b.center)));
             assert!(menu.leaving.is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod expanded_tests {
+    use super::*;
+    #[test]
+    fn expanded_buttons_clear_the_meters_and_screen_at_all_four_corners() {
+        let desk = Desk {
+            system_arc: true,
+            number_rows: true,
+            ..Default::default()
+        };
+        for size in [vec2(720., 450.), vec2(1920., 1080.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            for saved in [[0., 0.], [0., 1.], [1., 0.], [1., 1.]] {
+                let c = desk.allow_room(size, position(size, saved));
+                assert!(screen.contains_rect(center(c.x, c.y + 110., 224., 100.)));
+                for step in 1..=20 {
+                    let fan = Fan::at(c, step as f32 / 20., 1.);
+                    for item in fan.buttons {
+                        assert!(screen.contains_rect(item.bounds()));
+                        assert!(item.center.distance(c) - item.radius > 119.);
+                        let mut menu = Toolbar {
+                            visible: Some(fan),
+                            ..Default::default()
+                        };
+                        if item.alpha > 0.001 {
+                            assert!(menu.reveal(1., false, Some(c.lerp(item.center, 0.79))));
+                            assert!(menu.reveal(5., false, Some(item.center)));
+                        }
+                    }
+                }
+            }
         }
     }
 }

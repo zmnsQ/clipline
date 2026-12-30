@@ -94,11 +94,13 @@ pub(super) fn resolve(res: &Response, item: &Item, action: Option<Operation>) ->
             .or_else(|| pending.map(|p| p.pos))
             .filter(|p| visible.contains(*p));
         if previous.is_some_and(|p| p.distance(pos) <= tolerance) {
-            return Some(if item.kind.image() || item.kind == Kind::Sticky {
-                Operation::Pin(item.id)
-            } else {
-                Operation::Detail(item.id)
-            });
+            return Some(
+                if item.kind.image() || matches!(item.kind, Kind::Sticky | Kind::Link) {
+                    Operation::Pin(item.id)
+                } else {
+                    Operation::Detail(item.id)
+                },
+            );
         }
         Pending {
             body: res.id,
@@ -215,7 +217,10 @@ mod tests {
             assert!(frame(&ctx, 0.9, vec![]).is_none());
             let pair = [click(body), click(body)].concat();
             let result = frame(&ctx, 1., pair);
-            if matches!(item.kind, Kind::Image | Kind::Shot | Kind::Sticky) {
+            if matches!(
+                item.kind,
+                Kind::Image | Kind::Shot | Kind::Sticky | Kind::Link
+            ) {
                 assert!(matches!(result, Some(Pin(key)) if key == id));
             } else {
                 assert!(matches!(result, Some(Detail(key)) if key == id));

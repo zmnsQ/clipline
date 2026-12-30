@@ -15,6 +15,7 @@ mod incoming;
 mod layers;
 mod life;
 mod lift;
+mod metrics;
 mod perch;
 mod play;
 pub(crate) mod string;
@@ -62,6 +63,7 @@ pub(super) struct Desk {
     paper: Vec<card::Paper>,
     player: pet::Player,
     toolbar: companion::Toolbar,
+    reminder: Option<companion::reminder::Reminder>,
     pet_press: Option<(Pos2, PointerButton)>,
     hit: HitTest,
     separate: bool,
@@ -74,6 +76,12 @@ pub(super) struct Desk {
     summon: summon::Summon,
     picker: bool,
     perch_options: bool,
+    system_options: bool,
+    system_arc: bool,
+    number_rows: bool,
+    metric_preview: Option<u8>,
+    sampler: metrics::Sampler,
+    usage: metrics::Sample,
     last_scroll: f64,
     parcel: Option<Parcel>,
     incoming: incoming::Queue,
@@ -122,7 +130,20 @@ impl Desk {
 
     fn pet_center(&self, normalized: Option<[f32; 2]>) -> Pos2 {
         let size = self.area.map_or(vec2(1340., HEIGHT), |r| r.size());
-        home_position(size, normalized)
+        self.allow_room(size, home_position(size, normalized))
+    }
+    fn allow_room(&self, size: Vec2, p: Pos2) -> Pos2 {
+        if !self.system_arc && !self.number_rows {
+            return p;
+        }
+        let side = if self.system_arc { 161_f32 } else { 125. };
+        let top = if self.system_arc { 171_f32 } else { 122. };
+        let bottom = if self.number_rows { 172. } else { 126. };
+        let margin = side.min(size.x / 2.);
+        pos2(
+            p.x.clamp(margin, size.x - margin),
+            p.y.clamp(top.min(size.y - bottom), size.y - bottom),
+        )
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
@@ -130,8 +151,8 @@ impl Desk {
             if self.editing || self.grab.is_some() || self.aim || self.destination.is_some() {
                 work.height() - 1.
             } else {
-                let home = home_position(work.size(), pet);
-                (self.life.travel_bottom(home) + 142.)
+                let home = self.allow_room(work.size(), home_position(work.size(), pet));
+                (self.life.travel_bottom(home) + if self.number_rows { 172. } else { 142. })
                     .max(if self.picker { 316. } else { 0. })
                     .ceil()
                     .max(if self.visits.falling() {
@@ -173,6 +194,32 @@ impl Desk {
         editing: bool,
     ) {
         let active = data.immersive;
+        let numbers = active
+            && data.quota_numbers
+            && data
+                .pet_quotas
+                .iter()
+                .zip(data.quota_visible)
+                .any(|(on, rows)| *on && rows.contains(&true));
+        if self.number_rows != numbers {
+            self.number_rows = numbers;
+            self.check_at = 0.;
+        }
+        if !active || !self.picker || !self.system_options {
+            self.metric_preview = None;
+        }
+        let arc = active && data.sample_metrics().contains(&true);
+        if self.system_arc != arc {
+            self.system_arc = arc;
+            self.check_at = 0.;
+            if !arc {
+                self.sampler = metrics::Sampler::default();
+                self.usage = metrics::Sample::default();
+            }
+        }
+        if !active || editing {
+            self.reminder = None;
+        }
         let pet = data.pet_position;
         let raise = self
             .summon
@@ -335,7 +382,10 @@ impl App {
     }
 
     pub(super) fn desktop_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
-        self.quotas.tick(ctx, self.store.data.pet_quotas);
+        let data = &self.store.data;
+        self.desk.usage = self.desk.sampler.sample(ctx, data.sample_metrics());
+        self.quotas
+            .tick(ctx, data.pet_quotas, data.public_resets, data.quota_alerts);
         let editing = self.desk.editing;
         if !editing
             && self
@@ -502,7 +552,13 @@ impl App {
         }
         desk.tug
             .input(ui, line, &mut desk.line, available, 145., |pt| {
-                (!desk.separate && (desk.player.body.contains(pt) || desk.toolbar.contains(pt)))
+                (!desk.separate
+                    && (desk.player.body.contains(pt)
+                        || desk.toolbar.contains(pt)
+                        || desk
+                            .reminder
+                            .as_ref()
+                            .is_some_and(|r| r.bounds.contains(pt))))
                     || desk.paper.iter().any(|face| face.covers(pt))
                     || self.sweep.desktop_hit.is_some_and(|r| r.contains(pt))
             });

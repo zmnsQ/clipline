@@ -154,17 +154,33 @@ pub struct Library {
     #[serde(default)]
     pub reduce_motion: bool,
     #[serde(default)]
+    pub transparent_compat: bool,
+    #[serde(default)]
     pub pet: u8,
     #[serde(default)]
     pub pet_position: Option<[f32; 2]>,
     #[serde(default)]
     pub pet_still: bool,
-    #[serde(default = "default_perch")]
+    #[serde(default = "default_enabled")]
     pub auto_perch_play: bool,
-    #[serde(default = "default_perch")]
+    #[serde(default = "default_enabled")]
     pub auto_perch_sleep: bool,
     #[serde(default)]
     pub pet_quotas: [bool; 4],
+    #[serde(default)]
+    pub pet_metrics: [bool; 3],
+    #[serde(default = "default_metric_opacity")]
+    pub metric_opacity: u8,
+    #[serde(default)]
+    pub quota_numbers: bool,
+    #[serde(default = "show_all_periods")]
+    pub quota_visible: [[bool; 2]; 4],
+    #[serde(default = "show_all_metrics")]
+    pub metric_numbers: [bool; 4],
+    #[serde(default = "default_enabled")]
+    pub quota_alerts: bool,
+    #[serde(default)]
+    pub public_resets: bool,
     #[serde(default)]
     pub immersive: bool,
     #[serde(default)]
@@ -184,10 +200,19 @@ pub struct Library {
     pending_cleanup: Vec<sweep::Asset>,
 }
 
-fn default_perch() -> bool {
+fn default_enabled() -> bool {
     true
 }
 
+fn show_all_periods() -> [[bool; 2]; 4] {
+    [[true; 2]; 4]
+}
+fn show_all_metrics() -> [bool; 4] {
+    [true; 4]
+}
+fn default_metric_opacity() -> u8 {
+    100
+}
 fn default_rope_percent() -> u16 {
     100
 }
@@ -201,12 +226,20 @@ impl Default for Library {
             monitoring: true,
             shortcuts: Default::default(),
             reduce_motion: false,
+            transparent_compat: false,
             pet: 0,
             pet_position: None,
             pet_still: false,
             auto_perch_play: true,
             auto_perch_sleep: true,
             pet_quotas: [false; 4],
+            pet_metrics: [false; 3],
+            metric_opacity: default_metric_opacity(),
+            quota_numbers: false,
+            quota_visible: show_all_periods(),
+            metric_numbers: show_all_metrics(),
+            quota_alerts: true,
+            public_resets: false,
             immersive: false,
             desktop_on_top: false,
             pet_on_top: false,
@@ -221,6 +254,15 @@ impl Default for Library {
 }
 
 impl Library {
+    pub fn sample_metrics(&self) -> [bool; 3] {
+        let [cpu, ram, net] = self.pet_metrics;
+        [
+            cpu,
+            ram,
+            net && (self.metric_numbers[2] || self.metric_numbers[3]),
+        ]
+    }
+
     const LIMIT: usize = 200;
     pub const ROPE_MIN: u16 = 70;
     pub const ROPE_MAX: u16 = 140;
@@ -719,21 +761,54 @@ mod tests {
     fn new_pet_preferences_are_backward_compatible_and_saved_independently() {
         let temp = tempfile::tempdir().unwrap();
         let mut legacy = serde_json::to_value(Library::default()).unwrap();
-        for key in ["auto_perch_play", "auto_perch_sleep", "pet_quotas"] {
+        for key in [
+            "auto_perch_play",
+            "auto_perch_sleep",
+            "pet_quotas",
+            "quota_alerts",
+            "public_resets",
+            "pet_metrics",
+            "metric_opacity",
+            "quota_numbers",
+            "metric_numbers",
+            "quota_visible",
+            "transparent_compat",
+        ] {
             legacy.as_object_mut().unwrap().remove(key);
         }
         fs::write(temp.path().join("history.json"), legacy.to_string()).unwrap();
         let mut db = Store::open(temp.path().to_owned()).unwrap();
         assert!(db.data.auto_perch_play && db.data.auto_perch_sleep);
         assert_eq!(db.data.pet_quotas, [false; 4]);
+        assert_eq!(db.data.pet_metrics, [false; 3]);
+        assert_eq!(db.data.metric_opacity, 100);
+        assert!(!db.data.quota_numbers);
+        assert_eq!(db.data.quota_visible, [[true; 2]; 4]);
+        assert_eq!(db.data.metric_numbers, [true; 4]);
+        assert!(db.data.quota_alerts && !db.data.public_resets && !db.data.transparent_compat);
         db.change(|s| {
             s.auto_perch_play = false;
+            s.public_resets = true;
+            s.pet_metrics = [true, false, true];
+            s.metric_opacity = 57;
+            s.quota_numbers = true;
+            s.quota_visible[1][0] = false;
+            s.metric_numbers = [false, true, false, false];
+            s.quota_alerts = false;
             s.pet_quotas = [true, false, true, false]
         })
         .unwrap();
         drop(db);
         let data = Store::open(temp.path().to_owned()).unwrap().data;
         assert!(!data.auto_perch_play && data.auto_perch_sleep);
+        assert!(data.public_resets && !data.quota_alerts);
+        assert_eq!(data.pet_metrics, [true, false, true]);
+        assert!(data.quota_numbers);
+        assert_eq!(data.quota_visible[1], [false, true]);
+        assert_eq!(data.quota_visible[0], [true, true]);
+        assert_eq!(data.metric_numbers, [false, true, false, false]);
+        assert_eq!(data.sample_metrics(), [true, false, false]);
+        assert_eq!(data.metric_opacity, 57);
         assert_eq!(data.pet_quotas, [true, false, true, false]);
     }
 

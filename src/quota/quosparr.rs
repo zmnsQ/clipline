@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fs,
+    hash::{Hash, Hasher},
     io::{BufReader, Read},
     path::Path,
 };
@@ -48,7 +49,7 @@ pub(super) fn read(home: &Path, provider: Provider, now: u64) -> Option<Limits> 
     let file = match provider {
         Provider::Codex => "index.json",
         Provider::Claude => "claude-index.json",
-        Provider::Gemini => "gemini-index.json",
+        Provider::Antigravity => "gemini-index.json",
         Provider::Grok => "grok-index.json",
     };
     let index = index(home, file)?;
@@ -68,7 +69,7 @@ pub(super) fn read(home: &Path, provider: Provider, now: u64) -> Option<Limits> 
     let mut reading = match provider {
         Provider::Codex => codex(q, now),
         Provider::Claude => claude(q, now),
-        Provider::Gemini => gemini(q, now),
+        Provider::Antigravity => gemini(q, now),
         Provider::Grok => {
             let period = &q["period"];
             let label = match period["kind"].as_str() {
@@ -86,6 +87,10 @@ pub(super) fn read(home: &Path, provider: Provider, now: u64) -> Option<Limits> 
     if let Some(inner) = &mut reading.inner {
         inner.updated = reading.outer.updated;
     }
+    // Compare snapshots only within the same account. Nothing is persisted.
+    let mut source = std::hash::DefaultHasher::new();
+    id.hash(&mut source);
+    reading.source = Some(source.finish());
     reading.current(now)
 }
 
@@ -188,7 +193,7 @@ fn gemini(q: &Value, now: u64) -> Option<Limits> {
         (Some("gemini"), Some("weekly"), _) | (_, _, Some("gemini:weekly" | "gemini-weekly")) => {
             (1, "每周")
         }
-        (Some("gemini"), _, _) => (2, "Gemini"),
+        (Some("gemini"), _, _) => (2, "模型额度"),
         _ => (3, ""),
     };
     let model = |row: &Value| {
@@ -199,9 +204,9 @@ fn gemini(q: &Value, now: u64) -> Option<Limits> {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let label = if name.contains("flash") {
-            "Gemini Flash"
+            "Flash"
         } else if name.contains("pro") {
-            "Gemini Pro"
+            "Pro"
         } else {
             "模型额度"
         };
@@ -280,6 +285,11 @@ mod tests {
             (88., "5 小时", Some(NOW), Some(NOW + 18000))
         );
         assert_eq!(r.inner.unwrap().remaining, 7.);
+        let same = fixture(Provider::Codex, "index.json", doc.clone()).unwrap();
+        doc["activeAccountId"] = json!("first");
+        let other = fixture(Provider::Codex, "index.json", doc.clone()).unwrap();
+        assert_eq!(r.source, same.source);
+        assert_ne!(r.source, other.source);
         for id in [Value::Null, json!(""), json!("missing")] {
             doc["activeAccountId"] = id;
             assert!(fixture(Provider::Codex, "index.json", doc.clone()).is_none());
@@ -324,7 +334,7 @@ mod tests {
 
     #[test]
     fn gemini_prefers_standard_buckets_then_recommended_models_and_never_echoes_names() {
-        let read = |q| current(Provider::Gemini, "gemini-index.json", q);
+        let read = |q| current(Provider::Antigravity, "gemini-index.json", q);
         let r = read(json!({"buckets":[
             {"family":"claude","window":"5h","remainingFraction":0.12},
             {"family":"gemini","window":"weekly","remainingFraction":0.6},
@@ -341,7 +351,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (r.outer.remaining, r.outer.label.as_str(), r.outer.reset),
-            (40., "Gemini Pro", Some(NOW + 18000))
+            (40., "Pro", Some(NOW + 18000))
         );
         assert!(read(json!({"models":[{},{"remainingFraction":1.8}]})).is_none());
     }

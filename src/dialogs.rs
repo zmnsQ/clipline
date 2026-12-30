@@ -8,6 +8,7 @@ use egui::*;
 mod attachment;
 mod bindings;
 mod card_menu;
+mod rendering;
 pub(super) use attachment::Placement;
 pub(crate) use bindings::BindingsPanel;
 
@@ -64,6 +65,7 @@ impl App {
         };
         let tag = match &dialog {
             Dialog::Settings => "settings",
+            Dialog::Rendering => "rendering",
             Dialog::Shortcuts(_) => "shortcuts",
             Dialog::Write { .. } => "write",
             Dialog::Remove(_) => "delete",
@@ -239,7 +241,7 @@ impl App {
         };
         let h = match dialog {
             Dialog::Remove(_) => 164.,
-            Dialog::Settings | Dialog::Shortcuts(_) => 516.,
+            Dialog::Settings | Dialog::Rendering | Dialog::Shortcuts(_) => 516.,
             Dialog::Write { .. } => 366.,
             Dialog::Detail(_) if img => (ctx.screen_rect().height() - 140.).min(704.),
             Dialog::Detail(_) | Dialog::CardMenu(_) => 358.,
@@ -253,6 +255,7 @@ impl App {
         let heading = match &*dialog {
             Dialog::CardMenu(id) => return self.card_menu(ui, r, *id),
             Dialog::Settings => "设置",
+            Dialog::Rendering => "渲染信息",
             Dialog::Shortcuts(_) => "快捷键",
             Dialog::Write { edit, .. } => {
                 if edit.is_some() {
@@ -295,7 +298,7 @@ impl App {
         };
         let (glyph, tint) = match &*dialog {
             Dialog::Settings => ("settings-2", BLUE),
-            Dialog::Shortcuts(_) => ("chevron-left", BLUE),
+            Dialog::Rendering | Dialog::Shortcuts(_) => ("chevron-left", BLUE),
             Dialog::Write { .. } => ("square-pen", BLUE),
             Dialog::Remove(_) => ("trash-2", RED),
             Dialog::Detail(id) | Dialog::CardMenu(id) => self
@@ -322,6 +325,13 @@ impl App {
         }
         match dialog {
             Dialog::Settings => self.settings(ui, r),
+            Dialog::Rendering => {
+                if area(ui, "back-to-settings", badge, "返回设置").clicked() {
+                    self.tools.dialog = Some(Dialog::Settings);
+                } else {
+                    self.rendering_settings(ui, r);
+                }
+            }
             Dialog::Shortcuts(panel) => {
                 if area(ui, "back-to-settings", badge, "返回设置").clicked() {
                     self.platform.recording(false);
@@ -873,17 +883,17 @@ impl App {
                 208.,
                 "mouse-pointer-click",
                 "减少动态效果",
-                "关闭桌宠自由活动、悬停和切换动画",
+                "关闭桌宠互动动画、悬停和切换动画",
                 self.store.data.reduce_motion,
             ),
             (
                 272.,
                 "mouse-pointer-2",
-                "桌宠自由活动",
+                "桌宠互动动画",
                 if self.store.data.reduce_motion {
                     "已暂停 · 关闭减少动态效果后生效"
                 } else {
-                    "散步、打盹，靠近时抬头，迎接拖入的文件"
+                    "原地伸懒腰、打盹，迎接拖入的文件"
                 },
                 !self.store.data.pet_still,
             ),
@@ -961,7 +971,16 @@ impl App {
             SUB,
         );
 
-        if items.iter().any(|item| item.sample)
+        let samples = items.iter().any(|item| item.sample);
+        let status_x = if samples { x + 140. } else { x };
+        if rendering::link(
+            ui,
+            rect(status_x, r.bottom() - 39., 140., 39.),
+            self.graphics.acceleration,
+        ) {
+            self.tools.dialog = Some(Dialog::Rendering);
+        }
+        if samples
             && button(
                 ui,
                 rect(x, r.bottom() - 39., 128., 39.),

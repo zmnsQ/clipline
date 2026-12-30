@@ -135,6 +135,8 @@ pub(in crate::desk::companion) enum Badge {
     PetPin,
     LinePin,
     Quota,
+    Metrics,
+    Tools,
     Close,
     Back,
     Next,
@@ -150,6 +152,8 @@ impl Badge {
             Self::Sleep => 0xebe5ff,
             Self::PetPin => 0xdcecff,
             Self::Quota => 0xe8e6ff,
+            Self::Metrics => 0xdbeeff,
+            Self::Tools => 0xffe8d6,
             _ => 0xe6edf6,
         });
         let bg = mix(bg, WHITE, 0.5 * hot);
@@ -206,6 +210,44 @@ impl Badge {
                     p.rect_filled(r, 2, rgb(color));
                 }
                 p.circle_filled(pin + vec2(-2.9, -6.1) * s, 1.2 * s, white(186));
+            }
+            Self::Tools => {
+                let handle = Rect::from_center_size(at(0., -6.8 - hot * 1.5), vec2(9., 5.) * s);
+                p.rect_stroke(
+                    handle,
+                    2,
+                    Stroke::new(2.6 * s, rgb(0xa64d33)),
+                    StrokeKind::Middle,
+                );
+                p.rect_filled(
+                    Rect::from_center_size(at(0., 2.), vec2(21., 13.5) * s),
+                    3,
+                    rgb(0xe16a3a),
+                );
+                p.rect_filled(
+                    Rect::from_center_size(at(0., -2.5 - hot), vec2(22., 8.5) * s),
+                    2,
+                    rgb(0xff9852),
+                );
+                for x in [-5.5, 5.5] {
+                    p.rect_filled(
+                        Rect::from_center_size(at(x, 1.), vec2(3., 5.) * s),
+                        1,
+                        WHITE,
+                    );
+                }
+            }
+            Self::Metrics => {
+                let ripple = vec![
+                    at(-10., 1.),
+                    at(-6., 1.),
+                    at(-3., -7. - hot * 2.),
+                    at(2., 7.),
+                    at(5., -2.),
+                    at(7., 1.),
+                    at(10., 1.),
+                ];
+                p.add(Shape::line(ripple, Stroke::new(2.6 * s, rgb(0x3477eb))));
             }
             Self::Quota => {
                 let start = -std::f32::consts::FRAC_PI_2 + 0.35 * hot;
