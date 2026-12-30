@@ -1,12 +1,16 @@
 pub(crate) mod drops;
+mod sticky;
+mod sweep;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use sticky::{StickyData, Task};
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -22,6 +26,7 @@ pub enum Kind {
     Image,
     Shot,
     File,
+    Sticky,
 }
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -31,6 +36,7 @@ impl Kind {
             Self::Image => "图片",
             Self::Shot => "截图",
             Self::File => "文件",
+            Self::Sticky => "便利贴",
         }
     }
     pub fn image(self) -> bool {
@@ -85,6 +91,10 @@ pub struct Item {
     pub color: u8,
 }
 impl Item {
+    fn counts_toward_limit(&self) -> bool {
+        !self.star && !self.sample && self.kind != Kind::Sticky
+    }
+
     pub fn title(&self) -> &str {
         if !self.name.is_empty() {
             &self.name
@@ -136,6 +146,8 @@ impl Item {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Library {
     pub items: Vec<Item>,
+    #[serde(default)]
+    pub stickies: BTreeMap<u64, StickyData>,
     pub monitoring: bool,
     #[serde(default)]
     pub shortcuts: crate::shortcuts::Shortcuts,
@@ -147,6 +159,12 @@ pub struct Library {
     pub pet_position: Option<[f32; 2]>,
     #[serde(default)]
     pub pet_still: bool,
+    #[serde(default = "default_perch")]
+    pub auto_perch_play: bool,
+    #[serde(default = "default_perch")]
+    pub auto_perch_sleep: bool,
+    #[serde(default)]
+    pub pet_quotas: [bool; 4],
     #[serde(default)]
     pub immersive: bool,
     #[serde(default)]
@@ -159,6 +177,15 @@ pub struct Library {
     pub on_top: bool,
     pub sort: u8,
     next_id: u64,
+    // Hidden records still own their original IDs until the undo window ends.
+    #[serde(skip)]
+    swept_ids: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_cleanup: Vec<sweep::Asset>,
+}
+
+fn default_perch() -> bool {
+    true
 }
 
 fn default_rope_percent() -> u16 {
@@ -167,61 +194,9 @@ fn default_rope_percent() -> u16 {
 
 impl Default for Library {
     fn default() -> Self {
-        use Kind::*;
-        let samples = [
-            (Shot, 2, "山间湖泊", "", 0, true),
-            (
-                Text,
-                9,
-                "",
-                "周末出游计划\n☑ 预订周六的车票\n☐ 带上相机和充电宝\n☐ 准备野餐和水果",
-                1,
-                false,
-            ),
-            (
-                Link,
-                18,
-                "Figma – Collaborative Design",
-                "https://www.figma.com/",
-                0,
-                false,
-            ),
-            (Image, 32, "午后的小猫", "", 0, false),
-            (
-                Text,
-                45,
-                "",
-                "fn main() {\n    let city = \"Kyoto\";\n    println!(\"{city}\");\n}",
-                3,
-                false,
-            ),
-            (Image, 60, "落日海岸", "", 0, false),
-            (
-                Text,
-                120,
-                "",
-                "山水一程，三生有幸。\n日子滚烫，人间可爱。",
-                2,
-                true,
-            ),
-            (Shot, 180, "访问量趋势", "", 0, false),
-        ];
-        let items = samples
-            .into_iter()
-            .enumerate()
-            .map(|(i, (kind, minutes, name, text, color, star))| Item {
-                id: i as u64 + 1,
-                kind,
-                created: now() - minutes * 60,
-                name: name.into(),
-                text: text.into(),
-                color,
-                star,
-                sample: true,
-            })
-            .collect();
         Self {
-            items,
+            items: Vec::new(),
+            stickies: BTreeMap::new(),
             list: false,
             monitoring: true,
             shortcuts: Default::default(),
@@ -229,18 +204,24 @@ impl Default for Library {
             pet: 0,
             pet_position: None,
             pet_still: false,
+            auto_perch_play: true,
+            auto_perch_sleep: true,
+            pet_quotas: [false; 4],
             immersive: false,
             desktop_on_top: false,
             pet_on_top: false,
             rope_percent: default_rope_percent(),
             on_top: false,
             sort: 0,
-            next_id: 9,
+            next_id: 1,
+            swept_ids: BTreeSet::new(),
+            pending_cleanup: Vec::new(),
         }
     }
 }
 
 impl Library {
+    const LIMIT: usize = 200;
     pub const ROPE_MIN: u16 = 70;
     pub const ROPE_MAX: u16 = 140;
 
@@ -254,9 +235,23 @@ impl Library {
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Item> {
         self.items.iter_mut().find(|i| i.id == id)
     }
+    // A stale counter in an imported index must not replace an existing
+    // note or reuse a live attachment's ID. Zero is reserved for failure.
+    fn available_id(&self, start: u64) -> u64 {
+        let mut id = start.max(1);
+        while self.find(id).is_some()
+            || self.stickies.contains_key(&id)
+            || self.stickies.values().any(|s| s.images.contains(&id))
+            || self.swept_ids.contains(&id)
+            || self.pending_cleanup.iter().any(|asset| asset.owns(id))
+        {
+            id = id.wrapping_add(1).max(1);
+        }
+        id
+    }
     pub fn push(&mut self, kind: Kind, name: String, text: String, color: u8) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.available_id(self.next_id);
+        self.next_id = id.wrapping_add(1).max(1);
         self.items.insert(
             0,
             Item {
@@ -313,19 +308,25 @@ impl Library {
     }
     fn prune(&mut self) {
         let mut count = 0;
+        let mut stickies = BTreeMap::new();
         self.items.retain(|i| {
-            if i.star || i.sample {
+            if i.kind == Kind::Sticky {
+                stickies.insert(i.id, self.stickies.remove(&i.id).unwrap_or_default());
+            }
+            if !i.counts_toward_limit() {
                 return true;
             }
             count += 1;
-            count <= 200
-        })
+            count <= Self::LIMIT
+        });
+        self.stickies = stickies;
     }
 }
 
 pub struct Store {
     root: PathBuf,
     pub data: Library,
+    sweep: sweep::Sweep,
     // Keep the lock for the entire session, including while minimized.
     _lock: fs::File,
 }
@@ -345,14 +346,16 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Library::default(),
             Err(e) => return Err(e),
         };
-        let store = Self {
+        let mut store = Self {
             root,
             data,
+            sweep: sweep::Sweep::default(),
             _lock: lock,
         };
         if !index.exists() {
             store.write_index(&store.data)?;
         }
+        store.recover_sweep();
         Ok(store)
     }
     fn write_index(&self, data: &Library) -> io::Result<()> {
@@ -372,8 +375,9 @@ impl Store {
     }
     fn commit(&mut self, mut next: Library) -> io::Result<()> {
         next.prune();
-        self.write_index(&next)?;
+        self.write_with_sweep(&mut next)?;
         let prev = std::mem::replace(&mut self.data, next);
+        self.clean_sticky_images(&prev)?;
         for i in prev
             .items
             .iter()
@@ -456,7 +460,7 @@ impl Store {
         ]
     }
     pub fn add_image(&mut self, img: &RgbaImage, kind: Kind, name: String) -> io::Result<u64> {
-        let id = self.data.next_id;
+        let id = self.data.available_id(self.data.next_id);
         let [orig, thumb] = self.paths(id);
         let result = (|| {
             save_png(img, &orig)?;
@@ -472,11 +476,18 @@ impl Store {
         result.map(|()| id)
     }
     pub fn image(&self, id: u64, thumb: bool) -> image::ImageResult<RgbaImage> {
-        let bytes: &[u8] = match id {
-            1 => include_bytes!("../assets/samples/alps.jpg"),
-            4 => include_bytes!("../assets/samples/cat.jpg"),
-            6 => include_bytes!("../assets/samples/coast.jpg"),
-            8 => include_bytes!("../assets/samples/chart.png"),
+        // Original installations used IDs 1, 4, 6 and 8 for bundled
+        // images. New libraries assign those IDs to the user's own files.
+        let legacy = self
+            .data
+            .find(id)
+            .or_else(|| self.swept_item(id))
+            .filter(|item| item.sample);
+        let bytes: &[u8] = match legacy.map(|item| item.id) {
+            Some(1) => include_bytes!("../assets/samples/alps.jpg"),
+            Some(4) => include_bytes!("../assets/samples/cat.jpg"),
+            Some(6) => include_bytes!("../assets/samples/coast.jpg"),
+            Some(8) => include_bytes!("../assets/samples/chart.png"),
             _ => return image::open(&self.paths(id)[usize::from(thumb)]).map(|i| i.into_rgba8()),
         };
         let img = image::load_from_memory(bytes)?;
@@ -539,6 +550,50 @@ fn write_png(img: &RgbaImage, file: &mut impl Write) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn new_library_starts_empty_and_early_images_always_use_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().to_owned()).unwrap();
+        assert!(db.data.items.is_empty());
+        assert!(db.image(1, false).is_err());
+        for id in 1..=8 {
+            let image = RgbaImage::new(15 + id, 12);
+            assert_eq!(
+                db.add_image(&image, Kind::Image, "local".into()).unwrap(),
+                u64::from(id)
+            );
+        }
+        drop(db);
+        let db = Store::open(dir.path().to_owned()).unwrap();
+        assert_eq!(db.data.items.len(), 8);
+        for item in &db.data.items {
+            assert!(!item.sample);
+            assert_eq!(
+                db.image(item.id, false).unwrap().dimensions(),
+                (15 + item.id as u32, 12)
+            );
+        }
+    }
+
+    #[test]
+    fn upgrading_preserves_existing_samples_user_content_and_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().to_owned()).unwrap();
+        db.change(|s| {
+            s.push(Kind::Shot, "legacy".into(), String::new(), 0);
+            s.items[0].sample = true;
+            s.pet_position = Some([0.61, 0.15]);
+            s.add_text("keep".into(), 0);
+        })
+        .unwrap();
+        drop(db);
+        let db = Store::open(dir.path().to_owned()).unwrap();
+        assert_eq!(db.data.pet_position, Some([0.61, 0.15]));
+        assert_eq!(db.data.items[0].text, "keep");
+        assert!(db.data.items[1].sample);
+        assert!(db.image(1, true).is_ok());
+    }
+
+    #[test]
     fn export_is_full_size_and_cancel_only_removes_our_copy() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::open(root.path().join("data")).unwrap();
@@ -583,9 +638,9 @@ mod tests {
         }
         data.add_text("line 10".into(), 1);
         data.prune();
-        assert_eq!(data.items.len(), 209);
+        assert_eq!(data.items.len(), 201);
         assert_eq!(data.items[0].text, "line 10");
-        assert!(data.items.last().unwrap().sample);
+        assert!(data.items.iter().all(|i| !i.sample));
         assert!(data.items.iter().any(|i| i.text == "hello" && i.star))
     }
     #[test]
@@ -661,6 +716,28 @@ mod tests {
         assert_eq!(db.image(id, false).unwrap().dimensions(), (100, 2000));
     }
     #[test]
+    fn new_pet_preferences_are_backward_compatible_and_saved_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut legacy = serde_json::to_value(Library::default()).unwrap();
+        for key in ["auto_perch_play", "auto_perch_sleep", "pet_quotas"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(temp.path().join("history.json"), legacy.to_string()).unwrap();
+        let mut db = Store::open(temp.path().to_owned()).unwrap();
+        assert!(db.data.auto_perch_play && db.data.auto_perch_sleep);
+        assert_eq!(db.data.pet_quotas, [false; 4]);
+        db.change(|s| {
+            s.auto_perch_play = false;
+            s.pet_quotas = [true, false, true, false]
+        })
+        .unwrap();
+        drop(db);
+        let data = Store::open(temp.path().to_owned()).unwrap().data;
+        assert!(!data.auto_perch_play && data.auto_perch_sleep);
+        assert_eq!(data.pet_quotas, [true, false, true, false]);
+    }
+
+    #[test]
     fn motion_setting_is_backward_compatible() {
         let mut old = serde_json::to_value(Library::default()).unwrap();
         old.as_object_mut().unwrap().remove("reduce_motion");
@@ -681,7 +758,7 @@ mod tests {
         drop(db);
         let db = Store::open(root).unwrap();
         assert!(db.data.reduce_motion);
-        assert_eq!(db.data.items.len(), 8);
+        assert!(db.data.items.is_empty());
     }
     #[test]
     fn rope_scale_defaults_for_legacy_data_and_survives_reopening() {

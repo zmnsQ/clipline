@@ -150,7 +150,7 @@ impl Quick {
             ("copy", "复制到剪贴板", Finish::Copy),
             ("pin", "挂到绳子并贴到屏幕", Finish::Pin),
             ("x", "取消截图 (Esc)", Finish::Cancel),
-            ("check", "挂到晾衣绳 (Enter)", Finish::Save),
+            ("check", "挂到晾衣绳并复制 (Enter)", Finish::Save),
         ]
         .into_iter()
         .enumerate()

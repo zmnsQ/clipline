@@ -35,6 +35,22 @@ impl Summon {
 }
 
 impl App {
+    pub(crate) fn toggle_line_pin(&mut self, ctx: &Context) {
+        if self.change(|s| s.desktop_on_top = !s.desktop_on_top) {
+            self.desk.summon = Summon::Idle;
+            if self.store.data.desktop_on_top {
+                self.desk.folded = false;
+            }
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
+    pub(crate) fn toggle_pet_pin(&mut self, ctx: &Context) {
+        if self.change(|s| s.pet_on_top = !s.pet_on_top) {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
     pub(crate) fn summon_line(&mut self, ctx: &Context) {
         if self.selection.is_some() || self.editing_desktop() {
             return;
@@ -66,42 +82,30 @@ impl Desk {
     }
 }
 
-pub(super) fn button(ui: &Ui, r: Rect, active: bool, hint: &str) -> bool {
-    let res = area(ui, "summon-line", r, hint);
-    let ctx = ui.ctx();
-    let hot = motion::hover(ctx, res.id.with("hot"), res.hovered() || active);
-    let pressed = motion::fade(
-        ctx,
-        res.id.with("down"),
-        res.is_pointer_button_down_on(),
-        0.08,
-    );
-    let p = ui.painter();
-    let c = r.center() + vec2(0., pressed - hot * 0.6);
-    p.rect_filled(r.shrink(pressed), 10, FAINT.gamma_multiply(hot));
-    let ink = motion::mix(SUB, BLUE, hot);
-    // Two little clipped notes, echoing the line above the desktop.
+pub(super) fn glyph(p: &Painter, c: Pos2, scale: f32, lift: f32) {
+    let at = |x, y| c + vec2(x, y) * scale;
     let rope = (-5..=5)
         .map(|i| {
             let t = i as f32 / 5.;
-            c + vec2(9. * t, -3. + (1. + pressed) * (1. - t * t) * 1.6)
+            at(9.75 * t, -5. + (1. - t * t) * (2. - lift))
         })
         .collect();
-    p.add(Shape::line(rope, Stroke::new(1.55_f32, ink)));
-    for side in [-1., 1.] {
-        let peg = c + vec2(4.35 * side, -1.8 + pressed);
-        p.rect_stroke(
-            Rect::from_center_size(peg + vec2(0., 4.1), vec2(6., 7.)),
-            1,
-            Stroke::new(1.45_f32, ink),
-            StrokeKind::Middle,
-        );
+    p.add(Shape::line(rope, Stroke::new(1.65 * scale, rgb(0x607d84))));
+    for (side, color) in [(-1., rgb(0x28b9a3)), (1., rgb(0xffac56))] {
+        let x = side * 4.45;
+        let y = -3.5 - lift * 0.8;
+        let note = Rect::from_center_size(at(x, y + 5.8), vec2(7.5, 9.7) * scale);
+        p.rect_filled(note, 1, color);
         p.line_segment(
-            [peg - vec2(0., 3.1), peg + vec2(0., 1.6)],
-            Stroke::new(1.9_f32, ink),
+            [at(x - 1.5, y + 7.65), at(x + 1.5, y + 7.65)],
+            Stroke::new(1.2 * scale, white(204)),
+        );
+        p.rect_filled(
+            Rect::from_center_size(at(x, y), vec2(2.2, 5.6) * scale),
+            1,
+            rgb(0x946649),
         );
     }
-    res.clicked()
 }
 
 #[cfg(test)]

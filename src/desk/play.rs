@@ -1,6 +1,6 @@
 //! Short, event-driven play sequences. No background animation timer.
 use super::*;
-use crate::motion::{hover, mix, smooth};
+use crate::motion::{mix, smooth};
 
 pub const DURATION: f32 = 2.25;
 
@@ -133,26 +133,6 @@ pub(super) fn paw(p: &Painter, c: Pos2, scale: f32, color: Color32) {
         p.circle_filled(c + vec2(x, 4.6) * scale, 3.46 * scale, color);
     }
     p.circle_filled(c + vec2(0., 2.) * scale, 4. * scale, color);
-}
-
-pub fn control(ui: &Ui, r: Rect, is_ball: bool, active: bool) -> Response {
-    let res = if is_ball {
-        ui.interact(r, ui.id().with("toy"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::Grab)
-            .on_hover_text("点击抛球，或拖到想让它去的地方")
-    } else {
-        area(ui, "switch-pet", r, "更换伙伴 · 右键桌宠")
-    };
-    let p = ui.painter();
-    let t = hover(ui.ctx(), res.id.with("hot"), active || res.hovered());
-    p.rect_filled(r, 10, FAINT.gamma_multiply(t));
-    let c = r.center();
-    if is_ball {
-        toy(p, c, 9.3 + t * 0.7, 0.53 + t * 0.71);
-    } else {
-        paw(p, c, 1., mix(SUB, BLUE, t));
-    }
-    res
 }
 
 #[cfg(test)]

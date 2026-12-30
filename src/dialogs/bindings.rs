@@ -17,6 +17,20 @@ enum Edit {
     Reset,
 }
 
+const SECTIONS: [(bool, &str, &str, f32); 2] = [
+    (true, "全局快捷键", "使用其他应用时也能触发", 76.),
+    (false, "应用内快捷键", "晾剪窗口获得焦点时生效", 299.),
+];
+
+fn row_bounds(panel: Rect, heading_y: f32, index: usize) -> Rect {
+    center(
+        panel.center().x,
+        heading_y + 40. + 45. * index as f32,
+        panel.width(),
+        43.,
+    )
+}
+
 impl BindingsPanel {
     pub fn recording(&self) -> bool {
         self.listening.is_some()
@@ -127,10 +141,7 @@ impl App {
         p.hline(x..=r.right(), y + 51., Stroke::new(1_f32, EDGE));
         let keys = self.store.data.shortcuts;
         let mut unavailable = false;
-        for (global, heading, subtitle, offset) in [
-            (true, "全局快捷键", "使用其他应用时也能触发", 78.),
-            (false, "应用内快捷键", "晾剪窗口获得焦点时生效", 279.),
-        ] {
+        for (global, heading, subtitle, offset) in SECTIONS {
             let top = y + offset;
             let size = p.text(
                 pos2(x + 2., top),
@@ -148,7 +159,7 @@ impl App {
                 let failed =
                     global && keys[action].is_some() && !self.platform.shortcut_active(action);
                 unavailable |= failed;
-                let row = center(r.center().x, top + 43. + 52. * i as f32, r.width(), 48.);
+                let row = row_bounds(r, top, i);
                 if let Some(cmd) = binding_row(
                     ui,
                     row,
@@ -223,7 +234,7 @@ fn binding_row(
     );
     let hot = hover(ctx, btn.id.with("hover"), btn.hovered() || btn.has_focus());
     let active = fade(ctx, btn.id.with("active"), listening, 0.14);
-    let field = center(r.right() - 190., y, 222., 39.);
+    let field = center(r.right() - 190., y, 222., 37.);
     p.rect_filled(field, 11, mix(rgb(0xf5f8fc), FAINT, hot.max(active)));
     let stroke = if failed && !listening {
         RED
@@ -240,6 +251,7 @@ fn binding_row(
         Action::Show => "panels-top-left",
         Action::Capture => "scan",
         Action::Summon => "panel-top",
+        Action::Sticky => "notebook-pen",
         Action::Desktop => "house",
         Action::Search => "search",
         Action::New => "square-pen",
@@ -396,6 +408,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_seven_bindings_fit_between_headers_and_feedback_in_the_original_sheet() {
+        let panel = rect(30., 20., 510., 516.);
+        let mut bottom = panel.top() + 51.;
+        let mut rows = Vec::new();
+        for (global, _, _, offset) in SECTIONS {
+            let heading = panel.top() + offset;
+            assert!(heading - 12. > bottom);
+            bottom = heading + 12.;
+            for (i, action) in Action::ALL
+                .into_iter()
+                .filter(|a| a.global() == global)
+                .enumerate()
+            {
+                let row = row_bounds(panel, heading, i);
+                assert!(row.top() > bottom && row.height() >= 37.);
+                bottom = row.bottom();
+                rows.push(action);
+            }
+        }
+        assert!(bottom < panel.bottom() - 54.);
+        assert_eq!(rows, Action::ALL);
+        assert_eq!(rows[3], Action::Sticky);
+    }
+
+    #[test]
     fn shortcuts_have_distinct_record_clear_and_reset_targets() {
         let ctx = Context::default();
         let mut keys = Shortcuts::default();
@@ -417,7 +454,7 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     result = binding_row(
                         ui,
-                        center(265., 50., 510., 48.),
+                        center(265., 50., 510., 43.),
                         keys,
                         Action::New,
                         listening,

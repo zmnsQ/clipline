@@ -9,6 +9,8 @@ use crate::{
 use egui::*;
 mod carry;
 mod companion;
+pub(crate) use companion::rounded_hits;
+mod idle;
 mod incoming;
 mod layers;
 mod life;
@@ -51,6 +53,8 @@ pub(super) struct Desk {
     realign_at: Option<f64>,
     pub(super) editing: bool,
     layout_until: f64,
+    watch: platform::approach::Watch,
+    idle: idle::Idle,
     life: life::Life,
     visits: perch::Visits,
     line: string::Line,
@@ -69,6 +73,7 @@ pub(super) struct Desk {
     folded: bool,
     summon: summon::Summon,
     picker: bool,
+    perch_options: bool,
     last_scroll: f64,
     parcel: Option<Parcel>,
     incoming: incoming::Queue,
@@ -104,7 +109,12 @@ impl Desk {
         }
     }
 
+    pub(super) fn start_sweep(&mut self, now: f64) {
+        self.stage.sweep(now, 0.);
+    }
+
     pub(super) fn reveal_latest(&mut self) {
+        self.idle.wake();
         self.page = 0;
         self.folded = false;
         self.picker = false;
@@ -112,7 +122,7 @@ impl Desk {
 
     fn pet_center(&self, normalized: Option<[f32; 2]>) -> Pos2 {
         let size = self.area.map_or(vec2(1340., HEIGHT), |r| r.size());
-        position(size, normalized.unwrap_or([1., 0.]))
+        home_position(size, normalized)
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
@@ -120,8 +130,9 @@ impl Desk {
             if self.editing || self.grab.is_some() || self.aim || self.destination.is_some() {
                 work.height() - 1.
             } else {
-                let home = position(work.size(), pet.unwrap_or([1., 0.]));
+                let home = home_position(work.size(), pet);
                 (self.life.travel_bottom(home) + 142.)
+                    .max(if self.picker { 316. } else { 0. })
                     .ceil()
                     .max(if self.visits.falling() {
                         perch::floor(work.height(), home.y) + 148.
@@ -172,7 +183,11 @@ impl Desk {
             self.check_at = 0.;
             self.unmount_pet();
         }
+        if active && self.picker && self.pet_height < 316. {
+            self.check_at = 0.;
+        }
         if active && self.line.scale() != data.rope_scale() {
+            self.idle.wake();
             self.line.set_scale(data.rope_scale());
             self.check_at = 0.;
             self.paper.clear();
@@ -229,6 +244,8 @@ impl Desk {
             self.picker = false;
             self.parcel = None;
             self.area = None;
+            self.watch = Default::default();
+            self.idle = Default::default();
             self.life = life::Life::default();
             self.visits = perch::Visits::default();
             self.line = string::Line::default();
@@ -291,6 +308,7 @@ impl Desk {
             self.level = Some(level);
         }
         if raise {
+            self.idle.wake();
             // Lowering the bottom-window guard above must precede activation.
             ctx.send_viewport_cmd(View::Focus);
             ctx.request_repaint();
@@ -317,6 +335,7 @@ impl App {
     }
 
     pub(super) fn desktop_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        self.quotas.tick(ctx, self.store.data.pet_quotas);
         let editing = self.desk.editing;
         if !editing
             && self
@@ -340,13 +359,21 @@ impl App {
             .inner;
         if editing {
             self.tools.bounds = None;
+            let panel_scale = if self.tools.card.is_some() && self.tools.editor.is_none() {
+                self.card_panel_scale()
+            } else {
+                1.
+            };
             // Wait for the native strip to grow before placing the sheet.
             if ctx.screen_rect().height() + 2. < self.desk.surface_height
                 && self.clock < self.desk.layout_until
             {
                 ctx.request_repaint_after(Duration::from_millis(24));
             } else if self.tools.editor.is_some() {
-                self.tools.bounds = Some(self.tools.annotation_bounds(ctx.screen_rect()));
+                self.tools.bounds = Some(
+                    self.tools
+                        .annotation_bounds(ctx.screen_rect(), self.card_panel_scale()),
+                );
                 self.annotate(ctx);
             } else {
                 self.dialogs(ctx);
@@ -356,9 +383,9 @@ impl App {
             }
             if let Some(bounds) = self.tools.bounds {
                 if desktop::clips_drawing() {
-                    hits.push(bounds.expand(23.));
+                    hits.push(bounds.expand(23. * panel_scale));
                 } else {
-                    companion::rounded_hits(&mut hits, bounds, 18., ctx.pixels_per_point());
+                    rounded_hits(&mut hits, bounds, 18. * panel_scale, ctx.pixels_per_point());
                 }
             }
         }
@@ -397,7 +424,13 @@ impl App {
             .unwrap_or(f32::INFINITY);
         let scale = self.desk.line.scale();
         let layout = Layout::scaled(w, scale);
-        let total = self.store.data.items.len();
+        let total = self
+            .store
+            .data
+            .items
+            .iter()
+            .filter(|item| !self.stickies.is_open(item.id))
+            .count();
         let pages = total.div_ceil(layout.count).max(1);
         if !self.desk.editing
             && !self.desk.picker
@@ -434,6 +467,7 @@ impl App {
             .filter(|_| animate && age < THROW - 0.04);
         let ids: Vec<_> = items
             .iter()
+            .filter(|item| !self.stickies.is_open(item.id))
             .filter(|item| waiting.is_none_or(|parcel| !parcel.ids.contains(&item.id)))
             .skip(self.desk.page * layout.count)
             .take(layout.count)
@@ -446,6 +480,10 @@ impl App {
             .collect();
 
         let entering = waiting.is_some();
+        let content = items
+            .iter()
+            .find(|item| !self.stickies.is_open(item.id))
+            .map(|item| (item.id, item.created));
         let lift = -fold * 265. * scale;
         let line = self.desk.line.rect(w).translate(vec2(0., lift));
         let desk = &mut self.desk;
@@ -466,12 +504,15 @@ impl App {
             .input(ui, line, &mut desk.line, available, 145., |pt| {
                 (!desk.separate && (desk.player.body.contains(pt) || desk.toolbar.contains(pt)))
                     || desk.paper.iter().any(|face| face.covers(pt))
+                    || self.sweep.desktop_hit.is_some_and(|r| r.contains(pt))
             });
         desk.paper.clear();
         if available && !desk.separate && !desk.tug.held() {
             desk.catch(&ctx, self.clock);
         }
         let pet_pos = self.rope_pet(&ctx, frame, pet_pos, hovering, &slots, w);
+        let pinned = self.store.data.desktop_on_top && !self.desk.folded;
+        let rail_opacity = (1. - fold) * self.desk.idle.opacity(&ctx, pinned);
         if fold < 1. {
             let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
             let over_pet = !self.desk.separate
@@ -486,7 +527,7 @@ impl App {
             {
                 rail.disable();
             }
-            rail.set_opacity(1. - fold);
+            rail.set_opacity(rail_opacity);
             self.desk
                 .line
                 .paint(rail.painter(), &self.art.rope, line, &mut hits);
@@ -508,7 +549,12 @@ impl App {
                 let SlotKey::Card(id, _) = v.slot.key else {
                     continue;
                 };
-                let Some(item) = self.store.data.find(id) else {
+                let Some(item) = self
+                    .store
+                    .data
+                    .find(id)
+                    .or_else(|| self.store.swept_item(id))
+                else {
                     continue;
                 };
                 let mut pose = v.pose;
@@ -544,7 +590,16 @@ impl App {
                 if v.leaving || opacity < 0.3 {
                     tile.disable();
                 }
-                tile.set_opacity(opacity * (1. - fold));
+                // The opaque paper, backing, shadow and photo all overlap.
+                // Account for those layers when dimming a pinned line so the
+                // photograph stays as see-through as the surrounding cards.
+                let layers = if item.kind.image() { 2.45 } else { 1.05 };
+                let alpha = if pinned {
+                    rail_opacity / (1. + layers * (1. - rail_opacity))
+                } else {
+                    rail_opacity
+                };
+                tile.set_opacity(opacity * alpha);
                 // Include the bottom corners of the rotated paper, also on
                 // Windows where the input region doubles as a clipping mask.
                 let swing = -pose.angle.sin() * r.height();
@@ -565,11 +620,17 @@ impl App {
                 }
                 let t = Tile {
                     entry: item,
+                    sticky: self
+                        .store
+                        .data
+                        .stickies
+                        .get(&id)
+                        .or_else(|| self.store.swept_sticky(id)),
                     photo: self.thumbs.get(&id),
                     art: &self.art,
                     r: local,
                     pose,
-                    selected: false,
+                    selected: !v.leaving && self.tools.selected == Some(id),
                     pull: self.outgoing.pull(id),
                     copied_at: self
                         .copied
@@ -591,25 +652,12 @@ impl App {
                 }
             }
             if self.thumbs.len() > 12 {
-                self.thumbs.retain(|id, _| ids.contains(id));
+                self.thumbs
+                    .retain(|id, _| ids.contains(id) || self.store.swept_item(*id).is_some());
             }
-            self.thumbs
-                .retain(|id, _| self.store.data.find(*id).is_some());
-            if ids.is_empty() && (total == 0 || entering) {
-                let x = (w - GUTTER) * 0.5;
-                let hint = center(x / scale, 103. + lift / scale, 286., 60.)
-                    .translate(self.desk.line.shift(x) / scale);
-                let p = cards.as_ref().unwrap_or(&rail).painter();
-                shadow(p, hint, 13);
-                p.rect_filled(hint, 13, WHITE);
-                centered(p, hint.center(), "复制内容，或把文件拖给桌宠", 14., SUB);
-                image(
-                    p,
-                    &self.art.peg,
-                    center(hint.center().x, hint.top() - 10., 17., 44.),
-                );
-                hits.push(to_screen * hint.expand2(vec2(6., 32.)));
-            }
+            self.thumbs.retain(|id, _| {
+                self.store.data.find(*id).is_some() || self.store.swept_item(*id).is_some()
+            });
             if pages > 1 && !self.desk.editing {
                 let bx = (w - GUTTER) * 0.5;
                 let bar = center(
@@ -650,9 +698,31 @@ impl App {
                     }
                 }
             }
+            let x = sweep::anchor_x(w, scale);
+            let anchor = self.desk.line.point(w, x) + vec2(0., lift);
+            let control = scaled_layer(&mut rail, "desktop-sweep", 1.);
+            self.sweep.desktop_hit = self.sweep_control(
+                &control,
+                anchor,
+                scale,
+                available && !over_pet && !self.desk.tug.held(),
+            );
+            if let Some(hit) = self.sweep.desktop_hit {
+                hits.push(hit);
+            }
         } else {
+            self.sweep.desktop_hit = None;
             self.desk.stage = motion::Stage::default();
         }
+        // Only the line, paper and page controls have been painted so far.
+        // The companion, its menu, quota bubbles and notices remain independent.
+        let work = self.desk.work_rect(&ctx);
+        let near = self.desk.watch.track_line(
+            &ctx,
+            work,
+            if pinned { &hits } else { &[] },
+            animate && !self.store.data.pet_still && self.desk.grab.is_none(),
+        );
         if let Some(op) = op {
             self.operate(op);
             ctx.request_repaint();
@@ -663,8 +733,13 @@ impl App {
             self.desk.picker,
         ) {
             self.pet_surface(&ctx, frame, level, pet_pos, hovering, target);
+            if level == WindowLevel::AlwaysOnBottom && !self.desk.editing {
+                self.desk.toolbar.yield_buttons(&mut hits, &ctx);
+            }
         } else {
-            self.desk.unmount_pet();
+            if self.desk.pet_window_open() {
+                self.desk.unmount_pet();
+            }
             // Keep the companion above the scaled paper without scaling the pet.
             let mut pet_layer = (scale != 1.).then(|| scaled_layer(ui, "desktop-pet", 1.));
             self.companion(
@@ -679,6 +754,15 @@ impl App {
         if self.desk.tug.held() {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
         }
+        let busy = near
+            || self.store.swept() > 0
+            || hovering
+            || self.tools.busy()
+            || self.outgoing.active()
+            || self.desk.using_line(&ctx);
+        self.desk
+            .idle
+            .update(&ctx, pinned, busy, content, self.desk.page);
         hits
     }
 }
@@ -687,6 +771,9 @@ impl App {
 // changing DPI keeps the pet and every control within reach.
 fn travel(size: Vec2) -> Vec2 {
     (size - vec2(216., 248.)).max(Vec2::splat(1.))
+}
+fn home_position(size: Vec2, saved: Option<[f32; 2]>) -> Pos2 {
+    position(size, saved.unwrap_or([1., 1.]))
 }
 fn position(size: Vec2, normalized: [f32; 2]) -> Pos2 {
     pos2(108., 122.) + Vec2::from(normalized).clamp(Vec2::ZERO, Vec2::splat(1.)) * travel(size)
@@ -740,6 +827,18 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pet_defaults_to_the_bottom_right_until_a_position_is_saved() {
+        for size in [vec2(850., 600.), vec2(1440., 900.), vec2(3840., 2160.)] {
+            let desk = Desk {
+                area: Some(Rect::from_min_size(pos2(-1440., 24.), size)),
+                ..Default::default()
+            };
+            assert_eq!(desk.pet_center(None), size.to_pos2() - vec2(108., 126.));
+            assert_eq!(desk.pet_center(Some([1., 0.])), pos2(size.x - 108., 122.));
+        }
+    }
+
     #[test]
     fn drag_anchors_remain_visible_across_resolutions() {
         for size in [vec2(1440., 900.), vec2(850., 600.), vec2(3840., 2160.)] {

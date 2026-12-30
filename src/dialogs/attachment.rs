@@ -10,6 +10,8 @@ pub(crate) struct Placement {
     pub bounds: Rect,
     normal: Vec2,
     card: Rect,
+    padding: f32,
+    to_screen: emath::TSTransform,
 }
 
 impl Placement {
@@ -55,23 +57,42 @@ impl Placement {
             bounds: Rect::from_min_size(min.round(), size),
             normal,
             card,
+            padding: PADDING,
+            to_screen: emath::TSTransform::IDENTITY,
         }
     }
 
-    pub fn editor(screen: Rect, card: Rect) -> Rect {
-        let desired = (screen.size() * vec2(0.55, 0.59)).clamp(vec2(550., 400.), vec2(810., 590.));
+    pub fn editor(screen: Rect, card: Rect, scale: f32) -> Rect {
+        // Reduce the canvas footprint with the line. Keep full size drawing
+        // tools and native image coordinates even on a compact desktop.
+        let desired = (screen.size() * vec2(0.55, 0.59)).min(vec2(810., 590.)) * scale;
+        let desired = desired.max(vec2(550., 400.));
         Self::new(screen, card, desired, vec2(550., 400.)).bounds
     }
 
-    pub fn for_dialog(screen: Rect, card: Rect, dialog: &Dialog, kind: Kind) -> Self {
+    pub fn for_dialog(screen: Rect, card: Rect, dialog: &Dialog, kind: Kind, scale: f32) -> Self {
         let (size, min) = match dialog {
-            Dialog::Remove(_) => (vec2(394., 194.), vec2(384., 194.)),
-            Dialog::Write { .. } => (vec2(484., 402.), vec2(444., 402.)),
-            _ if kind.image() => (vec2(558., 404.), vec2(448., 296.)),
-            _ if kind == Kind::File => (vec2(544., 374.), vec2(532., 354.)),
-            _ => (vec2(466., 306.), vec2(450., 248.)),
+            Dialog::CardMenu(_) => {
+                let size = card_menu::size(kind);
+                (size, size)
+            }
+            Dialog::Remove(_) => (vec2(384., 194.), vec2(384., 194.)),
+            Dialog::Write { .. } => (vec2(464., 402.), vec2(444., 402.)),
+            _ if kind.image() => (vec2(502., 356.), vec2(448., 296.)),
+            _ if kind == Kind::File => (vec2(534., 354.), vec2(532., 354.)),
+            _ => (vec2(450., 276.), vec2(450., 248.)),
         };
-        Self::new(screen, card, size, min)
+        // Fit and paint in one local coordinate system, just like the
+        // paper itself. Keep only the native hit mask and outside clicks
+        // in viewport points.
+        let to_screen = emath::TSTransform::from_scaling(scale);
+        let local = to_screen.inverse();
+        let mut popup = Self::new(local * screen, local * card, size, min);
+        if matches!(dialog, Dialog::CardMenu(_)) {
+            popup.padding = card_menu::PADDING;
+        }
+        popup.to_screen = to_screen;
+        popup
     }
 
     pub fn show(
@@ -82,20 +103,22 @@ impl Placement {
         lock: bool,
         closing: bool,
         content: impl FnOnce(&mut Ui, Vec2) -> bool,
-    ) -> InnerResponse<bool> {
+    ) -> (bool, Rect) {
         let shift = -self.normal * (7. * (1. - alpha));
         let area = Area::new(id)
             .order(Order::Foreground)
             .fixed_pos(self.bounds.min + shift)
             .default_size(self.bounds.size())
             .movable(false)
+            .constrain_to(self.to_screen.inverse() * ctx.screen_rect())
             .constrain(false)
             .fade_in(false)
             .sense(Sense::click());
+        ctx.set_transform_layer(area.layer(), self.to_screen);
         if lock {
             ctx.memory_mut(|m| m.set_modal_layer(area.layer()));
         }
-        area.show(ctx, |ui| {
+        let shown = area.show(ctx, |ui| {
             if ui.is_sizing_pass() {
                 ctx.request_discard("measure attached card");
             }
@@ -139,10 +162,11 @@ impl Placement {
             let points = vec![foot - tangent, tip, foot + tangent];
             p.add(Shape::convex_polygon(points.clone(), WHITE, Stroke::NONE));
             p.add(Shape::line(points, Stroke::new(1_f32, rgb(0xe0e8f1))));
-            let r = bounds.shrink(PADDING);
+            let r = bounds.shrink(self.padding);
             ui.scope_builder(UiBuilder::new().max_rect(r), |ui| content(ui, r.size()))
                 .inner
-        })
+        });
+        (shown.inner, self.to_screen * shown.response.rect)
     }
 }
 
@@ -154,10 +178,44 @@ mod tests {
         let screen = rect(0., 0., 1440., 620.);
         for x in [610., 830.] {
             let card = Rect::from_center_size(pos2(x, 133.), vec2(210., 184.));
-            let panel = Placement::for_dialog(screen, card, &Dialog::Detail(1), Kind::Image);
+            let panel = Placement::for_dialog(screen, card, &Dialog::Detail(1), Kind::Image, 1.);
             assert!(panel.bounds.top() > card.bottom());
             assert!(panel.bounds.x_range().contains(x));
             assert!((panel.bounds.center().x - screen.center().x).abs() >= 200.);
+        }
+    }
+
+    #[test]
+    fn popup_paint_and_hit_bounds_shrink_together_on_a_compact_line() {
+        let screen = rect(0., 0., 1600., 960.);
+        let card = rect(1210., 46., 180., 166.);
+        for (dialog, kind, width) in [
+            (Dialog::CardMenu(1), Kind::Image, 190.),
+            (Dialog::CardMenu(1), Kind::Text, 190.),
+            (Dialog::Detail(1), Kind::Image, 502.),
+            (Dialog::Detail(1), Kind::Text, 450.),
+            (Dialog::Remove(Remove::One(1)), Kind::Text, 384.),
+            (
+                Dialog::Write {
+                    edit: Some(1),
+                    text: String::new(),
+                    color: 0,
+                    focus: true,
+                },
+                Kind::Text,
+                464.,
+            ),
+        ] {
+            for scale in [0.7, 0.85, 1.] {
+                let panel = Placement::for_dialog(screen, card, &dialog, kind, scale);
+                let global = panel.to_screen * panel.bounds;
+                assert!((global.width() - width * scale).abs() < 0.01);
+                assert!(screen.contains_rect(global));
+                let control = panel.bounds.right_top() + vec2(-24., 24.);
+                let point = panel.to_screen * control;
+                assert!(global.contains(point));
+                assert!((panel.to_screen.inverse() * point).distance(control) < 0.01);
+            }
         }
     }
 
@@ -176,18 +234,24 @@ mod tests {
                     for y in [32. * scale, size.y - 184. * scale - 52.] {
                         let card = rect(x, y, w, 184. * scale);
                         for kind in [Kind::Image, Kind::Text, Kind::File, Kind::Link] {
-                            let popup =
-                                Placement::for_dialog(screen, card, &Dialog::Detail(1), kind);
-                            assert!(screen.contains_rect(popup.bounds));
+                            let popup = Placement::for_dialog(
+                                screen,
+                                card,
+                                &Dialog::Detail(1),
+                                kind,
+                                scale.min(1.),
+                            );
+                            let bounds = popup.to_screen * popup.bounds;
+                            assert!(screen.contains_rect(bounds));
                             assert!(
-                                popup.bounds.distance_to_pos(card.center())
+                                bounds.distance_to_pos(card.center())
                                     <= card.size().max_elem() * 0.5 + GAP + 1.
                             );
                             if size.x >= 1280. {
-                                assert!(!popup.bounds.intersects(card));
+                                assert!(!bounds.intersects(card));
                             }
                         }
-                        let ed = Placement::editor(screen, card);
+                        let ed = Placement::editor(screen, card, scale.min(1.));
                         assert!(
                             screen.contains_rect(ed) && ed.width() >= 550. && ed.height() >= 400.
                         );

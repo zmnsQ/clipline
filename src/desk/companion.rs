@@ -16,45 +16,9 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
     p.rect_stroke(r, radius, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
 }
 
-// Keep all seven controls inside the strip, even in the screen corners.
-fn tool_rect(controls: Rect, index: usize) -> Rect {
-    center(
-        controls.center().x - 78. + index as f32 * 26.,
-        controls.center().y,
-        26.,
-        30.,
-    )
-}
-
-fn pet_pin(ui: &Ui, r: Rect, pinned: bool) -> bool {
-    let tip = if pinned {
-        "取消桌宠置顶"
-    } else {
-        "置顶桌宠"
-    };
-    let response = area(ui, "pin-pet", r, tip);
-    let ctx = ui.ctx();
-    let p = ui.painter();
-    let hot = hover(ctx, response.id.with("over"), response.hovered());
-    let selected = motion::fade(ctx, response.id.with("on"), pinned, 0.18);
-    let press = motion::fade(
-        ctx,
-        response.id.with("press"),
-        response.is_pointer_button_down_on(),
-        0.08,
-    );
-    let bounce = (std::f32::consts::PI * selected).sin();
-    let fill = mix(FAINT.gamma_multiply(hot), BLUE, selected);
-    p.circle_filled(r.center(), 12. + bounce - press, fill);
-    icon(
-        p,
-        "pin",
-        r.center(),
-        18. + hot - 2. * press + bounce,
-        mix(mix(SUB, BLUE, hot), WHITE, selected),
-    );
-    response.clicked()
-}
+mod fan;
+use fan::Badge;
+pub(super) use fan::Toolbar;
 
 /// A resting animal has a little bed of its own. It never appears during
 /// a rope visit. The transition stops ticking once the pet is asleep.
@@ -132,12 +96,8 @@ fn trajectory(start: Pos2, paws: Pos2, dest: Pos2, age: f32) -> Pos2 {
     pos
 }
 
-fn rounded_contains(r: Rect, radius: f32, p: Pos2) -> bool {
-    p.distance_sq(r.shrink(radius).clamp(p)) <= radius * radius
-}
-
 // Do not leave a rectangular hit area in the corners of the glass pills.
-pub(super) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: f32) {
+pub(crate) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: f32) {
     let rows = (radius * density).ceil() as i32;
     let step = radius / rows as f32;
     if r.height() > 2. * radius {
@@ -149,59 +109,6 @@ pub(super) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: 
         let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
         for top in [r.top() + y, r.bottom() - y - step] {
             hits.push(rect(r.left() + inset, top, r.width() - 2. * inset, step));
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Toolbar {
-    visible: Option<Rect>,
-    leaving: Option<f64>,
-    contact: Option<Pos2>,
-    pub(super) parked: Option<Pos2>,
-}
-
-impl Toolbar {
-    pub(super) fn contains(&self, p: Pos2) -> bool {
-        self.visible.is_some_and(|r| rounded_contains(r, 20., p))
-    }
-
-    // An open menu stays available along the path from the last bit of
-    // fur touched to *any* of the seven buttons. This is hover geometry
-    // only: never send it to the OS as a clickable part of the window.
-    fn crossing(&self, p: Pos2) -> bool {
-        let (Some(strip), Some(from)) = (self.visible, self.contact) else {
-            return false;
-        };
-        let zone = strip.expand(6.);
-        if zone.contains(p) {
-            return true;
-        }
-        let top = from.y - 12.;
-        if !(top..zone.top()).contains(&p.y) {
-            return false;
-        }
-        let t = ((p.y - top) / (zone.top() - top).max(1.)).sqrt();
-        let left = egui::lerp(from.x - 26. ..=zone.left(), t);
-        let right = egui::lerp(from.x + 26. ..=zone.right(), t);
-        (left..=right).contains(&p.x)
-    }
-
-    fn reveal(&mut self, now: f64, over_body: bool, pointer: Option<Pos2>) -> bool {
-        if over_body {
-            self.contact = pointer;
-        }
-        // A repaint without a cursor sample (e.g. remounting the pet
-        // after changing its pin) is not evidence that the pointer left.
-        // A measured position outside always supersedes the last one.
-        self.parked = pointer.or(self.parked).filter(|p| self.contains(*p));
-        if self.parked.is_some() || over_body || pointer.is_some_and(|p| self.crossing(p)) {
-            self.leaving = None;
-            true
-        } else if self.visible.is_some() {
-            now < *self.leaving.get_or_insert(now + 0.26)
-        } else {
-            false
         }
     }
 }
@@ -235,7 +142,9 @@ impl Desk {
                     pressed: true,
                     ..
                 } => {
-                    self.pet_press = self.player.body.contains(pos).then_some((pos, button));
+                    self.pet_press = (!self.toolbar.contains(pos)
+                        && self.player.body.contains(pos))
+                    .then_some((pos, button));
                 }
                 Event::PointerButton {
                     button,
@@ -398,6 +307,10 @@ impl App {
         } else {
             local
         };
+        if !self.desk.picker {
+            self.quotas.panel = false;
+            self.desk.perch_options = false;
+        }
         let enabled = ui.is_enabled()
             && !self.desk.tug.held()
             && self.desk.grab.is_none()
@@ -612,7 +525,7 @@ impl App {
         };
         let bed = motion::fade(ctx, id.with("bed"), action == pet::Frame::Nap, 0.20);
         cushion(p, foot.center(), kind, bed, hits);
-        self.desk.player.draw(p, kind, pos, pose, action);
+        self.desk.player.draw(p, kind, pos, pose, action, active);
         hits.extend(self.desk.player.body.regions());
         if behavior.sleep > 0. && action == pet::Frame::Nap {
             let t = behavior.sleep;
@@ -674,30 +587,45 @@ impl App {
                 );
             }
         }
-        if let Some((text, alpha)) = self
+        let speech = self
             .desk
-            .speech(over_target, &self.store.data, now, animated)
-            && alpha > 0.001
+            .speech(over_target, &self.store.data, now, animated);
+        let speaking = speech.as_ref().is_some_and(|(_, alpha)| *alpha > 0.001);
+        if let Some((text, alpha)) = speech
+            && speaking
         {
             let mut p = p.clone();
             p.multiply_opacity(alpha);
             let bubble = center(
                 friend.x,
-                (friend.y - 93. - joy * 7.).max(24.),
+                if self.desk.toolbar.visible.is_some() || hovered {
+                    friend.y + 91.
+                } else {
+                    (friend.y - 93. - joy * 7.).max(24.)
+                },
                 (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
                 32.,
             );
+            let dir = if bubble.center().y > friend.y {
+                -1.
+            } else {
+                1.
+            };
+            let tip = bubble.center() + vec2(0., dir * bubble.height() * 0.5);
             if desktop::clips_drawing() {
                 rounded_hits(hits, bubble, 16., ctx.pixels_per_point());
-                hits.push(center(bubble.center().x, bubble.bottom() + 3., 12., 6.));
+                hits.push(center(tip.x, tip.y + dir * 3., 12., 6.));
             }
             let accent = drag || happy;
             let color = if accent { BLUE } else { WHITE };
             shadow(&p, bubble, 16);
             p.rect_filled(bubble, 16, color);
-            let tip = bubble.center_bottom();
             p.add(Shape::convex_polygon(
-                vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
+                vec![
+                    tip - vec2(6., dir),
+                    tip + vec2(0., dir * 6.),
+                    tip + vec2(6., -dir),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -711,7 +639,7 @@ impl App {
         }
         let over_body = pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
         let menu = &mut self.desk.toolbar;
-        // A visible pill has its own hover lifetime. Do not depend on a
+        // A visible fan has its own hover lifetime. Do not depend on a
         // fresh mouse event, the pet's outline or a pending close timer.
         let over_controls = pointer.is_some_and(|pt| menu.contains(pt));
         let show = if enabled && (!drag || over_controls) && !self.desk.visits.active() {
@@ -729,11 +657,14 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(95));
             }
         }
-        let opacity = motion::fade(ctx, Id::new("pet-tools"), show, 0.15);
-        let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
-        // Keep the buttons reachable even when the user arrives mid-fade.
-        menu.visible = (show || opacity > 0.001).then_some(controls);
-        if opacity > 0.001 {
+        let progress = if animated {
+            ctx.animate_bool_with_time(Id::new("pet-tools"), show, 0.225)
+        } else {
+            u8::from(show) as f32
+        };
+        let fan = (show || progress > 0.001).then(|| fan::Fan::new(c, progress));
+        menu.visible = fan;
+        if let Some(fan) = fan {
             let mut overlay = ui.new_child(
                 UiBuilder::new()
                     .id_salt("companion-tools")
@@ -742,66 +673,59 @@ impl App {
             if !enabled {
                 overlay.disable();
             }
-            overlay.set_opacity(opacity);
-            let ui = &overlay;
-            let p = ui.painter();
-            rounded_hits(hits, controls, 20., ctx.pixels_per_point());
-            glass(p, controls, 20);
-            for (i, (name, tip)) in [
-                ("panels-top-left", "打开主窗口"),
-                ("scan", "截图"),
-                ("pin", "桌宠置顶"),
-                ("paw", "更换伙伴"),
-                ("ball", "抛球"),
-                ("line", "唤起绳子"),
+            let folded = self.desk.folded;
+            let actions: [_; fan::COUNT] = [
+                ("panels-top-left", "打开主窗口", Some(Shortcut::Show), false),
+                ("scan", "截图", Some(Shortcut::Capture), false),
+                ("sticky", "新建便利贴", None, false),
+                ("paw", "更换伙伴 · 右键桌宠", None, self.desk.picker),
                 (
-                    if self.desk.folded {
-                        "chevron-down"
-                    } else {
-                        "minus"
-                    },
-                    if self.desk.folded {
+                    "ball",
+                    "点击抛球 · 拖动指定落点",
+                    None,
+                    playing || self.desk.aim,
+                ),
+                (
+                    "line",
+                    "唤起绳子",
+                    Some(Shortcut::Summon),
+                    self.desk.summon.active(),
+                ),
+                (
+                    if folded { "chevron-down" } else { "minus" },
+                    if folded {
                         "展开绳子"
                     } else {
                         "收起绳子"
                     },
+                    None,
+                    false,
                 ),
-            ]
-            .into_iter()
-            .enumerate()
+            ];
+            for (i, (button, (name, tip, shortcut, selected))) in
+                fan.buttons.into_iter().zip(actions).enumerate()
             {
-                let r = tool_rect(controls, i);
-                let clicked = match i {
-                    2 => pet_pin(ui, r, self.store.data.pet_on_top),
-                    3 => play::control(ui, r, false, self.desk.picker).clicked(),
-                    4 => {
-                        let ball = play::control(ui, r, true, playing || self.desk.aim);
-                        if ball.drag_started_by(PointerButton::Primary) {
-                            self.desk.picker = false;
-                            self.desk.pat = None;
-                            self.desk.play = None;
-                            self.desk.aim = true;
-                            self.desk.check_at = 0.;
-                            ctx.request_repaint();
-                        }
-                        ball.clicked()
-                    }
-                    0 => tool(ui, r, name, &self.shortcut_hint(Shortcut::Show, tip), false),
-                    1 => tool(
-                        ui,
-                        r,
-                        name,
-                        &self.shortcut_hint(Shortcut::Capture, tip),
-                        false,
-                    ),
-                    5 => summon::button(
-                        ui,
-                        r,
-                        self.desk.summon.active(),
-                        &self.shortcut_hint(Shortcut::Summon, "唤起绳子 · 切换窗口后退回桌面"),
-                    ),
-                    _ => tool(ui, r, name, tip, false),
-                };
+                if button.alpha <= 0.001 {
+                    continue;
+                }
+                let res = button.draw(&overlay, i, name, selected, hits);
+                if !speaking && res.hovered() && pointer.is_some_and(|p| button.contains(p)) {
+                    let hint = shortcut
+                        .map_or_else(|| tip.to_owned(), |action| self.shortcut_hint(action, tip));
+                    fan::caption(&overlay, c, hint, hits);
+                }
+                if i == fan::BALL && res.drag_started_by(PointerButton::Primary) {
+                    self.desk.picker = false;
+                    self.desk.pat = None;
+                    self.desk.play = None;
+                    self.desk.aim = true;
+                    self.desk.check_at = 0.;
+                    ctx.request_repaint();
+                }
+                let clicked = res.clicked()
+                    && res
+                        .interact_pointer_pos()
+                        .is_none_or(|p| button.contains(p));
                 if clicked {
                     match i {
                         0 => self.open_library(ctx, false),
@@ -809,15 +733,16 @@ impl App {
                             self.desk.picker = false;
                             self.capture(ctx, frame);
                         }
-                        2 => {
-                            self.change(|s| s.pet_on_top = !s.pet_on_top);
+                        fan::STICKY => {
+                            self.desk.picker = false;
+                            self.stickies.create();
                             ctx.request_repaint_of(ViewportId::ROOT);
                         }
                         3 => {
                             self.desk.play = None;
                             self.desk.picker = !self.desk.picker;
                         }
-                        4 => {
+                        fan::BALL => {
                             self.desk.picker = false;
                             self.desk.pat = None;
                             self.desk.play = Some(now);
@@ -900,15 +825,32 @@ impl App {
                 }
             }
         }
+        if enabled
+            && !speaking
+            && !playing
+            && !drag
+            && !over_controls
+            && !self.desk.aim
+            && self.quotas.rings(ui, c, self.store.data.pet_quotas, hits)
+        {
+            self.desk.picker = true;
+            self.desk.perch_options = false;
+            self.quotas.panel = true;
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         let reveal = motion::fade(ctx, Id::new("pet-picker"), self.desk.picker, 0.19);
         if reveal > 0. {
             let sign = if c.x > size.x * 0.5 { -1. } else { 1. };
-            let panel = center(
-                (c.x + sign * (319. - (1. - reveal) * 8.)).clamp(219., (size.x - 219.).max(219.)),
-                (c.y + 9.).clamp(113., (size.y - 119.).max(113.)),
-                414.,
-                206.,
+            let mut panel = center(
+                (c.x + sign * (335. - (1. - reveal) * 8.)).clamp(231., (size.x - 231.).max(231.)),
+                (c.y - 12.).clamp(156., (size.y - 156.).max(156.)),
+                438.,
+                290.,
             );
+            // Keep navigation anchored to the same header on all pages.
+            if self.desk.perch_options {
+                panel.set_height(220.);
+            }
             rounded_hits(hits, panel, 20., ctx.pixels_per_point());
             if self.desk.picker
                 && ctx.input(|i| i.pointer.any_pressed())
@@ -920,14 +862,99 @@ impl App {
         }
     }
 
+    fn perch_picker(&mut self, ui: &Ui, p: &Painter, r: Rect) {
+        let at = r.min;
+        p.text(
+            at + vec2(49., 29.),
+            Align2::LEFT_CENTER,
+            "自动上绳",
+            bold(17.),
+            INK,
+        );
+        for (i, (name, desc, glyph, active)) in [
+            (
+                "跳上绳子玩耍",
+                "偶尔跳上去，用爪子拨动卡片",
+                Badge::Jump,
+                self.store.data.auto_perch_play,
+            ),
+            (
+                "绳上打盹",
+                "偶尔在晾衣绳上趴下休息",
+                Badge::Sleep,
+                self.store.data.auto_perch_sleep,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hit = center(
+                r.center().x,
+                r.top() + 95. + i as f32 * 75.,
+                r.width() - 32.,
+                65.,
+            );
+            let row = area(ui, ("perch-choice", i), hit, "");
+            let hot = hover(ui.ctx(), row.id.with("hot"), row.hovered());
+            p.rect_filled(hit, 13, mix(rgb(0xf4f7fb), FAINT, hot));
+            let a = hit.left_center();
+            glyph.draw(p, a + vec2(30., 0.), 39., hot);
+            label(p, a + vec2(61., -10.), name, 15., INK);
+            label(p, a + vec2(61., 12.), desc, 12.5, DIM);
+            crate::dialogs::setting_switch(
+                p,
+                &row,
+                hit.right_center() - vec2(39., 0.),
+                active,
+                hot,
+            );
+            if row.clicked() && self.desk.picker {
+                self.change(|s| {
+                    if i == 0 {
+                        s.auto_perch_play = !active
+                    } else {
+                        s.auto_perch_sleep = !active
+                    }
+                });
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+        }
+    }
+
     fn pet_picker(&mut self, ui: &Ui, r: Rect, t: f32) {
         let mut p = ui.painter().clone();
         p.set_opacity(t);
         glass(&p, r, 20);
         let ctx = ui.ctx();
-        let header = pos2(r.left() + 21., r.top() + 28.);
+        if self.quotas.panel || self.desk.perch_options {
+            let back = area(
+                ui,
+                "picker-back",
+                center(r.left() + 29., r.top() + 29., 36., 34.),
+                "",
+            );
+            Badge::Back.draw(
+                &p,
+                back.rect.center(),
+                24.,
+                hover(ctx, back.id.with("hot"), back.hovered()),
+            );
+            if back.clicked() {
+                self.quotas.panel = false;
+                self.desk.perch_options = false;
+                ctx.request_repaint();
+                return;
+            }
+            if self.quotas.panel {
+                self.quota_picker(ui, &p, r);
+            } else {
+                self.perch_picker(ui, &p, r);
+            }
+            return;
+        }
+        let header = pos2(r.left() + 17., r.top() + 28.);
         p.text(header, Align2::LEFT_CENTER, "我的桌宠", bold(17.), INK);
-        let recall = center(r.left() + 141., header.y, 83., 29.);
+        let recall = center(r.left() + 141., header.y, 94., 31.);
         let raise = area(
             ui,
             "picker-summon",
@@ -935,36 +962,47 @@ impl App {
             &self.shortcut_hint(Shortcut::Summon, "唤起绳子"),
         );
         let hot = hover(ctx, raise.id.with("hot"), raise.hovered());
-        p.rect_filled(recall, 14, mix(FAINT, rgb(0xd7e6ff), hot));
-        centered(&p, recall.center(), "唤起绳子", 13., BLUE);
+        p.rect_filled(recall, 15, mix(rgb(0xeff9f6), rgb(0xd9f4ec), hot));
+        Badge::Summon.draw(&p, recall.center() - vec2(30., 0.), 23., hot);
+        centered(
+            &p,
+            recall.center() + vec2(11., 0.),
+            "唤起绳子",
+            13.,
+            rgb(0x13796e),
+        );
         if raise.clicked() && self.desk.picker {
             self.desk.summon_line(ctx);
         }
         let can_jump = motion::enabled(ctx) && !self.store.data.pet_still && !self.desk.folded;
         if can_jump {
-            for (index, (title, tip, glyph, call)) in [
+            for (index, (title, tip, glyph, call, fill, ink)) in [
                 (
                     "跳上绳子",
                     "跳上绳子玩耍 (J)",
-                    "move-up-right",
+                    Badge::Jump,
                     perch::Call::Play,
+                    0xfff3ec,
+                    0xb65334,
                 ),
                 (
                     "绳上打盹",
                     "趴在绳子上打盹 (Shift + J)",
-                    "cloud",
+                    Badge::Sleep,
                     perch::Call::Sleep,
+                    0xf3efff,
+                    0x7255ae,
                 ),
             ]
             .into_iter()
             .enumerate()
             {
-                let bounds = center(r.left() + 233. + 93. * index as f32, header.y, 87., 29.);
+                let bounds = center(r.left() + 241. + 100. * index as f32, header.y, 94., 31.);
                 let button = area(ui, ("jump-to-rope", index), bounds, tip);
                 let over = hover(ctx, button.id.with("active"), button.hovered());
-                p.rect_filled(bounds, 14, mix(FAINT, rgb(0xd7e6ff), over));
-                icon(&p, glyph, bounds.center() - vec2(29., 0.), 14., BLUE);
-                centered(&p, bounds.center() + vec2(9., 0.), title, 13., BLUE);
+                p.rect_filled(bounds, 15, mix(rgb(fill), rgb(ink), over * 0.09));
+                glyph.draw(&p, bounds.center() - vec2(30., 0.), 23., over);
+                centered(&p, bounds.center() + vec2(11., 0.), title, 13., rgb(ink));
                 if button.clicked() && self.desk.picker {
                     self.desk.visits.request = Some(call);
                     self.desk.picker = false;
@@ -983,18 +1021,93 @@ impl App {
         }
         let close = center(r.right() - 26., header.y, 28., 28.);
         let exit = area(ui, "close-pet", close, "");
-        icon(
+        Badge::Close.draw(
             &p,
-            "x",
             close.center(),
-            16.,
-            if exit.hovered() { BLUE } else { SUB },
+            23.,
+            hover(ctx, exit.id.with("hot"), exit.hovered()),
         );
         if exit.clicked() {
             self.desk.picker = false;
         }
+        for (i, (title, active)) in [
+            ("桌宠置顶", self.store.data.pet_on_top),
+            ("晾衣绳置顶", self.store.data.desktop_on_top),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cy = r.top() + 218.;
+            let hit = center(r.left() + 114.5 + 208. * i as f32, cy, 201., 36.);
+            let row = area(ui, ("picker-pin", i), hit, "");
+            let over = hover(ctx, row.id.with("over"), row.hovered());
+            p.rect_filled(hit, 11, mix(rgb(0xf4f7fb), FAINT, over));
+            let glyph = if i == 0 {
+                Badge::PetPin
+            } else {
+                Badge::LinePin
+            };
+            glyph.draw(&p, hit.left_center() + vec2(20., 0.), 27., over);
+            label(&p, hit.left_center() + vec2(40., 0.), title, 14., INK);
+            crate::dialogs::setting_switch(&p, &row, pos2(hit.right() - 34., cy), active, over);
+            if row.clicked() && self.desk.picker {
+                if i == 0 {
+                    self.toggle_pet_pin(ctx);
+                } else {
+                    self.toggle_line_pin(ctx);
+                }
+            }
+        }
+        for (i, (name, glyph)) in [("自动上绳", Badge::Jump), ("AI 额度", Badge::Quota)]
+            .into_iter()
+            .enumerate()
+        {
+            let hit = center(
+                r.left() + 114.5 + 208. * i as f32,
+                r.top() + 259.,
+                201.,
+                36.,
+            );
+            let row = area(ui, ("pet-more", i), hit, "");
+            let hot = hover(ctx, row.id.with("hot"), row.hovered());
+            p.rect_filled(hit, 11, mix(rgb(0xf4f7fb), FAINT, hot));
+            let at = hit.left_center();
+            glyph.draw(&p, at + vec2(20., 0.), 27., hot);
+            label(&p, at + vec2(40., 0.), name, 14., INK);
+            let detail = if i == 0 {
+                match (
+                    self.store.data.auto_perch_play,
+                    self.store.data.auto_perch_sleep,
+                ) {
+                    (false, false) => "已关闭".to_owned(),
+                    (true, true) => "偶尔".to_owned(),
+                    (false, true) => "只打盹".to_owned(),
+                    (true, false) => "只玩耍".to_owned(),
+                }
+            } else {
+                let count = self.store.data.pet_quotas.iter().filter(|a| **a).count();
+                if count == 0 {
+                    "未开启".to_owned()
+                } else {
+                    format!("{count} 项")
+                }
+            };
+            p.text(
+                at + vec2(167., 0.),
+                Align2::RIGHT_CENTER,
+                detail,
+                font(12.),
+                DIM,
+            );
+            Badge::Next.draw(&p, at + vec2(183., 0.), 19., hot);
+            if row.clicked() && self.desk.picker {
+                self.desk.perch_options = i == 0;
+                self.quotas.panel = i == 1;
+                ctx.request_repaint();
+            }
+        }
         for i in 0..4 {
-            let bounds = rect(r.left() + 14. + i as f32 * 98., r.top() + 53., 91., 138.);
+            let bounds = rect(r.left() + 14. + i as f32 * 104., r.top() + 53., 97., 138.);
             let pick = area(ui, ("pet-option", i), bounds, "");
             let on = self.store.data.pet == i as u8;
             let hot = hover(ctx, pick.id.with("hot"), pick.hovered());
@@ -1072,76 +1185,6 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_only_opens_from_the_pet_and_waits_for_a_crossing_without_capturing_it() {
-        let mut bar = Toolbar::default();
-        let strip = center(300., 400., 190., 40.);
-        let button = tool_rect(strip, 6).center();
-        let paw = strip.center_top() - vec2(0., 15.);
-        assert!(!bar.reveal(0., false, None));
-        assert!(!bar.reveal(1., false, Some(button)));
-        assert!(bar.reveal(2., true, Some(paw)));
-        bar.visible = Some(strip);
-        assert!(!bar.contains(paw));
-        assert!(!bar.contains(strip.left_top() + vec2(3., 3.)));
-        assert!(bar.reveal(2.4, false, None));
-        assert!(bar.reveal(2.6, false, Some(button)));
-        assert!(bar.reveal(6., false, Some(button)));
-        let outside = Some(pos2(50., 50.));
-        assert!(bar.reveal(7., false, outside));
-        assert!(!bar.reveal(7.3, false, outside));
-        bar.visible = None;
-        assert!(!bar.reveal(9., false, Some(button)));
-    }
-
-    #[test]
-    fn stationary_button_hover_cancels_an_expired_close_even_during_fade() {
-        let mut bar = Toolbar::default();
-        let strip = center(300., 400., 190., 40.);
-        assert!(bar.reveal(0., true, Some(pos2(300., 305.))));
-        bar.visible = Some(strip);
-        assert!(bar.reveal(0.3, false, None));
-        assert!(!bar.reveal(0.6, false, None));
-        for i in 0..7 {
-            let button = tool_rect(strip, i).center();
-            for t in [0.63, 1., 10., 90.] {
-                assert!(bar.reveal(100. * i as f64 + t, false, Some(button)));
-                assert_eq!(bar.parked, Some(button));
-                assert!(bar.leaving.is_none());
-            }
-        }
-        assert!(bar.reveal(700., false, None));
-        assert!(bar.reveal(750., false, None));
-        assert_eq!(bar.parked, Some(tool_rect(strip, 6).center()));
-        assert!(bar.reveal(751., false, Some(pos2(10., 10.))));
-        assert!(!bar.reveal(752., false, None));
-        assert!(bar.parked.is_none());
-    }
-
-    #[test]
-    fn slow_diagonal_crossing_to_each_tool_does_not_depend_on_a_timer() {
-        let strip = center(310., 370., 190., 40.);
-        for from in [pos2(310., 241.), pos2(341., 291.), pos2(270., 333.)] {
-            for i in 0..7 {
-                let mut menu = Toolbar::default();
-                let target = tool_rect(strip, i).center();
-                assert!(!menu.reveal(0., false, Some(target)));
-                assert!(menu.reveal(1., true, Some(from)));
-                menu.visible = Some(strip);
-                for n in 1..=20 {
-                    let at = from.lerp(target, n as f32 / 20.);
-                    assert!(menu.reveal(n as f64, false, Some(at)));
-                    if at.y < strip.top() {
-                        assert!(!menu.contains(at), "transparent gap must pass through");
-                    }
-                }
-                assert!(menu.reveal(50., false, Some(target)));
-                assert!(menu.reveal(51., false, Some(pos2(30., 200.))));
-                assert!(!menu.reveal(52., false, Some(pos2(30., 200.))));
-            }
-        }
-    }
-
-    #[test]
     fn transparent_pixels_do_not_start_a_drag_when_another_widget_is_underneath() {
         let ctx = Context::default();
         pet::load_atlas(&ctx);
@@ -1202,65 +1245,60 @@ mod tests {
     }
 
     #[test]
-    fn seven_controls_fit_the_strip_at_both_edges() {
-        for x in [108., 1332.] {
-            let strip = center(x, 213., 190., 40.);
-            for (i, delta) in [-78., -52., -26., 0., 26., 52., 78.]
-                .into_iter()
-                .enumerate()
-            {
-                let hit = tool_rect(strip, i);
-                assert!(strip.contains_rect(hit));
-                assert!(hit.contains(pos2(x + delta, 213.)));
-                if i > 0 {
-                    assert!(tool_rect(strip, i - 1).right() <= hit.left());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pin_button_is_clickable_in_both_states() {
-        let ctx = Context::default();
-        let r = tool_rect(center(108., 213., 190., 40.), 2);
-        let mut pinned = false;
-        for _ in 0..2 {
-            let before = pinned;
-            for event in [None, Some(true), Some(false)] {
-                let mut events = vec![Event::PointerMoved(r.center())];
-                if let Some(pressed) = event {
-                    events.push(Event::PointerButton {
-                        pos: r.center(),
-                        button: PointerButton::Primary,
-                        pressed,
-                        modifiers: Modifiers::NONE,
-                    });
-                }
-                let _ = ctx.run(
-                    RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        CentralPanel::default().show(ctx, |ui| {
-                            if pet_pin(ui, r, pinned) {
-                                pinned = !pinned;
-                            }
+    fn all_seven_bubbles_accept_clicks_but_only_the_ball_can_be_dragged() {
+        let glyphs: [&str; fan::COUNT] = [
+            "panels-top-left",
+            "scan",
+            "sticky",
+            "paw",
+            "ball",
+            "line",
+            "minus",
+        ];
+        assert_eq!(glyphs[fan::STICKY], "sticky");
+        for (index, glyph) in glyphs.into_iter().enumerate() {
+            let ctx = Context::default();
+            let b = fan::Fan::new(pos2(108., 122.), 1.).buttons[index];
+            let mut selected = false;
+            for _ in 0..2 {
+                let before = selected;
+                for event in [None, Some(true), Some(false)] {
+                    let mut events = vec![Event::PointerMoved(b.center)];
+                    if let Some(pressed) = event {
+                        events.push(Event::PointerButton {
+                            pos: b.center,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
                         });
-                    },
-                );
-                assert_eq!(
-                    pinned,
-                    if event == Some(false) {
-                        !before
-                    } else {
-                        before
                     }
-                );
+                    let _ = ctx.run(
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                let response = b.draw(ui, index, glyph, selected, &mut Vec::new());
+                                assert_eq!(response.sense.senses_drag(), glyph == "ball");
+                                if response.clicked() {
+                                    selected = !selected;
+                                }
+                            });
+                        },
+                    );
+                    assert_eq!(
+                        selected,
+                        if event == Some(false) {
+                            !before
+                        } else {
+                            before
+                        }
+                    );
+                }
             }
         }
     }
-
     #[test]
     fn accepted_file_pauses_in_paws_then_lands_under_peg() {
         let start = pos2(1338., 110.);

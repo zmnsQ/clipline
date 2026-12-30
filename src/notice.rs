@@ -69,10 +69,10 @@ fn fit(screen: Rect, center: egui::Pos2, size: Vec2) -> Rect {
     Rect::from_min_size((center - size * 0.5).clamp(screen.min, max), size)
 }
 
-fn placement(screen: Rect, button: Rect, size: Vec2, lift: f32) -> (Rect, f32) {
+fn placement(screen: Rect, button: Rect, size: Vec2, lift: f32, scale: f32) -> (Rect, f32) {
     let above = button.top() - screen.top();
     let below = screen.bottom() - button.bottom();
-    let sign = if above >= size.y + 10. || above >= below {
+    let sign = if above >= size.y + 10. * scale || above >= below {
         -1.
     } else {
         1.
@@ -80,7 +80,7 @@ fn placement(screen: Rect, button: Rect, size: Vec2, lift: f32) -> (Rect, f32) {
     let c = button.center()
         + vec2(
             0.,
-            sign * (button.height() * 0.5 + 9. + lift + size.y * 0.5),
+            sign * (button.height() * 0.5 + (9. + lift) * scale + size.y * 0.5),
         );
     (fit(screen, c, size), sign)
 }
@@ -119,8 +119,15 @@ impl App {
         p.set_opacity(enter * (1. - exit));
         let screen = ctx.screen_rect().shrink(8.);
         let local = target.is_some();
-        let (pad, scale, width) = if local {
-            (vec2(45., 15.), 13.5, 320.)
+        // Anchors are already in screen coordinates. Scale only the bubble
+        // and lay out glyphs at their final size to keep small text sharp.
+        let scale = if local { self.card_panel_scale() } else { 1. };
+        let (pad, font_size, width) = if local {
+            (
+                vec2(45., 15.) * scale,
+                (13.5 * scale).max(11.),
+                320. * scale,
+            )
         } else if immersive {
             let room = (screen.width() - desk::GUTTER) * 0.5 - 166.;
             (vec2(66., 24.), 15., room.clamp(96., 650.))
@@ -129,7 +136,7 @@ impl App {
         };
         let text = p.layout(
             toast.text.clone(),
-            font(scale),
+            font(font_size),
             WHITE,
             (screen.width() - pad.x).clamp(1., width),
         );
@@ -138,14 +145,16 @@ impl App {
         let lift = exit - (1. - enter);
         let mut tail = None;
         let bounds = if let Some(target) = target {
-            let (area, sign) = placement(screen, target, size, lift * 4.);
+            let (area, sign) = placement(screen, target, size, lift * 4., scale);
+            let inset = 14. * scale;
+            let tip = 6. * scale;
             let x = target
                 .center()
                 .x
-                .clamp(area.left() + 14., area.right() - 14.);
+                .clamp(area.left() + inset, area.right() - inset);
             let y = area.center().y - sign * (0.5 * size.y - 1.);
             tail = Some(Shape::convex_polygon(
-                vec![pos2(x - 6., y), pos2(x, y - sign * 6.), pos2(x + 6., y)],
+                vec![pos2(x - tip, y), pos2(x, y - sign * tip), pos2(x + tip, y)],
                 bg,
                 Stroke::NONE,
             ));
@@ -162,7 +171,11 @@ impl App {
             };
             fit(screen, center - vec2(0., lift * 9.), size)
         };
-        let radius = if local { 11 } else { 21 };
+        let radius = if local {
+            (11. * scale).round() as u8
+        } else {
+            21
+        };
         p.add(
             egui::Shadow {
                 offset: [0, 4],
@@ -183,12 +196,12 @@ impl App {
             } else {
                 "circle-check"
             },
-            bounds.left_center() + vec2(if local { 18. } else { 23. }, 0.),
-            if local { 16. } else { 19. },
+            bounds.left_center() + vec2(if local { 18. * scale } else { 23. }, 0.),
+            if local { 16. * scale } else { 19. },
             if toast.error { WHITE } else { rgb(0x74eaba) },
         );
         p.galley(
-            bounds.center() - text.size() / 2. + vec2(10., 0.),
+            bounds.center() - text.size() / 2. + vec2(10. * scale, 0.),
             text,
             WHITE,
         );
@@ -219,7 +232,7 @@ mod tests {
             for (y, side) in [(28., 1.), (178., -1.)] {
                 let button = Rect::from_center_size(pos2(x, y), Vec2::splat(30.));
                 for lift in [-4., 0., 4.] {
-                    let (bounds, sign) = placement(area, button, vec2(184., 42.), lift);
+                    let (bounds, sign) = placement(area, button, vec2(184., 42.), lift, 1.);
                     assert_eq!(sign, side);
                     assert!(area.contains_rect(bounds));
                     assert!(!button.intersects(bounds));
@@ -250,7 +263,16 @@ mod tests {
                     };
                     let _ = ctx.run(input, |ctx| {
                         let strip = toast.target(ctx).unwrap();
-                        let (area, sign) = placement(screen.shrink(8.), strip, vec2(174., 36.), 0.);
+                        let factor = scale.min(1.);
+                        let (area, sign) = placement(
+                            screen.shrink(8.),
+                            strip,
+                            vec2(174., 36.) * factor,
+                            0.,
+                            factor,
+                        );
+                        assert!((strip.top() - area.bottom() - 9. * factor).abs() < 0.001);
+                        assert!((area.center().x - x).abs() < 0.001);
                         assert_eq!(sign, -1.);
                         assert!(screen.contains_rect(area));
                         assert!(card.contains(area.center()));

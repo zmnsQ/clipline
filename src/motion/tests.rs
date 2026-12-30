@@ -191,3 +191,28 @@ fn glide_can_reverse_without_snapping() {
     set_enabled(&ctx, false);
     assert_eq!(sample(3., 100.), 100.);
 }
+
+#[test]
+fn sweeping_releases_from_the_right_and_undo_attaches_again() {
+    let mut board = Board::default();
+    let cards = [card(1, 0), card(2, 1)];
+    board.frame(0., &[1, 2], &cards);
+    board.frame(1., &[1, 2], &cards);
+    board.stage.sweep(1., 18.);
+    let released = board.frame(1.02, &[], &[]);
+    assert!(released.iter().all(|v| v.leaving));
+    assert_eq!(released[0].pose.peg_lift, 0.);
+    assert_eq!(released[0].pose.rect.top(), cards[0].rect.top() - 18.);
+    assert!(released[1].pose.peg_lift > 0.);
+    assert!(board.frame(1.5, &[], &[]).is_empty());
+    board.frame(1.55, &[], &[]);
+    assert!(!board.repaint);
+    let back = board.frame(1.6, &[1, 2], &cards);
+    assert!(back.iter().all(|v| !v.leaving && v.pose.opacity < 1.));
+    assert!(
+        board
+            .frame(2.3, &[1, 2], &cards)
+            .iter()
+            .all(|v| v.pose.opacity == 1.)
+    );
+}

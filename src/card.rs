@@ -1,15 +1,19 @@
 use crate::motion::{self, fade, hover, mix, smooth};
 use crate::{
     art::*,
-    history::{Item, Kind},
+    history::{Item, Kind, StickyData},
 };
 use egui::*;
 mod file;
 mod gesture;
+mod sticky;
 pub use file::file_icon;
+pub(crate) use sticky::{accent as sticky_accent, preview as sticky_preview, sticky_color};
 
 #[derive(Clone, Copy)]
 pub enum Operation {
+    Select(u64),
+    Menu(u64),
     Copy(u64, Option<Id>),
     Lift(u64),
     Star(u64, Option<Id>),
@@ -26,6 +30,7 @@ pub fn kind_icon(c: &Item) -> (&'static str, Color32) {
         Kind::Shot => ("scan", rgb(0x337df4)),
         Kind::Image => ("image", rgb(0x9165e7)),
         Kind::Link => ("link", rgb(0x16a37d)),
+        Kind::Sticky => ("notebook-pen", sticky::accent(c.color)),
         Kind::Text if c.is_code() => ("code-xml", rgb(0x8453d5)),
         Kind::Text => (
             "type",
@@ -58,13 +63,13 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
         (r.width() * 0.121).clamp(25., 33.)
     };
     for (i, (name, tooltip)) in [
-        ("ellipsis", "查看详情"),
+        ("ellipsis", "更多操作"),
         (
             "copy",
-            if entry.kind == Kind::File {
-                "复制文件"
-            } else {
-                "复制"
+            match entry.kind {
+                Kind::File => "复制文件",
+                Kind::Sticky => "复制内容",
+                _ => "复制",
             },
         ),
         (
@@ -166,11 +171,13 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
             }
             _ => icon(p, name, c, 19. * bump, tint),
         }
-        if res.clicked() {
+        if res.secondary_clicked() {
+            result = Some(Operation::Menu(entry.id));
+        } else if res.clicked() {
             result = Some(match i {
                 1 => Operation::Copy(entry.id, Some(res.id)),
                 2 => Operation::Star(entry.id, Some(res.id)),
-                _ => Operation::Detail(entry.id),
+                _ => Operation::Menu(entry.id),
             });
         }
     }
@@ -251,6 +258,7 @@ impl Paper {
 
 pub struct Tile<'a> {
     pub entry: &'a Item,
+    pub sticky: Option<&'a StickyData>,
     pub photo: Option<&'a TextureHandle>,
     pub art: &'a Art,
     pub r: Rect,
@@ -267,10 +275,12 @@ impl Tile<'_> {
             ui.interact(r, ui.id().with(key), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab)
                 .on_hover_text(if self.entry.kind.image() {
-                    "单击查看 · 双击置顶 · 拖到聊天或文件夹"
+                    "双击置顶 · 右键更多操作 · 拖到聊天或文件夹"
                 } else {
-                    "单击查看 · 拖到聊天或文件夹"
+                    "双击查看详情 · 拖到聊天或文件夹"
                 })
+        } else if self.entry.kind == Kind::Sticky {
+            area(ui, key, r, "双击移到桌面 · 右键更多操作")
         } else {
             area(ui, key, r, "")
         }
@@ -282,7 +292,12 @@ impl Tile<'_> {
         let p = ui.painter();
         let mut op = None;
         let body = Rect::from_min_max(r.min, r.max - vec2(136., 0.));
-        let res = self.body(ui, body);
+        let res = self.body(ui, body).union(area(
+            ui,
+            ("row-tail", entry.id),
+            Rect::from_min_max(body.right_top(), r.max),
+            "",
+        ));
         if res.drag_started_by(PointerButton::Primary) {
             op = Some(Operation::Lift(entry.id));
         }
@@ -303,7 +318,9 @@ impl Tile<'_> {
         }
         let (ic, hue) = kind_icon(entry);
         let y = r.center().y;
-        if let Some(t) = photo {
+        if entry.kind == Kind::Sticky {
+            sticky::row(p, r, entry, self.sticky);
+        } else if let Some(t) = photo {
             Rotation {
                 origin: r.center(),
                 angle: 0.,
@@ -325,20 +342,22 @@ impl Tile<'_> {
             );
             icon(p, ic, pos2(r.left() + 46., y), 24., hue)
         }
-        let file_title;
-        let title = if entry.kind == Kind::File {
-            file_title = entry.name.replace(char::is_control, " ");
-            &file_title
-        } else {
-            entry.title()
-        };
-        label(
-            p,
-            pos2(r.left() + 99., y),
-            &short(p, title, font(16.), r.width() - 444.),
-            16.,
-            INK,
-        );
+        if entry.kind != Kind::Sticky {
+            let file_title;
+            let title = if entry.kind == Kind::File {
+                file_title = entry.name.replace(char::is_control, " ");
+                &file_title
+            } else {
+                entry.title()
+            };
+            label(
+                p,
+                pos2(r.left() + 99., y),
+                &short(p, title, font(16.), r.width() - 444.),
+                16.,
+                INK,
+            );
+        }
         icon(p, ic, pos2(r.right() - 314., y), 17., hue);
         label(p, pos2(r.right() - 297., y), entry.kind.label(), 14., SUB);
         label(p, pos2(r.right() - 218., y), &entry.age(), 14., DIM);
@@ -395,7 +414,13 @@ impl Tile<'_> {
             angle: pose.angle * (1. - 0.69 * amount) + 0.073 * pull,
         };
         let face = Paper::new(r, rot.angle);
-        let res = self.body(ui, face.body);
+        // Keep the footer clickable without extending the native drag
+        // target over the individual action buttons.
+        let footer = Rect::from_min_max(pos2(r.left(), r.bottom() - 43.), r.max);
+        let footer = footer.translate(rot.at(footer.center()) - footer.center());
+        let res = self
+            .body(ui, face.body)
+            .union(area(ui, ("footer", id), footer, ""));
         papers.push(face.transformed(to_screen));
         let from_editor_button = e.kind.image()
             && ctx
@@ -411,7 +436,11 @@ impl Tile<'_> {
         if res.drag_started_by(PointerButton::Primary) && !from_editor_button {
             op = Some(Operation::Lift(id));
         }
-        let radius = if e.kind == Kind::Text { 7. } else { 10. };
+        let radius = if matches!(e.kind, Kind::Text | Kind::Sticky) {
+            7.
+        } else {
+            10.
+        };
         let uv = rect(0., 0., 1., 1.);
         let spread = 17. + lift * 5.;
         let shadow_box = r
@@ -436,16 +465,18 @@ impl Tile<'_> {
         } else {
             Stroke::new(1_f32, white(194))
         };
-        let fill = if e.kind == Kind::Text {
-            paper_color(e.color)
-        } else {
-            WHITE
+        let fill = match e.kind {
+            Kind::Text => paper_color(e.color),
+            Kind::Sticky => sticky_color(e.color),
+            _ => WHITE,
         };
         rot.paper(p, r, radius, fill, edge);
         let x = r.left();
         let y = r.top();
         let w = r.width();
-        if let Some(t) = photo {
+        if e.kind == Kind::Sticky {
+            op = sticky::hang(ui, rot, r, e, self.sticky);
+        } else if let Some(t) = photo {
             let display = image_box(r);
             if e.kind == Kind::Shot && e.id != 1 {
                 rot.paper(p, display, 4., rgb(0xf7f9fc), Stroke::NONE);
@@ -469,7 +500,9 @@ impl Tile<'_> {
                 let ink = mix(INK, WHITE, t);
                 icon(&overlay, "pencil", c - vec2(17., 0.), 14., ink);
                 centered(&overlay, c + vec2(9., 0.), "标注", 13., ink);
-                if edit.clicked() {
+                if edit.secondary_clicked() {
+                    op = Some(Operation::Menu(id));
+                } else if edit.clicked() {
                     op = Some(Operation::Mark(
                         id,
                         Some(
@@ -536,6 +569,11 @@ impl Tile<'_> {
         } else {
             op
         };
+        // A checkbox owns its own click target. Its secondary click
+        // should still open this paper's menu without changing the task.
+        let actions = actions.or_else(|| {
+            (pointer && ctx.input(|i| i.pointer.secondary_clicked())).then_some(Operation::Menu(id))
+        });
         let p = ui.painter();
         let open = (pull * 1.7).clamp(0., 1.);
         if open > 0. {

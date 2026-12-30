@@ -5,6 +5,7 @@ use egui::{Id, Rect, ViewportBuilder, ViewportId, WindowLevel, vec2};
 
 pub(super) struct Tools {
     pub desktop: bool,
+    pub selected: Option<u64>,
     pub dialog: Option<Dialog>,
     pub preview: Option<(u64, egui::TextureHandle)>,
     pub editor: Option<editor::Editor>,
@@ -19,6 +20,7 @@ impl Default for Tools {
     fn default() -> Self {
         Self {
             desktop: false,
+            selected: None,
             dialog: None,
             preview: None,
             editor: None,
@@ -49,25 +51,32 @@ impl Tools {
     }
 
     pub fn previewing(&self) -> bool {
-        self.card.is_some() && matches!(self.dialog, Some(Dialog::Detail(_)))
+        self.card.is_some() && matches!(self.dialog, Some(Dialog::Detail(_) | Dialog::CardMenu(_)))
     }
 
     pub fn paper(&mut self, id: u64, bounds: Rect, action: Option<Operation>) {
-        // Also refresh while the paper swings, the list scrolls, or a delayed
-        // image click matures. Do not move the canvas under an active pen.
-        if bounds.is_positive()
-            && (matches!(action,
-            Some(Operation::Detail(key) | Operation::Delete(key) | Operation::Mark(key,_)) if key == id)
-                || (self.previewing() && self.card.is_some_and(|(key, _)| key == id)))
-        {
+        if !bounds.is_positive() {
+            return;
+        }
+        let opening = matches!(action,
+            Some(Operation::Detail(key) | Operation::Menu(key) | Operation::Delete(key) | Operation::Mark(key,_)) if key == id);
+        // When the cursor leaves the paper for its controls the paper settles
+        // by a few points. Keep that small change from flipping a panel to the
+        // other side of the screen under the cursor. Still follow scrolling.
+        let moved = self.previewing()
+            && self.card.is_some_and(|(key, old)| {
+                key == id
+                    && (old.min.distance(bounds.min) > 16. || old.max.distance(bounds.max) > 16.)
+            });
+        if opening || moved {
             self.card = Some((id, bounds));
         }
     }
 
-    pub fn annotation_bounds(&self, work: Rect) -> Rect {
+    pub fn annotation_bounds(&self, work: Rect, scale: f32) -> Rect {
         self.origin().map_or_else(
             || editor_bounds(work),
-            |card| dialogs::Placement::editor(work, card),
+            |card| dialogs::Placement::editor(work, card, scale),
         )
     }
 
@@ -146,12 +155,6 @@ impl App {
                     self.switch_mode(ctx, !self.store.data.immersive);
                 }
             }
-            PinPet => {
-                self.change(|s| s.pet_on_top = !s.pet_on_top);
-            }
-            PinLine => {
-                self.change(|s| s.desktop_on_top = !s.desktop_on_top);
-            }
             PinLibrary => {
                 // The root is the line in desktop mode. Its library's builder
                 // picks up this change even when it is currently closed.
@@ -170,6 +173,14 @@ impl App {
             }
         }
         ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    pub(super) fn card_panel_scale(&self) -> f32 {
+        if self.tools.desktop || !self.store.data.list {
+            self.store.data.rope_scale().min(1.)
+        } else {
+            1.
+        }
     }
 
     pub(super) fn editing_desktop(&self) -> bool {
@@ -206,7 +217,11 @@ impl App {
         self.windows.capture = Some((
             desktop,
             self.clock
-                + if self.windows.library || self.desk.pet_window_open() || !self.pins.is_empty() {
+                + if self.windows.library
+                    || self.desk.pet_window_open()
+                    || !self.pins.is_empty()
+                    || !self.stickies.is_empty()
+                {
                     0.12
                 } else {
                     0.
@@ -264,6 +279,16 @@ impl App {
                             }
                             if command == Finish::Pin {
                                 self.pins.request(id, desktop);
+                            } else {
+                                // Hand the exact annotated pixels to the clipboard worker.
+                                // It suppresses its own write in the history listener.
+                                let surface = if desktop {
+                                    &self.windows.desktop
+                                } else {
+                                    &self.tools
+                                };
+                                self.platform
+                                    .copy_image(img, surface.copy_source(Some(id), None));
                             }
                         } else {
                             self.edit_shot(img);
@@ -314,7 +339,19 @@ impl App {
         tools.toast = Some(toast);
     }
 
+    pub(super) fn busy_for_sweep(&self) -> bool {
+        self.tools.busy() || self.windows.desktop.busy() || self.windows.capture.is_some()
+    }
+
+    pub(super) fn clear_selection_after_sweep(&mut self) {
+        for tools in [&mut self.tools, &mut self.windows.desktop] {
+            tools.selected = None;
+            tools.card = None;
+        }
+    }
+
     pub(super) fn views(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        self.tick_sweep(ctx);
         if let Some(img) = self.windows.pending_export.take()
             && !self.export_png(&img)
         {
@@ -334,6 +371,7 @@ impl App {
             self.platform.recording(false);
             self.desk.unmount_pet();
             self.pins.unmount();
+            self.stickies.unmount();
             self.windows.mounted = false;
             return;
         }
@@ -400,6 +438,7 @@ impl App {
         }
         if self.windows.capture.is_some() {
             self.pins.unmount();
+            self.stickies.unmount();
         } else if let Err((desktop, err)) = self.pins.show(ctx, frame, &self.store) {
             let target = if desktop {
                 &mut self.windows.desktop
@@ -412,6 +451,19 @@ impl App {
                 true,
             ));
             ctx.request_repaint();
+        }
+        if self.windows.capture.is_none() && !self.stickies.is_empty() {
+            match self.stickies.show(ctx, frame, &mut self.store) {
+                Ok(true) => {
+                    self.show_latest();
+                    if self.store.data.immersive {
+                        self.desk.reveal_latest();
+                        self.summon_line(ctx);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => self.error(format!("便利贴保存失败，{e}")),
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(30));
     }
@@ -563,6 +615,20 @@ mod tests {
         windows.mounted = false;
         windows.desktop.dialog = None;
         assert!(windows.present_library());
+    }
+
+    #[test]
+    fn moving_from_a_paper_to_its_controls_keeps_the_panel_in_place() {
+        let mut tools = Tools::default();
+        let card = Rect::from_min_size(egui::pos2(512., 130.), vec2(294., 258.));
+        tools.paper(1, card, Some(Operation::Detail(1)));
+        tools.dialog = Some(Dialog::Detail(1));
+        tools.paper(1, card.translate(vec2(2., 8.)), None);
+        tools.paper(2, card.translate(vec2(315., 0.)), None);
+        assert_eq!(tools.origin(), Some(card));
+        let scrolled = card.translate(vec2(0., -48.));
+        tools.paper(1, scrolled, None);
+        assert_eq!(tools.origin(), Some(scrolled));
     }
 
     #[test]

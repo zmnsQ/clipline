@@ -43,6 +43,7 @@ pub enum Event {
     Image(RgbaImage),
     Show,
     Summon,
+    Sticky,
     #[cfg(any(windows, target_os = "macos"))]
     Menu(Action),
     Capture,

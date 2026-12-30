@@ -19,8 +19,6 @@ pub enum Action {
     Summon,
     Monitor,
     Desktop,
-    PinPet,
-    PinLine,
     PinLibrary,
     Quit,
 }
@@ -29,8 +27,6 @@ pub enum Action {
 struct State {
     monitoring: bool,
     desktop: bool,
-    pet: bool,
-    line: bool,
     library: bool,
     shortcuts: Shortcuts,
 }
@@ -40,8 +36,6 @@ impl From<&Library> for State {
         Self {
             monitoring: data.monitoring,
             desktop: data.immersive,
-            pet: data.pet_on_top,
-            line: data.desktop_on_top,
             library: data.on_top,
             shortcuts: data.shortcuts,
         }
@@ -49,14 +43,12 @@ impl From<&Library> for State {
 }
 
 impl Action {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 7] = [
         Self::Show,
         Self::Capture,
         Self::Summon,
         Self::Monitor,
         Self::Desktop,
-        Self::PinPet,
-        Self::PinLine,
         Self::PinLibrary,
         Self::Quit,
     ];
@@ -68,8 +60,6 @@ impl Action {
             Self::Summon => "唤起绳子",
             Self::Monitor => "监听剪贴板",
             Self::Desktop => "桌面模式",
-            Self::PinPet => "桌宠置顶",
-            Self::PinLine => "晾衣绳置顶",
             Self::PinLibrary => "主窗口置顶",
             Self::Quit => "退出晾剪",
         }
@@ -94,15 +84,13 @@ impl Action {
     }
 
     fn separator_before(self) -> bool {
-        matches!(self, Self::Monitor | Self::PinPet | Self::Quit)
+        matches!(self, Self::Monitor | Self::PinLibrary | Self::Quit)
     }
 
     fn checked(self, state: State) -> Option<bool> {
         match self {
             Self::Monitor => Some(state.monitoring),
             Self::Desktop => Some(state.desktop),
-            Self::PinPet => Some(state.pet),
-            Self::PinLine => Some(state.line),
             Self::PinLibrary => Some(state.library),
             _ => None,
         }
@@ -166,15 +154,13 @@ mod tests {
     }
 
     #[test]
-    fn system_menu_has_three_independent_pin_states() {
+    fn system_menu_only_exposes_the_library_pin() {
         let mut data = Library::default();
         for flags in 0..8 {
             data.pet_on_top = flags & 1 != 0;
             data.desktop_on_top = flags & 2 != 0;
             data.on_top = flags & 4 != 0;
             let state = State::from(&data);
-            assert_eq!(Action::PinPet.checked(state), Some(flags & 1 != 0));
-            assert_eq!(Action::PinLine.checked(state), Some(flags & 2 != 0));
             assert_eq!(Action::PinLibrary.checked(state), Some(flags & 4 != 0));
             assert_eq!(Action::Show.checked(state), None);
             assert_eq!(
@@ -182,7 +168,7 @@ mod tests {
                     .iter()
                     .filter(|a| a.checked(state).is_some())
                     .count(),
-                5
+                3
             );
             assert_eq!(
                 Action::ALL.iter().filter(|a| a.separator_before()).count(),

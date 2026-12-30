@@ -77,6 +77,8 @@ impl Visits {
         self.last_x = Some(x);
         self.picture = Some(placement.grip());
         self.visit = Some(Visit {
+            automatic: false,
+            dismissed: false,
             balance: Default::default(),
             start: now,
             arrival: Arrival::Placed(placement),

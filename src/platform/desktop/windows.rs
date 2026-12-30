@@ -205,8 +205,10 @@ pub struct Region {
 }
 
 impl Region {
-    pub fn update(&mut self, handle: RawWindowHandle, scale: f32, rects: &[Rect]) {
-        let Some(window) = hwnd(handle) else { return };
+    pub fn update(&mut self, handle: RawWindowHandle, scale: f32, rects: &[Rect]) -> bool {
+        let Some(window) = hwnd(handle) else {
+            return false;
+        };
         // SetWindowRgn uses the outer window origin, while egui uses the
         // client origin. They can differ while decorations are being removed.
         let mut client = POINT::default();
@@ -214,7 +216,7 @@ impl Region {
         // SAFETY: both output structs live through the synchronous Win32 calls.
         unsafe {
             if ClientToScreen(window, &mut client) == 0 || GetWindowRect(window, &mut outer) == 0 {
-                return;
+                return false;
             }
         }
         let (dx, dy) = (client.x - outer.left, client.y - outer.top);
@@ -222,20 +224,21 @@ impl Region {
             .map(|[l, t, r, b]| [l + dx, t + dy, r + dx, b + dy])
             .collect();
         if self.applied.as_ref() == Some(&areas) {
-            return;
+            return true;
         }
         let region = window_region(&areas);
         if region.is_null() {
-            return;
+            return false;
         }
         // SAFETY: Windows takes ownership of the region only on success.
         unsafe {
-            if SetWindowRgn(window, region, 1) != 0 {
-                self.applied = Some(areas);
-            } else {
+            if SetWindowRgn(window, region, 1) == 0 {
                 DeleteObject(region);
+                return false;
             }
         }
+        self.applied = Some(areas);
+        true
     }
 
     pub fn reset(&mut self, handle: RawWindowHandle) {
@@ -250,22 +253,24 @@ impl Region {
     }
 }
 
-pub(super) fn companion() -> Option<RawWindowHandle> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
-    let title: Vec<_> = PET_TITLE.encode_utf16().chain([0]).collect();
-    let mut owner = 0;
-    // SAFETY: the UTF-16 buffer is NUL-terminated. Only use a window that
-    // belongs to our own process and is owned by the UI thread.
-    let handle = unsafe {
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
-        if h.is_null()
-            || GetWindowThreadProcessId(h, &mut owner) == 0
-            || owner != std::process::id()
-        {
-            return None;
+pub(super) fn owned_window(expected: &str) -> Option<RawWindowHandle> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let title: Vec<_> = expected.encode_utf16().chain([0]).collect();
+    let mut handle = null_mut();
+    // SAFETY: the UTF-16 buffer is NUL-terminated. Skip matching titles
+    // owned by other processes, even if they are above our own window.
+    unsafe {
+        loop {
+            handle = FindWindowExW(null_mut(), handle, null(), title.as_ptr());
+            if handle.is_null() {
+                return None;
+            }
+            let mut owner = 0;
+            if GetWindowThreadProcessId(handle, &mut owner) != 0 && owner == std::process::id() {
+                break;
+            }
         }
-        h
-    };
+    }
     Some(
         raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(handle as isize)?)
             .into(),

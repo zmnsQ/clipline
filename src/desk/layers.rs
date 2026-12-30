@@ -4,7 +4,9 @@ use super::*;
 
 pub(super) fn pet_level(data: &Library, summoned: bool, picker: bool) -> Option<WindowLevel> {
     if data.immersive && picker && !data.pet_on_top {
-        return Some(WindowLevel::Normal);
+        // While the picker is open, paint over the cards when the line
+        // itself is pinned. A separate normal window would sit underneath.
+        return (!data.desktop_on_top).then_some(WindowLevel::Normal);
     }
     if !data.immersive || (!summoned && data.pet_on_top == data.desktop_on_top) {
         return None;
@@ -43,9 +45,27 @@ impl App {
                 .unwrap_or(pet_pos);
             self.receive_drop(ctx, dropped, origin);
         }
-        // A click on the line is outside a picker in another native surface.
-        if !pet_owner && self.desk.picker && ctx.input(|i| i.pointer.any_pressed()) {
+        // An unpinned picker may switch from the pet window to a pinned
+        // line. Ignore the old owner's focus loss during that handoff.
+        if pet_owner {
+            let opening = &mut self.desk.picker_active;
+            if !self.desk.picker || self.store.data.pet_on_top {
+                *opening = summon::Summon::Idle;
+            } else {
+                if !opening.active() {
+                    *opening = summon::Summon::Requested;
+                }
+                if opening.sync(true, false, ctx.input(|i| i.focused)) {
+                    ctx.send_viewport_cmd(View::Focus);
+                    ctx.request_repaint();
+                } else if !opening.active() {
+                    self.desk.picker = false;
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            }
+        } else if self.desk.picker && ctx.input(|i| i.pointer.any_pressed()) {
             self.desk.picker = false;
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
         if pet_owner
             && self.desk.grab.is_some()
@@ -109,22 +129,6 @@ impl App {
             .with_position(origin)
             .with_inner_size(vec2(work.width(), self.desk.pet_height.max(1.)));
         root.show_viewport_immediate(id, window, |ctx, _| {
-            // Let an unpinned pet present its menu above a partially covering
-            // window. Only request focus once, then dismiss on focus transfer.
-            if level == WindowLevel::Normal {
-                let opening = &mut self.desk.picker_active;
-                if !opening.active() {
-                    *opening = summon::Summon::Requested;
-                }
-                if opening.sync(true, false, ctx.input(|i| i.focused)) {
-                    ctx.send_viewport_cmd(View::Focus);
-                } else if !opening.active() {
-                    self.desk.picker = false;
-                    ctx.request_repaint_of(ViewportId::ROOT);
-                }
-            } else {
-                self.desk.picker_active = summon::Summon::Idle;
-            }
             let (drag, dropped) = desktop::incoming(ctx);
             if self.desk.pet_hover != drag {
                 self.desk.pet_hover = drag;
@@ -202,7 +206,12 @@ mod tests {
             data.on_top = mask & 8 != 0;
             let pet = pet_level(&data, false, false);
             if data.immersive && !data.pet_on_top {
-                assert_eq!(pet_level(&data, false, true), Some(WindowLevel::Normal));
+                let picker = pet_level(&data, false, true);
+                if data.desktop_on_top {
+                    assert_eq!(picker, None);
+                } else {
+                    assert_eq!(picker, Some(WindowLevel::Normal));
+                }
                 assert_eq!(
                     pet_level(&data, true, false),
                     Some(WindowLevel::AlwaysOnBottom)

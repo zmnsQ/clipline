@@ -10,21 +10,23 @@ pub enum Action {
     Show,
     Capture,
     Summon,
+    Sticky,
     Search,
     New,
     Desktop,
 }
 
 impl Action {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Show,
         Self::Capture,
         Self::Summon,
+        Self::Sticky,
         Self::Search,
         Self::New,
         Self::Desktop,
     ];
-    pub const GLOBALS: [Self; 3] = [Self::Show, Self::Capture, Self::Summon];
+    pub const GLOBALS: [Self; 4] = [Self::Show, Self::Capture, Self::Summon, Self::Sticky];
 
     pub fn global(self) -> bool {
         Self::GLOBALS.contains(&self)
@@ -35,8 +37,9 @@ impl Action {
             Self::Show => "唤起主窗口",
             Self::Capture => "截图",
             Self::Summon => "唤起绳子",
+            Self::Sticky => "新建便利贴",
             Self::Search => "搜索",
-            Self::New => "新建便签",
+            Self::New => "添加内容",
             Self::Desktop => "切换桌面模式",
         }
     }
@@ -46,6 +49,7 @@ impl Action {
             Self::Show => "show",
             Self::Capture => "capture",
             Self::Summon => "summon",
+            Self::Sticky => "sticky",
             Self::Search => "search",
             Self::New => "new",
             Self::Desktop => "desktop",
@@ -57,7 +61,7 @@ impl Action {
         let (key, mods) = match self {
             Self::Show => (Key::V, shifted),
             Self::Capture => (Key::A, shifted),
-            Self::Summon => return None,
+            Self::Summon | Self::Sticky => return None,
             Self::Search => (Key::K, CMD_OR_CTRL),
             Self::New => (Key::N, CMD_OR_CTRL),
             Self::Desktop => (Key::I, shifted),
@@ -315,6 +319,7 @@ mod tests {
         let legacy: Library = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(legacy.shortcuts, Shortcuts::default());
         assert_eq!(legacy.shortcuts[Action::Summon], None);
+        assert_eq!(legacy.shortcuts[Action::Sticky], None);
         old["shortcuts"] = serde_json::json!({"capture": "invalid key", "new": null});
         let prefs: Library = serde_json::from_value(old).unwrap();
         assert_eq!(prefs.shortcuts[Action::New], None);
@@ -326,11 +331,27 @@ mod tests {
     }
 
     #[test]
+    fn sticky_is_an_opt_in_global_action_distinct_from_adding_content() {
+        let mut legacy = serde_json::to_value(Shortcuts::default()).unwrap();
+        assert_eq!(
+            legacy.as_object_mut().unwrap().remove("sticky"),
+            Some(serde_json::Value::Null)
+        );
+        let mut keys: Shortcuts = serde_json::from_value(legacy).unwrap();
+        assert!(Action::Sticky.global() && !Action::New.global());
+        assert_eq!(keys.label(Action::Sticky), "未设置");
+        assert_ne!(keys[Action::New], None);
+        keys[Action::Sticky] = keys[Action::New];
+        assert!(keys.validate().unwrap_err().contains("新建便利贴"));
+    }
+
+    #[test]
     fn disabled_and_reassigned_actions_survive_restart() {
         let temp = tempfile::tempdir().unwrap();
         let mut keys = Shortcuts::default();
         keys[Action::Capture] = None;
         keys[Action::Summon] = Binding::from_key(Key::R, Mods::CTRL | Mods::ALT).ok();
+        keys[Action::Sticky] = Some(Binding::from_key(Key::S, Mods::CTRL | Mods::ALT).unwrap());
         keys[Action::New] = Binding::from_key(Key::Num3, Mods::COMMAND).ok();
         let mut store = Store::open(temp.path().to_owned()).unwrap();
         store.change(|s| s.shortcuts = keys).unwrap();

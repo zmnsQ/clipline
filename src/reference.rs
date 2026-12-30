@@ -7,6 +7,8 @@ use std::{
     time::Duration,
 };
 
+mod controls;
+
 #[derive(Default)]
 pub(super) struct Pins {
     pending: Option<(u64, bool)>,
@@ -23,7 +25,8 @@ impl Pins {
     }
 
     pub fn unmount(&self) {
-        for (_, photo) in &self.open {
+        for (id, photo) in &self.open {
+            platform::desktop::forget_reference(&title(*id));
             photo.lock().unwrap().mounted = false;
         }
     }
@@ -34,8 +37,14 @@ impl Pins {
         frame: &eframe::Frame,
         store: &Store,
     ) -> Result<(), (bool, image::ImageError)> {
-        self.open
-            .retain(|(id, p)| !p.lock().unwrap().closed && store.data.find(*id).is_some());
+        self.open.retain(|(id, p)| {
+            let keep = !p.lock().unwrap().closed
+                && (store.data.find(*id).is_some() || store.swept_item(*id).is_some());
+            if !keep {
+                platform::desktop::forget_reference(&title(*id));
+            }
+            keep
+        });
         let mut result = Ok(());
         if let Some((id, desktop)) = self.pending.take() {
             if let Some((_, existing)) = self.open.iter().find(|(key, _)| *key == id) {
@@ -61,7 +70,7 @@ impl Pins {
                         let occupied: Vec<_> = self
                             .open
                             .iter()
-                            .map(|(_, p)| p.lock().unwrap().bounds)
+                            .map(|(_, p)| p.lock().unwrap().occupied())
                             .collect();
                         let top = if desktop {
                             crate::desk::HEIGHT * store.data.rope_scale()
@@ -76,9 +85,10 @@ impl Pins {
             }
         }
         for (id, photo) in &self.open {
+            let title = title(*id);
             let viewport = ViewportId::from_hash_of(("reference", id));
             let mut window = ViewportBuilder::default()
-                .with_title("Clipline · 参考图")
+                .with_title(&title)
                 .with_decorations(false)
                 .with_titlebar_shown(false)
                 .with_resizable(false)
@@ -90,8 +100,8 @@ impl Pins {
                 if !p.mounted {
                     p.mounted = true;
                     window = window
-                        .with_position(p.bounds.min)
-                        .with_inner_size(p.bounds.size())
+                        .with_position(p.surface.min)
+                        .with_inner_size(p.surface.size())
                         .with_active(p.focus);
                 } else if p.focus {
                     ctx.request_repaint_of(viewport);
@@ -99,50 +109,63 @@ impl Pins {
             }
             let photo = Arc::clone(photo);
             ctx.show_viewport_deferred(viewport, window, move |ctx, _| {
-                photo.lock().unwrap().render(ctx);
+                photo.lock().unwrap().render(ctx, &title);
             });
         }
         result
     }
 }
 
+fn title(id: u64) -> String {
+    format!("Clipline · 参考图 #{id}")
+}
+
 struct Photo {
     image: TextureHandle,
-    work: Rect,
-    bounds: Rect,
-    anchor: Pos2,
-    resizing_until: f64,
+    // A stable transparent surface contains both the image and its controls.
+    // Only these two shapes participate in native hit testing.
+    surface: Rect,
+    foot: Pos2,
     initial: Vec2,
+    limits: [f32; 2],
     zoom: f32,
-    opacity: u8,
+    opacity: f32,
+    shown_zoom: f32,
+    shown_opacity: f32,
+    corner: Option<CornerDrag>,
     focus: bool,
     mounted: bool,
     closed: bool,
     controls_until: f64,
+    over: bool,
 }
 
 const MIN_SIZE: Vec2 = vec2(174., 76.);
+const MIN_OPACITY: f32 = 15.;
+const FOOTER: f32 = 64.;
+const WIDTH: f32 = 438.;
 
-const MIN_OPACITY: u8 = 15;
+struct CornerDrag {
+    from: Pos2,
+    zoom: f32,
+    axis: Vec2,
+}
 
-/// One compact row on wide pins, two short rows on narrow selections.
-fn control_bars(frame: Rect) -> (Rect, Rect) {
-    let x = frame.center().x;
-    if frame.width() >= 362. {
-        let y = frame.bottom() - 28.;
-        (center(x - 83., y, 180., 36.), center(x + 94., y, 158., 36.))
-    } else {
-        let h = ((frame.height() - 12.) * 0.5).clamp(30., 36.);
-        let bottom = frame.bottom() - ((frame.height() - 2. * h - 4.) * 0.5).clamp(4., 10.);
-        (
-            center(x, bottom - h * 1.5 - 4., 158., h),
-            center(x, bottom - h * 0.5, 158., h),
-        )
+impl CornerDrag {
+    fn at(&self, pos: Pos2) -> f32 {
+        self.zoom + (pos - self.from).dot(self.axis) / self.axis.length_sq().max(1.)
     }
 }
 
-fn opacity_track(bar: Rect) -> std::ops::RangeInclusive<f32> {
-    bar.left() + 33. ..=bar.right() - 53.
+// Exponential following stays continuous on repeated shortcuts and when
+// reversing a slider. Limit the first dt after an idle viewport wakes up.
+fn follow(value: &mut f32, target: f32, dt: f32, tau: f32, tolerance: f32) -> bool {
+    if (*value - target).abs() <= tolerance || tau <= 0. {
+        *value = target;
+        return false;
+    }
+    *value += (target - *value) * (1. - (-dt.clamp(0.001, 0.035) / tau).exp());
+    true
 }
 
 fn fit(image: Vec2, work: Vec2) -> Vec2 {
@@ -231,239 +254,222 @@ impl Input {
 impl Photo {
     fn new(image: TextureHandle, work: Rect, top: f32, occupied: &[Rect]) -> Self {
         let initial = fit(image.size_vec2(), work.size());
-        let bounds = placement(work, initial, top, occupied);
+        let usable = Rect::from_min_max(work.min, work.max - vec2(0., FOOTER));
+        let placed = placement(usable, initial, top, occupied);
+        let limit = vec2(work.width() * 0.96, placed.bottom() - work.top());
+        let max = (limit / initial).min_elem().clamp(1., 6.);
+        let min = (MIN_SIZE / initial).min_elem().clamp(0.08, 1.);
+        // Allocate just the largest reachable image, with room for the pill.
+        // No frame changes, resizes or window recreation during a gesture.
+        let extent = initial * max;
+        let size = vec2((WIDTH + 16.).max(extent.x), extent.y + FOOTER)
+            .ceil()
+            .min(work.size());
+        let left = (placed.center().x - 0.5 * size.x)
+            .round()
+            .clamp(work.left(), (work.right() - size.x).max(work.left()));
+        let surface = Rect::from_min_size(
+            pos2(left, (placed.bottom() + FOOTER - size.y).max(work.top())),
+            size,
+        );
+        let foot = pos2(placed.center().x - left, size.y - FOOTER);
         Self {
             image,
-            work,
+            surface,
+            foot,
             initial,
-            bounds,
-            anchor: bounds.center(),
-            resizing_until: 0.,
+            limits: [min, max],
             zoom: 1.,
-            opacity: 100,
+            shown_zoom: 1.,
+            opacity: 100.,
+            shown_opacity: 100.,
+            corner: None,
             mounted: false,
             closed: false,
             focus: true,
             controls_until: 0.,
+            over: false,
         }
     }
 
-    fn render(&mut self, ctx: &Context) {
+    fn picture(&self, frame: Rect) -> Rect {
+        let size = (self.initial * self.shown_zoom).min(frame.size());
+        let half = 0.5 * size.x;
+        let x = self.foot.x.clamp(
+            frame.left() + half,
+            (frame.right() - half).max(frame.left() + half),
+        );
+        Rect::from_center_size(pos2(x, self.foot.y - size.y * 0.5), size)
+    }
+
+    fn occupied(&self) -> Rect {
+        let frame = Rect::from_min_size(Pos2::ZERO, self.surface.size());
+        self.picture(frame)
+            .union(self.bar(frame))
+            .translate(self.surface.min.to_vec2())
+    }
+
+    fn bar(&self, frame: Rect) -> Rect {
+        let pad = WIDTH * 0.5 + 6.;
+        let x = self.foot.x.clamp(
+            frame.left() + pad,
+            (frame.right() - pad).max(frame.left() + pad),
+        );
+        center(x, self.foot.y + 32., WIDTH, 44.)
+    }
+
+    fn render(&mut self, ctx: &Context, title: &str) {
         let focus = std::mem::take(&mut self.focus);
         if focus {
             ctx.send_viewport_cmd(View::Minimized(false));
             ctx.send_viewport_cmd(View::Focus);
         }
-        let (now, actual, hovered) = ctx.input(|i| {
+        let pos = platform::desktop::reference_pointer(ctx, title);
+        let (now, dt, actual, held) = ctx.input(|i| {
             (
                 i.time,
-                i.viewport().outer_rect,
-                i.pointer.hover_pos().is_some(),
+                i.stable_dt,
+                i.viewport().inner_rect,
+                i.pointer.primary_down(),
             )
         });
-        // Position and size notifications can arrive separately. Only an
-        // independent native move should change the next zoom's fixed point.
-        if let Some(r) = actual.filter(|r| r.is_positive())
-            && now >= self.resizing_until
-        {
-            if (r.min - self.bounds.min).abs().max_elem() > 1. {
-                self.anchor = r.center();
-            }
-            self.bounds = r;
-        }
-        let mut input = ctx.input_mut(Input::read);
-        if focus || input.reset || input.steps != 0. {
-            self.controls_until = now + 1.35;
-            ctx.request_repaint_after(Duration::from_millis(1360));
+        if let Some(r) = actual.filter(|r| r.is_positive()) {
+            self.surface = Rect::from_min_size(r.min, self.surface.size());
         }
         let id = ctx.viewport_id().0;
+        let mut input = ctx.input_mut(Input::read);
+        let frame = ctx.screen_rect();
+        let before = self.picture(frame);
+        let bar = self.bar(frame);
+        let hover = pos.is_some_and(|p| before.contains(p) || bar.contains(p));
+        if focus || input.reset || input.steps != 0. {
+            self.controls_until = now + 1.35;
+        } else if self.over && !hover {
+            // Keep controls alive while crossing the click-through gap.
+            self.controls_until = self.controls_until.max(now + 0.48);
+        }
+        self.over = hover;
+        if !hover && now < self.controls_until {
+            ctx.request_repaint_after(Duration::from_secs_f64(self.controls_until - now));
+        }
         let alpha = motion::fade(
             ctx,
             id.with("controls"),
-            hovered || ctx.is_being_dragged(id.with("opacity")) || now < self.controls_until,
+            hover || held || now < self.controls_until,
             0.16,
         );
+        let mut hits = Vec::new();
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            let frame = ui.max_rect();
-            let (meter, zoom) = control_bars(frame);
+            let corners = self.corners(before);
             let drag = ui
-                .interact(frame, id.with("move"), Sense::click_and_drag())
+                .interact(before, id.with("move"), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab);
-            // The overlay can still be fading in on the first press. Never
-            // hand a control gesture to the window manager as a move.
             if drag.drag_started_by(PointerButton::Primary)
                 && !ctx.input(|i| {
                     i.pointer
                         .press_origin()
-                        .is_some_and(|p| meter.contains(p) || zoom.contains(p))
+                        .is_some_and(|p| corners.iter().any(|r| r.contains(p)))
                 })
             {
-                self.resizing_until = 0.;
                 ctx.send_viewport_cmd(View::StartDrag);
             }
-            let slider = self.opacity_input(ui, meter);
-            // Draw once into the transparent native surface. An opaque white
-            // backing or a second translucent layer would wash out the work
-            // underneath. The controls retain their own independent alpha.
+            for (index, hit) in corners.into_iter().enumerate() {
+                let res = ui
+                    .interact(hit, id.with(("corner", index)), Sense::drag())
+                    .on_hover_cursor(if index == 0 || index == 3 {
+                        CursorIcon::ResizeNwSe
+                    } else {
+                        CursorIcon::ResizeNeSw
+                    });
+                if res.drag_started_by(PointerButton::Primary)
+                    && let Some(from) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    let sign = if index % 2 == 0 { -1. } else { 1. };
+                    // The top grips follow the diagonal; pulling the bottom
+                    // corners horizontally keeps the lower edge stationary.
+                    let axis = vec2(
+                        sign * self.initial.x * 0.5,
+                        if index < 2 { -self.initial.y } else { 0. },
+                    );
+                    self.corner = Some(CornerDrag {
+                        from,
+                        zoom: self.shown_zoom,
+                        axis,
+                    });
+                }
+            }
+            if let Some(ref corner) = self.corner
+                && let Some(point) = ui.input(|i| i.pointer.interact_pos())
+            {
+                self.zoom = corner.at(point);
+            }
+            let mut adjusting = self.corner.is_some();
+            if !held {
+                self.corner = None;
+            }
+            if alpha > 0.001 {
+                adjusting |= self.controls(ui, bar, alpha, &mut input);
+                crate::desk::rounded_hits(&mut hits, bar, 22., ctx.pixels_per_point());
+            }
+            if input.reset {
+                self.zoom = 1.;
+            } else if input.steps != 0. {
+                self.zoom *= 1.15_f32.powf(input.steps);
+            }
+            self.zoom = self.zoom.clamp(self.limits[0], self.limits[1]);
+            let tau = if !motion::enabled(ctx) {
+                0.
+            } else if adjusting {
+                0.016
+            } else {
+                0.052
+            };
+            let resizing = follow(&mut self.shown_zoom, self.zoom, dt, tau, 0.00025);
+            let fading = follow(&mut self.shown_opacity, self.opacity, dt, tau, 0.07);
+            if resizing || fading {
+                ctx.request_repaint();
+            }
+            let photo = self.picture(frame);
+            hits.push(photo);
             let mut p = ui.painter().clone();
-            p.set_opacity(f32::from(self.opacity) / 100.);
-            let r = contain(&self.image, frame);
-            image(&p, &self.image, r);
+            p.set_opacity(self.shown_opacity / 100.);
+            image(&p, &self.image, photo);
             p.rect_stroke(
-                r,
-                6,
+                photo,
+                1,
                 Stroke::new(1_f32, Color32::from_black_alpha(30)),
                 StrokeKind::Inside,
             );
-            if alpha > 0.001 {
-                self.paint_opacity(ui, meter, &slider, alpha);
-                self.controls(ui, zoom, alpha, &mut input);
+            if alpha > 0.001 && photo.size().min_elem() >= 25. {
+                let p = ui.painter();
+                for hit in self.corners(photo) {
+                    p.circle_filled(hit.center(), 4., WHITE.gamma_multiply(alpha));
+                    p.circle_stroke(
+                        hit.center(),
+                        3.7,
+                        Stroke::new(1.2_f32, BLUE.gamma_multiply(alpha)),
+                    );
+                }
             }
         });
         if input.close {
             self.closed = true;
             ctx.request_repaint_of(ViewportId::ROOT);
-            return;
-        }
-        let min = (MIN_SIZE / self.initial).min_elem().clamp(0.08, 1.);
-        let max = (self.work.size() * 0.96 / self.initial).min_elem().max(1.);
-        if input.reset {
-            self.zoom = 1.;
-        } else if input.steps != 0. {
-            self.zoom = (self.zoom * 1.15_f32.powf(input.steps)).clamp(min, max);
-        }
-        let zoom = motion::glide(ctx, id.with("zoom"), self.zoom, 0.135);
-        let next = bounds(self.work, self.anchor, self.initial * zoom);
-        if (next.size() - self.bounds.size()).abs().max_elem() >= 1. {
-            ctx.send_viewport_cmd(View::InnerSize(next.size()));
-            ctx.send_viewport_cmd(View::OuterPosition(next.min));
-            self.resizing_until = now + 0.14;
-            self.bounds = next;
+        } else {
+            platform::desktop::reference_mask(ctx, title, &hits);
         }
     }
 
-    fn opacity_input(&mut self, ui: &Ui, bar: Rect) -> Response {
-        let id = ui.ctx().viewport_id().0;
-        let y = bar.center().y;
-        let track = opacity_track(bar);
-        let hit =
-            Rect::from_x_y_ranges(*track.start() - 9. ..=*track.end() + 9., y - 15. ..=y + 15.);
-        let slider = ui
-            .interact(hit, id.with("opacity"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::ResizeHorizontal);
-        if (slider.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())
-            || slider.clicked_by(PointerButton::Primary)
-            || slider.drag_stopped_by(PointerButton::Primary))
-            && let Some(pos) = slider.interact_pointer_pos()
-        {
-            self.opacity = remap_clamp(pos.x, track, f32::from(MIN_OPACITY)..=100.).round() as u8;
-            slider.request_focus();
-        }
-        if slider.has_focus() {
-            let change = ui.input_mut(|i| {
-                i32::from(i.consume_key(Modifiers::NONE, Key::ArrowRight))
-                    - i32::from(i.consume_key(Modifiers::NONE, Key::ArrowLeft))
-            });
-            self.opacity =
-                (i32::from(self.opacity) + change).clamp(i32::from(MIN_OPACITY), 100) as u8;
-        }
-        ui.interact(
-            center(bar.left() + 13., y, 21., 28.),
-            id.with("eye"),
-            Sense::hover(),
-        )
-        .on_hover_text("拖动调节不透明度");
-        if area(
-            ui,
-            (id, "opacity-reset"),
-            center(bar.right() - 22., y, 43., 30.),
-            "恢复不透明度到 100%",
-        )
-        .clicked()
-        {
-            self.opacity = 100;
-        }
-        slider
-    }
-
-    fn paint_opacity(&self, ui: &Ui, bar: Rect, slider: &Response, alpha: f32) {
-        let mut p = ui.painter().clone();
-        p.set_opacity(alpha);
-        shadow(&p, bar, 18);
-        p.rect_filled(bar, 18, white(246));
-        let y = bar.center().y;
-        let track = opacity_track(bar);
-        let x = remap(
-            f32::from(self.opacity),
-            f32::from(MIN_OPACITY)..=100.,
-            track.clone(),
-        );
-        let knob = pos2(x, y);
-        let t = motion::hover(
-            ui.ctx(),
-            slider.id.with("hover"),
-            slider.hovered() || slider.dragged(),
-        );
-        icon(&p, "eye", pos2(bar.left() + 15., y), 16., SUB);
-        p.line_segment(
-            [pos2(*track.start(), y), pos2(*track.end(), y)],
-            Stroke::new(4_f32, EDGE),
-        );
-        p.line_segment([pos2(*track.start(), y), knob], Stroke::new(4_f32, BLUE));
-        p.circle_filled(knob, 10., BLUE.gamma_multiply(0.14 * t));
-        p.circle_filled(knob, 6. + t, BLUE);
-        p.circle_filled(knob, 3.5 + t, WHITE);
-        centered(
-            &p,
-            pos2(bar.right() - 25., y),
-            &format!("{}%", self.opacity),
-            12.,
-            BLUE,
-        );
-    }
-
-    fn controls(&self, ui: &Ui, bar: Rect, alpha: f32, input: &mut Input) {
-        let mut p = ui.painter().clone();
-        p.set_opacity(alpha);
-        shadow(&p, bar, 18);
-        p.rect_filled(bar, 18, white(246));
-        let y = bar.center().y;
-        let id = ui.ctx().viewport_id().0;
-        for (idx, (name, offset, width)) in [
-            ("minus", -59., 30.),
-            ("reset", -16., 54.),
-            ("plus", 27., 30.),
-            ("x", 59., 30.),
+    fn corners(&self, photo: Rect) -> [Rect; 4] {
+        let size = photo.size().min_elem().min(36.) * 0.48;
+        let r = photo.shrink(size * 0.5);
+        [
+            r.left_top(),
+            r.right_top(),
+            r.left_bottom(),
+            r.right_bottom(),
         ]
-        .into_iter()
-        .enumerate()
-        {
-            let hit = center(bar.center().x + offset, y, width, 30.);
-            let res = area(ui, (id, name), hit, "");
-            let t = motion::hover(ui.ctx(), id.with(name), res.hovered());
-            let tint = if idx == 3 { RED } else { BLUE };
-            p.rect_filled(hit, 15, tint.gamma_multiply(t * 0.10));
-            let color = motion::mix(INK, tint, t);
-            if idx == 1 {
-                centered(
-                    &p,
-                    hit.center(),
-                    &format!("{:.0}%", self.zoom * 100.),
-                    13.,
-                    color,
-                );
-            } else {
-                icon(&p, name, hit.center(), 17., color);
-            }
-            if res.clicked() {
-                match idx {
-                    0 => input.steps -= 1.,
-                    1 => input.reset = true,
-                    2 => input.steps += 1.,
-                    _ => input.close = true,
-                }
-            }
-        }
+        .map(|c| Rect::from_center_size(c, Vec2::splat(size)))
     }
 }
 
@@ -509,68 +515,147 @@ mod tests {
     }
 
     #[test]
-    fn opacity_and_zoom_controls_never_overlap_even_at_minimum_size() {
-        for size in [
-            MIN_SIZE,
-            vec2(280., 460.),
-            vec2(362., 76.),
-            vec2(640., 420.),
-        ] {
-            let pin = Rect::from_min_size(pos2(5., 90.), size);
-            let (opacity, zoom) = control_bars(pin);
-            assert!(pin.shrink(3.).contains_rect(opacity));
-            assert!(pin.shrink(3.).contains_rect(zoom));
-            assert!(!opacity.intersects(zoom));
-            assert!(!opacity_track(opacity).is_empty());
-        }
-    }
-
-    #[test]
-    fn dragging_opacity_does_not_move_or_zoom_either_pin() {
+    fn zoom_eases_through_intermediate_frames_without_native_window_resizes() {
         let ctx = Context::default();
-        motion::set_enabled(&ctx, false);
-        let frame = rect(0., 0., 640., 420.);
         let img = ctx.load_texture(
             "test",
-            ColorImage::filled([3, 2], WHITE),
+            ColorImage::filled([300, 200], WHITE),
             TextureOptions::LINEAR,
         );
-        let mut first = Photo::new(img.clone(), frame, 0., &[]);
-        let second = Photo::new(img, frame, 0., &[]);
-        let mut step = |events| {
+        let mut photo = Photo::new(img, rect(-1440., 25., 1440., 875.), 0., &[]);
+        let surface = photo.surface;
+        let frame = Rect::from_min_size(Pos2::ZERO, surface.size());
+        let bar = photo.bar(frame);
+        let initial = photo.picture(frame);
+        let mut step = |i, events| {
             let input = RawInput {
+                time: Some(i as f64 / 60.),
                 screen_rect: Some(frame),
                 events,
                 ..Default::default()
             };
-            let out = ctx.run(input, |ctx| first.render(ctx));
+            let out = ctx.run(input, |ctx| photo.render(ctx, "test-pin-zoom"));
             assert!(
                 !out.viewport_output
                     .values()
                     .flat_map(|v| &v.commands)
-                    .any(|v| matches!(v, View::StartDrag))
+                    .any(|v| matches!(
+                        v,
+                        View::StartDrag | View::InnerSize(_) | View::OuterPosition(_)
+                    ))
             );
-            assert_eq!(first.zoom, 1.);
-            assert_eq!(second.opacity, 100);
-            first.opacity
+            assert_eq!(bar, photo.bar(frame));
+            assert_eq!(surface, photo.surface);
+            let image = photo.picture(frame);
+            assert!(frame.contains_rect(image) && frame.contains_rect(bar));
+            assert!((image.bottom() - initial.bottom()).abs() < 0.01);
+            assert!(image.bottom() < bar.top());
+            image.width()
         };
-        let (bar, _) = control_bars(frame);
-        let track = opacity_track(bar);
-        let high = pos2(*track.end(), bar.center().y);
-        let low = pos2(*track.start() - 30., bar.top() - 40.);
-        let reset = pos2(bar.right() - 20., bar.center().y);
-        let press = |pos, pressed| Event::PointerButton {
+        step(0, vec![]);
+        let key = Event::Key {
+            key: Key::Plus,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut w = step(1, vec![key]);
+        assert!(w > initial.width() && w < initial.width() * 1.15);
+        for i in 2..=36 {
+            let next = step(i, vec![]);
+            assert!(next >= w);
+            w = next;
+        }
+        assert!((w - initial.width() * 1.15).abs() < 0.01);
+        let at = bar.left_center() + vec2(225., 0.);
+        step(37, vec![Event::PointerMoved(at), press(at, true)]);
+        step(38, vec![press(at, false)]);
+        for i in 39..=70 {
+            w = step(i, vec![]);
+        }
+        assert_eq!(w, initial.width());
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn both_sliders_and_the_corner_grips_keep_the_pill_fixed() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let img = ctx.load_texture(
+            "test",
+            ColorImage::filled([300, 200], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut photo = Photo::new(img, rect(0., 0., 1280., 720.), 0., &[]);
+        let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+        let bar = photo.bar(frame);
+        let at = |x| bar.left_center() + vec2(x, 0.);
+        let mut step = |events| {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(frame),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| photo.render(ctx, "test-pin-controls"),
+            );
+            assert!(
+                !out.viewport_output
+                    .values()
+                    .flat_map(|v| &v.commands)
+                    .any(|v| matches!(
+                        v,
+                        View::StartDrag | View::InnerSize(_) | View::OuterPosition(_)
+                    ))
+            );
+            assert_eq!(bar, photo.bar(frame));
+            (photo.shown_zoom, photo.shown_opacity, photo.picture(frame))
         };
+        let high = at(347.);
         step(vec![Event::PointerMoved(high)]);
-        assert_eq!(step(vec![press(high, true)]), 100);
-        assert_eq!(step(vec![Event::PointerMoved(low)]), MIN_OPACITY);
-        assert_eq!(step(vec![press(low, false)]), MIN_OPACITY);
+        step(vec![press(high, true)]);
+        let low = at(278.);
+        let (zoom, opacity, _) = step(vec![Event::PointerMoved(low)]);
+        assert_eq!((zoom, opacity), (1., MIN_OPACITY));
+        step(vec![press(low, false)]);
+        let reset = at(372.);
         step(vec![Event::PointerMoved(reset), press(reset, true)]);
-        assert_eq!(step(vec![press(reset, false)]), 100);
+        assert_eq!(step(vec![press(reset, false)]).1, 100.);
+        let first = at(73.);
+        let last = at(108.);
+        step(vec![Event::PointerMoved(first), press(first, true)]);
+        let (zoom, opacity, image) = step(vec![Event::PointerMoved(last)]);
+        assert!(zoom > 1. && opacity == 100.);
+        step(vec![press(last, false)]);
+        let grip = image.left_top() + vec2(8., 8.);
+        step(vec![Event::PointerMoved(grip), press(grip, true)]);
+        let smaller = step(vec![Event::PointerMoved(grip + vec2(30., 30.))]);
+        assert!(smaller.0 < zoom);
+        assert_eq!(smaller.1, 100.);
+    }
+
+    #[test]
+    fn opacity_ramps_continuously_and_reverses_without_a_jump() {
+        let mut value = 100.;
+        for _ in 0..4 {
+            let previous = value;
+            assert!(follow(&mut value, MIN_OPACITY, 1. / 60., 0.052, 0.07));
+            assert!(value < previous && value > MIN_OPACITY);
+        }
+        let previous = value;
+        assert!(follow(&mut value, 100., 1. / 60., 0.052, 0.07));
+        assert!(value > previous && value < 100.);
+        assert!(!follow(&mut value, MIN_OPACITY, 0.16, 0., 0.07));
+        assert_eq!(value, MIN_OPACITY);
     }
 
     #[test]

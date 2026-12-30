@@ -2,11 +2,7 @@
 //! Deadlines are absolute. Neither a sleeping pet nor a parked cursor needs
 //! a stream of animation frames.
 use super::*;
-use crate::{
-    motion::smooth,
-    pet::Frame,
-    platform::approach::{Sample, Watch},
-};
+use crate::{motion::smooth, pet::Frame, platform::approach::Sample};
 
 const NOTICE: f32 = 177.;
 const MEET: f32 = 214.;
@@ -14,7 +10,6 @@ const STEP: f32 = 82.;
 
 #[derive(Default)]
 pub(super) struct Life {
-    watch: Watch,
     routine: Routine,
     pub(super) pose: Acting,
 }
@@ -90,6 +85,9 @@ impl Tick {
 enum Action {
     Walk(Walk),
     Glance(f32),
+    Listen(f32),
+    Follow(f32),
+    Sniff(f32),
     Stretch(f32),
     Nod(f32),
     Nap(f32),
@@ -189,6 +187,41 @@ impl Action {
                 out.pose.moving = progress > 0. && progress < 1.;
                 out.animate();
             }
+            // Short, seated gestures share the idle rig instead of changing
+            // the entire pose. Each curve starts and ends with zero velocity.
+            Self::Listen(seconds) | Self::Follow(seconds) | Self::Sniff(seconds)
+                if age < seconds =>
+            {
+                let t = age / seconds;
+                let side = if right { 1. } else { -1. };
+                let ramp = |start: f32, end: f32| smooth((t - start) / (end - start));
+                let pulse = |a, b, c, d| ramp(a, b) * (1. - ramp(c, d));
+                let look = match self {
+                    Self::Listen(_) => {
+                        // A little tilt, a pause, then a smaller tilt the other way.
+                        let a = pulse(0., 0.18, 0.34, 0.57);
+                        let b = pulse(0.41, 0.63, 0.77, 1.);
+                        vec2(0.91 * a - 0.58 * b, -0.48 * a - 0.20 * b)
+                    }
+                    Self::Follow(_) => {
+                        // Follow an arc with the eyes before settling at home.
+                        let f = ramp(0.08, 0.81);
+                        let weight = pulse(0., 0.15, 0.80, 1.);
+                        vec2(
+                            0.82 - 1.64 * f,
+                            -0.24 - 0.73 * (std::f32::consts::PI * f).sin(),
+                        ) * weight
+                    }
+                    _ => {
+                        let lean = pulse(0., 0.26, 0.69, 1.);
+                        let nose = 0.28 * pulse(0.24, 0.33, 0.35, 0.44)
+                            + 0.2 * pulse(0.48, 0.56, 0.59, 0.68);
+                        vec2(0.36 * lean, 0.67 * lean + nose)
+                    }
+                };
+                out.pose.look = look * vec2(side, 1.);
+                out.animate();
+            }
             Self::Glance(seconds) if age < seconds => {
                 let gaze = smooth(age / 0.31) * smooth((seconds - age) / 0.30);
                 out.pose.frame = Frame::Look(right);
@@ -244,18 +277,21 @@ impl Routine {
         // Weight short walks at 30%. The remaining choices stay home.
         // Don't go straight back to sleep after waking from a long nap.
         let rng = &mut self.rng;
-        let choice = rng.u8(0..if self.napped { 8 } else { 10 });
-        self.napped = choice >= 8;
+        let choice = rng.u8(0..if self.napped { 17 } else { 20 });
+        self.napped = choice >= 17;
         self.right = rng.bool();
         match choice {
-            0..=2 => {
+            0..=5 => {
                 let walk = Walk::choose(home, size, rng);
                 self.right = walk.delta.x > 0.;
                 Action::Walk(walk)
             }
-            3..=4 => Action::Glance(1.2 + rng.f32() * 2.8),
-            5..=6 => Action::Stretch(1.7 + rng.f32() * 1.2),
-            7 => Action::Nod(1.55 + rng.f32() * 1.3),
+            6..=7 => Action::Glance(1.2 + rng.f32() * 2.8),
+            8..=9 => Action::Stretch(1.7 + rng.f32() * 1.2),
+            10 => Action::Nod(1.55 + rng.f32() * 1.3),
+            11..=12 => Action::Listen(1.5 + rng.f32() * 1.1),
+            13..=14 => Action::Follow(1.8 + rng.f32() * 1.3),
+            15..=16 => Action::Sniff(1.4 + rng.f32() * 0.65),
             _ => Action::Nap(17. + rng.f32() * 32.),
         }
     }
@@ -421,7 +457,13 @@ impl Routine {
             }
             self.walked = (self.walked + shift.length() / STEP) % 1.;
             out.pose.frame = Frame::Trot(self.right, (self.walked * 4.) as usize);
-            out.pose.raised = 4.2 * (self.walked * std::f32::consts::TAU).sin().powi(2);
+            // Only the airborne stride lifts from the floor. The other
+            // three cels already describe the vertical recoil of the gait.
+            out.pose.raised = 1.6
+                * (self.walked * std::f32::consts::PI * 4.)
+                    .min(std::f32::consts::PI)
+                    .sin()
+                    .powi(2);
         }
         self.speed = speed;
         self.at = Some(out.at);
@@ -456,7 +498,7 @@ impl App {
             || ctx.input(|i| i.pointer.primary_down());
         let life = &mut self.desk.life;
         let at = life.routine.at.unwrap_or(home);
-        let mut pointer = life.watch.sample(ctx, ped, at);
+        let mut pointer = self.desk.watch.sample(ctx, ped, at);
         if hover && let Some(pos) = desktop::pointer(frame, ctx) {
             pointer = Some(Sample {
                 pos,
@@ -507,10 +549,6 @@ impl Life {
     pub(super) fn land(&mut self, home: Pos2, at: Pos2, now: f64) {
         self.resume(home, at, now);
         self.routine.phase = Phase::Wait(now + 0.65);
-    }
-
-    pub(super) fn on_rope(&mut self, ctx: &Context, work: Rect, at: Pos2) -> Option<Sample> {
-        self.watch.sample(ctx, work, at)
     }
 
     pub(super) fn resume(&mut self, home: Pos2, at: Pos2, now: f64) {
@@ -588,7 +626,7 @@ mod tests {
     fn varied_plans_and_no_consecutive_naps() {
         let mut r = seeded();
         let base = idle(0.);
-        let mut seen = [false; 6];
+        let mut seen = [false; 9];
         let mut slept = false;
         for _ in 0..128 {
             let action = r.choose(base.home, base.size);
@@ -598,12 +636,43 @@ mod tests {
                 Action::Stretch(_) => 3,
                 Action::Nod(_) => 4,
                 Action::Nap(_) => 5,
+                Action::Listen(_) => 6,
+                Action::Follow(_) => 7,
+                Action::Sniff(_) => 8,
             };
             assert!(!slept || index != 5);
             slept = index == 5;
             seen[index] = true;
         }
         assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn seated_gestures_come_to_rest_and_yield_to_the_pointer() {
+        for action in [Action::Listen(2.), Action::Sniff(2.), Action::Follow(2.)] {
+            let mut r = seeded();
+            r.tick(idle(0.));
+            r.phase = Phase::Outing(1., action);
+            let mut previous = Vec2::ZERO;
+            let mut maximum = 0_f32;
+            for n in 0..=120 {
+                let input = idle(1. + f64::from(n) / 60.);
+                let tick = r.tick(input);
+                assert_eq!(tick.at, input.home);
+                assert_eq!(tick.pose.frame, Frame::Sit);
+                let look = tick.pose.look;
+                maximum = maximum.max(look.length());
+                assert!((look - previous).length() < 0.12);
+                previous = look;
+            }
+            assert!(maximum > 0.7);
+            assert_eq!(previous, Vec2::ZERO);
+            r.phase = Phase::Outing(3., action);
+            assert!(matches!(
+                r.tick(cursor(3.5, 1150., false, false)).pose.frame,
+                Frame::Look(true)
+            ));
+        }
     }
 
     #[test]

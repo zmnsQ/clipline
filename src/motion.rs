@@ -154,7 +154,8 @@ impl Slot {
                 from.peg_angle *= 2.;
             }
             Key::Rope(_) => from.rect = from.rect.translate(vec2(0., -6.)),
-            Key::Empty | Key::List(_) => from.rect = from.rect.translate(vec2(0., 9.)),
+            Key::Empty => {}
+            Key::List(_) => from.rect = from.rect.translate(vec2(0., 9.)),
         }
         from
     }
@@ -166,6 +167,7 @@ enum Move {
     Attach,
     Slide,
     Exit,
+    Sweep,
 }
 struct Track {
     slot: Slot,
@@ -178,6 +180,7 @@ impl Track {
         match (self.movement, self.slot.key) {
             (Move::Rest, _) => 0.,
             (Move::Exit, _) => 0.15,
+            (Move::Sweep, _) => 0.26,
             (Move::Attach, Key::Card(..)) => 0.51,
             (Move::Slide, Key::Card(..)) => 0.4,
             (_, Key::List(_)) => 0.22,
@@ -194,6 +197,17 @@ impl Track {
     fn pose(&self, now: f64, sag: f32, width: f32) -> Pose {
         let t = self.progress(now);
         let mut to = self.slot.resting();
+        if self.movement == Move::Sweep {
+            // Lift the clip first, then let the paper drift free.
+            let mut pose = self.from;
+            let fall = t * t;
+            pose.peg_lift += 20. * ease_out(t * 1.7);
+            pose.peg_angle -= 0.25 * smooth(t);
+            pose.angle += 0.16 * fall;
+            pose.rect = pose.rect.translate(vec2(48. * fall, 56. * fall - 7. * t));
+            pose.opacity *= 1. - smooth((t - 0.15) / 0.85);
+            return pose;
+        }
         if self.movement == Move::Exit {
             to = self.from;
             to.opacity = 0.;
@@ -261,6 +275,29 @@ pub struct Stage {
 }
 
 impl Stage {
+    pub fn sweep(&mut self, now: f64, scroll: f32) {
+        // An empty collection resets the scroll area immediately. Preserve
+        // the on-screen locations of both the paper and the old ropes.
+        for track in &mut self.tracks {
+            let shift = vec2(0., -scroll);
+            track.from.rect = track.from.rect.translate(shift);
+            track.slot.rect = track.slot.rect.translate(shift);
+        }
+        let mut cards: Vec<_> = self
+            .tracks
+            .iter_mut()
+            .filter(|track| matches!(track.slot.key, Key::Card(..) | Key::List(_)))
+            .collect();
+        // Start at the broom, even if the visible row is halfway down a
+        // large collection. Duration is bounded by the visible cards only.
+        cards.sort_by(|a, b| b.slot.rect.center().x.total_cmp(&a.slot.rect.center().x));
+        for (i, track) in cards.into_iter().enumerate() {
+            track.from = track.pose(now, 100., self.size.x.max(1.));
+            track.movement = Move::Sweep;
+            track.start = now + i.min(7) as f64 * 0.03;
+        }
+    }
+
     /// Coordinates are relative to the scroll origin. Scrolling and window
     /// resizing never trigger a fresh entrance or chase a moving scroll offset.
     pub fn arrange(
@@ -296,7 +333,8 @@ impl Stage {
             let mut track = match prev {
                 _ if !animate => rest(),
                 Some(mut current)
-                    if current.slot.rect == slot.rect && current.movement != Move::Exit =>
+                    if current.slot.rect == slot.rect
+                        && !matches!(current.movement, Move::Exit | Move::Sweep) =>
                 {
                     current.slot = slot;
                     current
@@ -349,7 +387,7 @@ impl Stage {
         }
         if animate {
             for mut ghost in old {
-                if ghost.movement != Move::Exit {
+                if !matches!(ghost.movement, Move::Exit | Move::Sweep) {
                     if !changed {
                         continue;
                     }

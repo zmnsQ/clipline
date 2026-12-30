@@ -13,7 +13,10 @@ mod dialogs;
 mod notice;
 mod outgoing;
 mod pet;
+mod quota;
 mod reference;
+mod sticky;
+mod sweep;
 mod workspace;
 use card::Operation;
 use egui::{Context, ViewportCommand as View};
@@ -28,6 +31,10 @@ const MOD: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--claude-statusline")) {
+        quota::statusline::receive();
+        return Ok(());
+    }
     let logo = image::load_from_memory(include_bytes!("../assets/logo.png"))
         .unwrap()
         .into_rgba8();
@@ -86,6 +93,7 @@ enum Tab {
 enum Dialog {
     Settings,
     Shortcuts(dialogs::BindingsPanel),
+    CardMenu(u64),
     Detail(u64),
     Write {
         edit: Option<u64>,
@@ -113,6 +121,9 @@ struct App {
     thumbs: HashMap<u64, egui::TextureHandle>,
     windows: Windows,
     pins: reference::Pins,
+    stickies: sticky::Notes,
+    sweep: sweep::Sweep,
+    quotas: quota::Quotas,
     tools: Tools,
     tab: Tab,
     query: String,
@@ -136,11 +147,14 @@ impl App {
             ropes: board::Ropes::default(),
             outgoing: outgoing::Outgoing::default(),
             returning: None,
+            sweep: sweep::Sweep::default(),
+            stickies: sticky::Notes::restore(&store),
             store,
             platform,
             thumbs: HashMap::new(),
             windows: Windows::default(),
             pins: reference::Pins::default(),
+            quotas: quota::Quotas::default(),
             tools: Tools::default(),
             tab: Tab::All,
             query: String::new(),
@@ -304,6 +318,7 @@ impl App {
                 Event::Image(img) => {
                     self.add_image(&img, Kind::Image, String::new());
                 }
+                Event::Sticky => self.stickies.create(),
                 Event::Show => self.open_library(ctx, true),
                 Event::Summon => self.summon_line(ctx),
                 #[cfg(any(windows, target_os = "macos"))]
@@ -317,6 +332,11 @@ impl App {
     fn operate(&mut self, op: Operation) {
         use Operation::*;
         match op {
+            Select(id) => self.tools.selected = Some(id),
+            Menu(id) => {
+                self.tools.selected = Some(id);
+                self.tools.dialog = Some(Dialog::CardMenu(id));
+            }
             Lift(id) => self.outgoing.begin(
                 id,
                 self.clock,
@@ -343,6 +363,14 @@ impl App {
             }
             Check(id, n) => {
                 self.change(|s| {
+                    if let Some(task) = s
+                        .stickies
+                        .get_mut(&id)
+                        .and_then(|note| note.tasks.get_mut(n))
+                    {
+                        task.done = !task.done;
+                        return;
+                    }
                     if let Some(i) = s.get_mut(id) {
                         let mut lines: Vec<_> = i.text.lines().map(str::to_string).collect();
                         if let Some(line) = lines.get_mut(n) {
@@ -361,11 +389,27 @@ impl App {
                 });
             }
             Detail(id) => self.tools.dialog = Some(Dialog::Detail(id)),
+            Pin(id) if self.store.data.stickies.contains_key(&id) => {
+                self.tools.dialog = None;
+                self.stickies.open(id);
+            }
             Pin(id) => self.pins.request(id, self.tools.desktop),
             Copy(id, button) => {
                 let source = self.tools.copy_source(Some(id), button);
                 if let Some(item) = self.store.data.find(id) {
-                    if item.kind == Kind::File {
+                    if let Some(note) = self.store.data.stickies.get(&id) {
+                        let text = sticky::contents(&item.text, note);
+                        if text.is_empty()
+                            && let Some(&image) = note.images.first()
+                        {
+                            match self.store.sticky_image(id, image, false) {
+                                Ok(rgba) => self.platform.copy_image(rgba, source),
+                                Err(e) => self.error(e),
+                            }
+                        } else {
+                            self.platform.copy_text(&text, source);
+                        }
+                    } else if item.kind == Kind::File {
                         self.platform.copy_file(&item.text, source);
                     } else if item.kind.image() {
                         match self.store.image(id, false) {
@@ -401,7 +445,9 @@ impl App {
         }
     }
     fn annotate(&mut self, ctx: &Context) {
-        let bounds = self.tools.annotation_bounds(ctx.screen_rect());
+        let bounds = self
+            .tools
+            .annotation_bounds(ctx.screen_rect(), self.card_panel_scale());
         let ed = self.tools.editor.as_mut().unwrap();
         let action = if self.tools.desktop {
             ed.show_desktop(ctx, bounds)
@@ -429,7 +475,12 @@ impl App {
                         if self.store.data.immersive {
                             self.desk.reveal_latest();
                         }
-                        self.message("已保存到晾衣绳")
+                        if self.tools.editor_kind == Kind::Shot {
+                            self.platform
+                                .copy_image(img, self.tools.copy_source(Some(id), None));
+                        } else {
+                            self.message("已保存到晾衣绳")
+                        }
                     }
                 }
                 Copy(img) => {
@@ -448,6 +499,11 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         self.outgoing.release(ctx, input)
     }
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stickies.flush(&mut self.store);
+        self.finish_sweep();
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.; 4]
     }

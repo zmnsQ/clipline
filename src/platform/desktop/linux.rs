@@ -169,10 +169,10 @@ impl Region {
         })
     }
 
-    pub fn update(&mut self, handle: RawWindowHandle, factor: f32, rects: &[Rect]) {
+    pub fn update(&mut self, handle: RawWindowHandle, factor: f32, rects: &[Rect]) -> bool {
         let next: Vec<_> = pixels(rects, factor).collect();
         if self.applied.as_ref() == Some(&next) {
-            return;
+            return true;
         }
         let rectangles: Vec<_> = next
             .iter()
@@ -183,9 +183,11 @@ impl Region {
                 height: (b - t) as u16,
             })
             .collect();
-        if Self::apply(handle, Some(&rectangles)).is_some() {
-            self.applied = Some(next);
+        if Self::apply(handle, Some(&rectangles)).is_none() {
+            return false;
         }
+        self.applied = Some(next);
+        true
     }
 
     pub fn reset(&mut self, handle: RawWindowHandle) {
@@ -195,7 +197,7 @@ impl Region {
     }
 }
 
-pub(super) fn companion() -> Option<RawWindowHandle> {
+pub(super) fn owned_window(expected: &str) -> Option<RawWindowHandle> {
     DISPLAY.with(|display| {
         let d = display.as_ref()?;
         let server = &d.conn;
@@ -208,7 +210,7 @@ pub(super) fn companion() -> Option<RawWindowHandle> {
                 .ok()?
                 .reply()
                 .ok()?;
-            if name.value != PET_TITLE.as_bytes() {
+            if name.value != expected.as_bytes() {
                 return Some(false);
             }
             let process = server

@@ -282,8 +282,15 @@ mod tests {
     #[test]
     fn catching_is_immediate_and_requires_a_new_press_on_the_airborne_pet() {
         let mut desk = Desk::default();
-        desk.visits
-            .choose(0., &desk.line, SCREEN.x, HOME, &[], None, 0);
+        desk.visits.choose(
+            0.,
+            &desk.line,
+            SCREEN.x,
+            HOME,
+            &[],
+            None,
+            &Library::default(),
+        );
         let fall = Fall::new(1., pos2(615., 140.), vec2(140., 120.), SCREEN, HOME);
         let airborne = fall.pose(1.38);
         let landing = fall.pose(1.92);

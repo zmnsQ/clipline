@@ -15,6 +15,7 @@ pub(super) fn floor(height: f32, home: f32) -> f32 {
 pub(super) struct Visits {
     rng: Rng,
     next: f64,
+    armed: bool,
     last_x: Option<f32>,
     pub(super) request: Option<Call>,
     waiting_for_line: Option<(Call, f64)>,
@@ -110,6 +111,8 @@ struct Tap {
     force: f32,
 }
 struct Visit {
+    automatic: bool,
+    dismissed: bool,
     balance: balance::Balance,
     start: f64,
     arrival: Arrival,
@@ -160,27 +163,15 @@ impl Picture {
     }
 
     fn paint(self, p: &Painter, player: &mut pet::Player, kind: u8, hits: &mut Vec<Rect>) {
-        // During the fast flick the foreleg exchanges on contact, without
-        // superimposing two paws. The torso continues to lean and recover.
-        let blend = if matches!(self.b, Action::Bat) {
-            f32::from(self.blend > 0.43)
-        } else {
-            self.blend
+        // Keep a single silhouette through the weight transfer. The
+        // crouch bridges lying down and rising while the line moves.
+        let frame = match (self.a, self.b) {
+            (Action::Rest, Action::Nap) if (0.24..0.70).contains(&self.blend) => Action::Crouch,
+            (_, Action::Bat) if self.blend > 0.43 => Action::Bat,
+            _ if self.blend >= 0.5 => self.b,
+            _ => self.a,
         };
-        for (frame, alpha) in [(self.a, 1. - blend * blend), (self.b, blend)] {
-            if alpha > 0.001 {
-                let mut painter = p.clone();
-                painter.multiply_opacity(alpha);
-                player.action(
-                    &painter,
-                    kind,
-                    frame,
-                    self.bounds(frame),
-                    self.right,
-                    self.angle,
-                );
-            }
-        }
+        player.action(p, kind, frame, self.bounds(frame), self.right, self.angle);
         if self.sleep > 0. {
             let side = if self.right { -1. } else { 1. };
             for i in 0..3 {
@@ -207,16 +198,27 @@ impl Picture {
 }
 
 impl Visits {
-    // An expired timer must not steal the drop target as soon as the user
-    // closes the picker, finishes a throw or starts reaching for a file.
-    fn idle_due(&mut self, now: f64, interacting: bool) -> bool {
-        if self.next == 0. {
-            self.next = now + 7. + self.rng.f64() * 13.;
+    fn automatic_enabled(data: &Library, has_card: bool) -> bool {
+        data.auto_perch_sleep || data.auto_perch_play && has_card
+    }
+
+    // Draw one deadline on activation, not on every animation frame. Hiding
+    // the line or disabling automatic visits must not bank an overdue jump.
+    fn automatic_deadline(&mut self, now: f64, allowed: bool, interacting: bool) -> Option<f64> {
+        const QUIET: f64 = 10. * 60.;
+        if !allowed {
+            self.armed = false;
+            return None;
+        }
+        if !self.armed {
+            self.next = self.next.max(now + QUIET * (1. + self.rng.f64()));
+            self.armed = true;
         }
         if interacting {
-            self.next = self.next.max(now + 12.);
+            self.next = self.next.max(now + QUIET);
+            return None;
         }
-        now >= self.next
+        Some(self.next)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -254,7 +256,8 @@ impl Visits {
         self.waiting_for_line = None;
         self.released = None;
         self.pulling = false;
-        if self.active() {
+        if let Some(visit) = &mut self.visit {
+            visit.dismissed = true;
             self.finish(now);
         }
     }
@@ -268,7 +271,7 @@ impl Visits {
         start: Pos2,
         slots: &[Slot],
         call: Option<Call>,
-        kind: u8,
+        data: &Library,
     ) {
         let rng = &mut self.rng;
         // A gap is within reach of either neighbouring sheet. On a sparse
@@ -284,6 +287,11 @@ impl Visits {
                     choices.push((x, Some(id), dir < 0.));
                 }
             }
+        }
+        if call.is_none() && !Self::automatic_enabled(data, !choices.is_empty()) {
+            // A play-only visit needs a reachable card.
+            self.armed = false;
+            return;
         }
         if choices.is_empty() {
             choices.push((width * (0.34 + 0.32 * rng.f32()), None, rng.bool()));
@@ -303,13 +311,13 @@ impl Visits {
         let x = gap + (rng.f32() - 0.5) * 12.;
         self.last_x = Some(x);
         let outcome = rng.f32();
-        let nap = target.is_none()
-            || match call {
-                Some(Call::Sleep) => true,
-                Some(Call::Play) => false,
-                None => outcome < 0.58,
-            };
-        let bat = target.is_some() && (!nap || call.is_none() && outcome > 0.44);
+        let (play, sleep) = match call {
+            Some(Call::Play) => (true, target.is_none()),
+            Some(Call::Sleep) => (false, true),
+            None => (data.auto_perch_play, data.auto_perch_sleep),
+        };
+        let nap = sleep && (!play || target.is_none() || outcome < 0.58);
+        let bat = play && target.is_some() && (!nap || outcome > 0.44);
         let mut taps = Vec::new();
         let mut end = 0.;
         if bat {
@@ -338,6 +346,8 @@ impl Visits {
             2050. + rng.f32() * 430.,
         );
         self.visit = Some(Visit {
+            automatic: call.is_none(),
+            dismissed: false,
             balance: Default::default(),
             start: now,
             arrival: Arrival::Jump(up),
@@ -352,20 +362,35 @@ impl Visits {
             hit: 0,
             contact: false,
             pushed: false,
-            weight: weight(kind),
+            weight: weight(data.pet),
         });
     }
     fn finish(&mut self, now: f64) {
         // Even a perfectly still loaded line must wake when the pet is
         // picked up, or an incoming file interrupts a nap.
         self.ringing = true;
-        self.visit = None;
+        let dismissed = self
+            .visit
+            .take()
+            .is_some_and(|v| v.dismissed || v.balance.fall.is_some());
         self.picture = None;
-        self.next = now + 32. + self.rng.f64() * 52.;
+        let minutes = if dismissed {
+            45. + self.rng.f64() * 30.
+        } else {
+            20. + self.rng.f64() * 20.
+        };
+        self.next = self.next.max(now + 60. * minutes);
+        self.armed = true;
     }
 }
 
 impl Visit {
+    fn allowed(&self, data: &Library) -> bool {
+        !self.automatic
+            || ((data.auto_perch_play || self.taps.is_empty())
+                && (data.auto_perch_sleep || !self.bed.is_finite()))
+    }
+
     /// Stop loading the line immediately. A crouching pet has not jumped
     /// yet. An airborne pet turns back from its last drawn position, with a
     /// low arc so it never rises all the way to a now-hidden perch.
@@ -674,11 +699,13 @@ impl App {
         let mut recall = false;
         if let Some(visit) = &mut self.desk.visits.visit {
             let at = self.desk.visits.picture.map_or(home, |p| p.at);
-            let pointer = self.desk.life.on_rope(ctx, area, at);
+            let pointer = self.desk.watch.sample(ctx, area, at);
             let drag_near =
                 !pulling && pointer.is_some_and(|s| s.drag && s.down && s.pos.distance(at) < 216.);
-            let cancelled = !supported && !visit.withdraw(at, home, now);
+            let permitted = visit.allowed(&self.store.data);
+            let cancelled = (!supported || !permitted) && !visit.withdraw(at, home, now);
             if cancelled || locked || !enabled || hover || drag_near || self.desk.folded {
+                visit.dismissed |= locked || hover || drag_near || self.desk.folded;
                 self.desk.visits.finish(now);
                 self.desk.life.resume(home, at, now);
                 self.desk.check_at = 0.;
@@ -693,46 +720,52 @@ impl App {
                                     .1
                                     > 45.
                         }));
+                // A pointer parked at the takeoff position after a manual
+                // command should not recall the pet before it has landed.
+                if recall && visit.age(now) >= 0. && visit.down.is_none() {
+                    visit.dismissed = true;
+                }
             }
         }
         if !self.desk.visits.active() {
             ground = self.animate_pet(ctx, frame, home, hover);
-            if enabled && supported && !self.desk.folded && width >= 550. {
-                let visits = &mut self.desk.visits;
-                let interacting = self.desk.toolbar.parked.is_some()
+            let visits = &mut self.desk.visits;
+            let data = &self.store.data;
+            let visible = enabled && supported && !self.desk.folded && width >= 550.;
+            let allowed = visible
+                && !self.desk.separate
+                && Visits::automatic_enabled(data, !slots.is_empty());
+            let interacting = allowed
+                && (self.desk.toolbar.parked.is_some()
                     || locked
                     || recent
                     || hover
+                    || self.desk.editing
                     || self.desk.picker
                     || self.desk.life.pose.expecting
                     || ctx.input(|i| {
                         i.pointer.any_down()
+                            || i.pointer.any_click()
+                            || i.raw_scroll_delta != Vec2::ZERO
                             || i.pointer.hover_pos().is_some_and(|p| {
                                 p.y < HEIGHT * self.desk.line.scale() || p.distance(ground) < 170.
                             })
-                    });
-                let automatic = !self.desk.separate
-                    && visits.idle_due(now, interacting)
-                    && self.desk.life.may_visit();
-                if !locked
-                    && !hover
-                    && (request.is_some() || automatic)
-                    && !ctx.input(|i| i.pointer.any_down())
-                {
-                    self.desk.picker = false;
-                    self.desk.pat = None;
-                    visits.choose(
-                        now,
-                        &self.desk.line,
-                        width,
-                        ground,
-                        slots,
-                        request,
-                        self.store.data.pet,
-                    );
-                } else if visits.next > now {
-                    ctx.request_repaint_after(Duration::from_secs_f64(visits.next - now));
-                }
+                    }));
+            let deadline = visits.automatic_deadline(now, allowed, interacting);
+            let automatic = deadline.is_some_and(|t| t <= now) && self.desk.life.may_visit();
+            if visible
+                && !locked
+                && !hover
+                && (request.is_some() || automatic)
+                && !ctx.input(|i| i.pointer.any_down())
+            {
+                self.desk.picker = false;
+                self.desk.pat = None;
+                visits.choose(now, &self.desk.line, width, ground, slots, request, data);
+            } else if let Some(next) = deadline.filter(|&t| t > now) {
+                // A walk or a nap already schedules its own end. Once due,
+                // wait for that event instead of polling a busy pet.
+                ctx.request_repaint_after(Duration::from_secs_f64(next - now));
             }
         }
         let visits = &mut self.desk.visits;
@@ -877,7 +910,15 @@ mod tests {
         let mut line = Line::default();
         let mut visits = Visits::default();
         let home = pos2(1300., 670.);
-        visits.choose(0., &line, 1440., home, &[], Some(Call::Sleep), 0);
+        visits.choose(
+            0.,
+            &line,
+            1440.,
+            home,
+            &[],
+            Some(Call::Sleep),
+            &Library::default(),
+        );
         let mut visit = visits.visit.unwrap();
         assert!(!visit.withdraw(home, home, 0.1));
         assert!(visit.down.is_none());
@@ -902,21 +943,101 @@ mod tests {
             .map(|i| layout.slot(i, i as u64 + 1))
             .collect()
     }
+    fn pet(kind: u8) -> Library {
+        let mut data = Library::default();
+        data.pet = kind;
+        data
+    }
+
     #[test]
-    fn interaction_defers_an_overdue_visit_without_shortening_a_long_rest() {
+    fn idle_deadlines_are_stable_and_do_not_catch_up_after_a_pause() {
         let mut planner = Visits {
-            next: 7.,
+            rng: Rng::with_seed(19),
             ..Default::default()
         };
-        assert!(!planner.idle_due(9., true));
-        assert!(!planner.idle_due(11., false));
-        assert!(!planner.idle_due(19., true));
-        assert!(!planner.idle_due(30., false));
-        assert!(planner.idle_due(31., false));
-        planner.finish(32.);
-        let scheduled = planner.next;
-        assert!(!planner.idle_due(33., true));
-        assert_eq!(planner.next, scheduled);
+        let first = planner.automatic_deadline(5., true, false).unwrap();
+        assert!((600. ..1200.).contains(&(first - 5.)));
+        assert_eq!(planner.automatic_deadline(10., true, false), Some(first));
+        assert_eq!(planner.automatic_deadline(first + 1., true, true), None);
+        assert_eq!(planner.automatic_deadline(first + 5., true, true), None);
+        assert_eq!(
+            planner.automatic_deadline(first + 6., true, false),
+            Some(first + 605.)
+        );
+        assert_eq!(planner.automatic_deadline(3000., false, false), None);
+        let rearmed = planner.automatic_deadline(5000., true, false).unwrap();
+        assert!((5600. ..6200.).contains(&rearmed));
+        planner.finish(rearmed);
+        let next = planner.next;
+        assert!((1200. ..2400.).contains(&(next - rearmed)));
+        assert_eq!(planner.automatic_deadline(rearmed + 5., true, true), None);
+        assert_eq!(
+            planner.automatic_deadline(rearmed + 6., true, false),
+            Some(next)
+        );
+    }
+
+    #[test]
+    fn automatic_play_and_sleep_are_independent_and_require_a_valid_target() {
+        let line = Line::default();
+        let cards = slots(1440.);
+        let home = pos2(1100., 550.);
+        let mut data = Library::default();
+        for (play, sleep) in [(true, false), (false, true), (false, false)] {
+            data.auto_perch_play = play;
+            data.auto_perch_sleep = sleep;
+            for list in [&cards[..], &[]] {
+                let permitted = sleep || play && !list.is_empty();
+                assert_eq!(
+                    Visits::automatic_enabled(&data, !list.is_empty()),
+                    permitted
+                );
+                let mut planner = Visits {
+                    rng: Rng::with_seed(12),
+                    ..Default::default()
+                };
+                for _ in 0..24 {
+                    planner.choose(0., &line, 1440., home, list, None, &data);
+                    assert_eq!(planner.active(), permitted);
+                    if let Some(visit) = planner.visit.take() {
+                        assert!(visit.automatic && visit.allowed(&data));
+                        assert_eq!(visit.bed.is_finite(), sleep);
+                        assert_eq!(!visit.taps.is_empty(), play);
+                        data.auto_perch_sleep = false;
+                        data.auto_perch_play = false;
+                        assert!(!visit.allowed(&data));
+                        data.auto_perch_sleep = sleep;
+                        data.auto_perch_play = play;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_calls_and_placement_survive_disabled_switches_and_long_cooldowns() {
+        let mut data = Library::default();
+        data.auto_perch_play = false;
+        data.auto_perch_sleep = false;
+        let line = Line::default();
+        let home = pos2(1100., 550.);
+        let mut planner = Visits::default();
+        for call in [Call::Play, Call::Sleep] {
+            planner.choose(1., &line, 1440., home, &slots(1440.), Some(call), &data);
+            let visit = planner.visit.as_ref().unwrap();
+            assert!(visit.allowed(&data));
+            assert_eq!(visit.bed.is_finite(), call == Call::Sleep);
+            assert_eq!(!visit.taps.is_empty(), call == Call::Play);
+            planner.interrupt(2.);
+            assert!((2700. ..4500.).contains(&(planner.next - 2.)));
+        }
+        let next = planner.next;
+        planner.place(3., 1440., 530., home, 0., Vec2::ZERO, 0);
+        assert!(planner.visit.as_ref().unwrap().allowed(&data));
+        planner.finish(20.);
+        assert_eq!(planner.next, next);
+        assert_eq!(planner.automatic_deadline(30., false, false), None);
+        assert_eq!(planner.automatic_deadline(40., true, false), Some(next));
     }
 
     #[test]
@@ -951,6 +1072,7 @@ mod tests {
                 ..Default::default()
             };
             let cards = slots(w);
+            let data = pet(2);
             let mut outcomes = [false; 3];
             let mut prev: Option<f32> = None;
             for round in 0..120 {
@@ -961,7 +1083,7 @@ mod tests {
                     pos2(w - 108., 122.),
                     &cards,
                     None,
-                    2,
+                    &data,
                 );
                 let visit = planner.visit.as_ref().unwrap();
                 let x = visit.x;
@@ -988,7 +1110,15 @@ mod tests {
                 }] = true;
             }
             assert!(outcomes.into_iter().all(|v| v));
-            planner.choose(0., &line, w, pos2(108., 122.), &[], Some(Call::Play), 0);
+            planner.choose(
+                0.,
+                &line,
+                w,
+                pos2(108., 122.),
+                &[],
+                Some(Call::Play),
+                &Library::default(),
+            );
             let v = planner.visit.unwrap();
             assert!(v.target.is_none() && v.taps.is_empty() && v.bed.is_finite());
         }
@@ -1003,7 +1133,7 @@ mod tests {
             ..Default::default()
         };
         line.set_scale(0.7);
-        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), 1);
+        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), &pet(1));
         let mut v = visits.visit.unwrap();
         let x = v.x;
         let t = v.contact_time();
@@ -1035,7 +1165,7 @@ mod tests {
         let mut line = Line::default();
         let mut visits = Visits::default();
         line.set_scale(1.4);
-        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), 1);
+        visits.choose(0., &line, width, home, &[], Some(Call::Sleep), &pet(1));
         let mut v = visits.visit.unwrap();
         line.set_scale(0.7);
         let time = v.contact_time();
@@ -1055,7 +1185,15 @@ mod tests {
         let mut visits = Visits::default();
         let home = pos2(1120., 620.);
         let mut line = Line::default();
-        visits.choose(0., &line, 1440., home, &slots(1440.), Some(Call::Play), 1);
+        visits.choose(
+            0.,
+            &line,
+            1440.,
+            home,
+            &slots(1440.),
+            Some(Call::Play),
+            &pet(1),
+        );
         let mut v = visits.visit.unwrap();
         let id = v.target.unwrap();
         let t = v.contact_time() + v.taps[0].at as f64;
@@ -1075,7 +1213,15 @@ mod tests {
         let mut visits = Visits::default();
         let home = pos2(1120., 620.);
         let mut line = Line::default();
-        visits.choose(0., &line, 1440., home, &slots(1440.), Some(Call::Sleep), 1);
+        visits.choose(
+            0.,
+            &line,
+            1440.,
+            home,
+            &slots(1440.),
+            Some(Call::Sleep),
+            &pet(1),
+        );
         let v = visits.visit.as_mut().unwrap();
         let t = v.contact_time() + v.bed as f64 + 3.;
         let x = v.x;

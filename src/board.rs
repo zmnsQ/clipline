@@ -9,6 +9,37 @@ mod ropes;
 pub(crate) use ropes::Ropes;
 
 const SORT: [&str; 3] = ["最新优先", "最早优先", "收藏优先"];
+
+fn matches_filter(data: &Library, item: &Item, tab: Tab, query: &str) -> bool {
+    let in_tab = match tab {
+        Tab::All => true,
+        Tab::Stars => item.star,
+        Tab::Kind(Kind::Text) => matches!(item.kind, Kind::Text | Kind::Sticky),
+        Tab::Kind(kind) => item.kind == kind,
+    };
+    if !in_tab || query.is_empty() {
+        return in_tab;
+    }
+    if item.kind != Kind::Sticky {
+        return item.matches(query);
+    }
+    let Some(note) = data.stickies.get(&item.id).filter(|n| !n.tasks.is_empty()) else {
+        return item.matches(query);
+    };
+    // A query can span the body and several tasks. Keep the searchable text
+    // transient so checking an item never invalidates a separate index.
+    let mut text = format!("{} {}", item.kind.label(), item.text);
+    if item.star {
+        text.push_str(" 收藏");
+    }
+    for task in &note.tasks {
+        text.push('\n');
+        text.push_str(&task.text);
+    }
+    let text = text.to_lowercase();
+    query.split_whitespace().all(|term| text.contains(term))
+}
+
 /// Scale a card from its natural size at 100%. Reflowing the row must
 /// change the gaps, never cancel out a size adjustment.
 struct Grid {
@@ -31,15 +62,21 @@ impl Grid {
             .max(190. + rope_height + 57.)
             .min(tw * 0.95 + rope_height + 63.);
         let th = (row_h - rope_height - 49.).min(tw * 0.902).max(179.);
+        // Reserve the end of the cord for the hanging broom. Tighten the
+        // gaps before wrapping a column, without scaling the paper itself.
+        let span = w - 2. * sweep::end_margin(scale);
+        let min_pitch = (tw + 16.) * scale;
         let columns = (base / scale)
             .round()
-            .min(((available + side) / ((tw + 16.) * scale)).floor())
+            .min(((span + 16. * scale) / min_pitch).floor())
             .max(1.);
+        let pitch = (available / columns)
+            .min(415. * scale)
+            .min((span - tw * scale) / (columns - 1.).max(1.))
+            .max(min_pitch);
         Self {
             columns: columns as usize,
-            pitch: (available / columns)
-                .min(415. * scale)
-                .max((tw + 16.) * scale),
+            pitch,
             card: vec2(tw, th) * scale,
             row_h: row_h * scale,
             rope_height: rope_height * scale,
@@ -75,12 +112,8 @@ impl App {
             .data
             .items
             .iter()
-            .filter(|i| match self.tab {
-                Tab::All => true,
-                Tab::Stars => i.star,
-                Tab::Kind(k) => i.kind == k,
-            })
-            .filter(|i| i.matches(&q))
+            .filter(|i| !self.stickies.is_open(i.id))
+            .filter(|i| matches_filter(&self.store.data, i, self.tab, &q))
             .collect();
         match self.store.data.sort {
             1 => items.reverse(),
@@ -97,6 +130,7 @@ impl App {
         let columns = if list { 1 } else { grid.columns };
         let mut cmd = self.keyboard(ui, &ids, columns);
         let mut track = HashSet::new();
+        let mut sweep_anchor = None;
         {
             let mut body = ui.new_child(UiBuilder::new().max_rect(visible));
             body.set_clip_rect(visible);
@@ -114,13 +148,7 @@ impl App {
             let scrolled = scroll.show(&mut body, |ui| {
                 let offset = vec2(0., ui.max_rect().min.y);
                 let mut targets = Vec::new();
-                if n == 0 {
-                    targets.push(Slot {
-                        key: SlotKey::Empty,
-                        rect: visible.translate(-offset),
-                        index: 0,
-                    });
-                }
+                self.sweep.scroll = visible.top() - offset.y;
                 let rows = n.div_ceil(columns);
                 let Grid {
                     pitch,
@@ -130,15 +158,24 @@ impl App {
                     ..
                 } = grid;
                 let first_offset = (visible.height() / 2. - row_h / scale).clamp(0., 68.) * scale;
+                let first_line = rect(
+                    -4.,
+                    first_offset + scale * if short { 19. } else { 25. },
+                    w + 8.,
+                    rope_height,
+                );
+                // Keep the empty rope and the undo button exactly under
+                // the same hook when the last row disappears.
+                if n == 0 {
+                    targets.push(Slot {
+                        key: SlotKey::Empty,
+                        rect: first_line,
+                        index: 0,
+                    });
+                }
                 let mut height: f32 = 0.;
                 for row in 0..rows {
-                    let row_y = first_offset + row as f32 * row_h;
-                    let line = rect(
-                        -4.,
-                        row_y + scale * if short { 19. } else { 25. },
-                        w + 8.,
-                        rope_height,
-                    );
+                    let line = first_line.translate(vec2(0., row as f32 * row_h));
                     if !list && ui.is_rect_visible(line.translate(offset).expand(28.)) {
                         targets.push(Slot {
                             key: SlotKey::Rope(row),
@@ -190,6 +227,11 @@ impl App {
                 );
                 if pullable {
                     let available = self.tools.dialog.is_none()
+                        && !ui.input(|i| {
+                            i.pointer.interact_pos().is_some_and(|p| {
+                                self.sweep.board_hit.is_some_and(|r| r.contains(p))
+                            })
+                        })
                         && !Popup::is_any_open(ui.ctx())
                         && !self.outgoing.active();
                     self.ropes
@@ -205,20 +247,37 @@ impl App {
                         leaving,
                     } = visual;
                     let screen = pose.rect.translate(offset);
+                    if !list
+                        && !leaving
+                        && sweep_anchor.is_none()
+                        && matches!(slot.key, SlotKey::Rope(_) | SlotKey::Empty)
+                    {
+                        let anchor = self
+                            .ropes
+                            .anchor(slot.key, screen, sweep::anchor_x(w, scale));
+                        if anchor.y >= visible.top() && anchor.y < visible.bottom() - 60. {
+                            sweep_anchor = Some(anchor);
+                        }
+                    }
                     let (parent, r) = if let SlotKey::Card(..) = slot.key {
                         (cards.as_mut().unwrap_or(ui), to_screen.inverse() * screen)
                     } else {
                         (&mut *ui, screen)
                     };
+                    let bounds = if slot.key == SlotKey::Empty {
+                        visible
+                    } else {
+                        r
+                    };
                     let mut tile_ui =
-                        parent.new_child(UiBuilder::new().id_salt(slot.key).max_rect(r));
+                        parent.new_child(UiBuilder::new().id_salt(slot.key).max_rect(bounds));
                     if leaving || pose.opacity < 0.3 || held {
                         tile_ui.disable();
                     }
                     tile_ui.set_opacity(pose.opacity);
                     let id = match slot.key {
                         SlotKey::Empty => {
-                            self.empty(&tile_ui, r);
+                            self.empty(&tile_ui, r, visible);
                             continue;
                         }
                         SlotKey::Rope(_) => {
@@ -228,7 +287,12 @@ impl App {
                         }
                         SlotKey::Card(id, _) | SlotKey::List(id) => id,
                     };
-                    let Some(entry) = self.store.data.find(id) else {
+                    let Some(entry) = self
+                        .store
+                        .data
+                        .find(id)
+                        .or_else(|| self.store.swept_item(id))
+                    else {
                         continue;
                     };
                     if let Some(transfer) = &mut self.returning
@@ -251,6 +315,12 @@ impl App {
                     }
                     let tile = Tile {
                         entry,
+                        sticky: self
+                            .store
+                            .data
+                            .stickies
+                            .get(&id)
+                            .or_else(|| self.store.swept_sticky(id)),
                         photo: self.thumbs.get(&id),
                         art: &self.art,
                         r,
@@ -268,11 +338,36 @@ impl App {
                         tile.hang(&tile_ui, &mut self.ropes.papers)
                     };
                     if !leaving {
+                        if matches!(op, Some(Operation::Select(_) | Operation::Menu(_))) {
+                            self.focus = Some(slot.index);
+                            ui.ctx().request_repaint();
+                        }
                         if op.is_some() {
                             cmd = op;
                         }
                         let anchor = if list {
-                            r.intersect(visible)
+                            // Keep wide rows attached to the actual point of
+                            // use, including the ellipsis on the right edge.
+                            let row = r.intersect(visible);
+                            let at =
+                                if matches!(op, Some(Operation::Menu(_) | Operation::Detail(_))) {
+                                    ui.ctx().input(|i| i.pointer.interact_pos()).map(|p| p.x)
+                                } else {
+                                    self.tools
+                                        .card
+                                        .filter(|(key, _)| *key == id)
+                                        .map(|(_, old)| old.center().x)
+                                };
+                            if let Some(x) = at {
+                                let half = 95_f32.min(row.width() * 0.5);
+                                let x = x.clamp(
+                                    row.left() + half,
+                                    (row.right() - half).max(row.left() + half),
+                                );
+                                center(x, row.center().y, 2. * half, row.height())
+                            } else {
+                                row
+                            }
                         } else {
                             self.ropes
                                 .papers
@@ -310,8 +405,18 @@ impl App {
         // A small warm cache avoids decoding the same photos while typing or
         // reversing a filter. Evict deleted content immediately.
         let full = self.thumbs.len() > track.len().max(12);
-        self.thumbs
-            .retain(|id, _| (!full || track.contains(id)) && self.store.data.find(*id).is_some());
+        self.thumbs.retain(|id, _| {
+            (!full || track.contains(id))
+                && (self.store.data.find(*id).is_some() || self.store.swept_item(*id).is_some())
+        });
+        if self.store.swept() > 0 && sweep_anchor.is_none() {
+            sweep_anchor = Some(pos2(sweep::anchor_x(w, scale), visible.top() + 12.));
+        }
+        self.sweep.board_hit = sweep_anchor.and_then(|anchor| {
+            let mut control = scaled_layer(ui, "board-sweep", 1.);
+            control.set_clip_rect(visible);
+            self.sweep_control(&control, anchor, scale, !self.ropes.held() && cmd.is_none())
+        });
         self.footer(ui, side, screen.bottom() - footer / 2., n);
         if let Some(action) = cmd {
             self.operate(action);
@@ -704,9 +809,9 @@ impl App {
             }
         });
     }
-    fn empty(&mut self, ui: &Ui, r: Rect) {
+    fn empty(&mut self, ui: &Ui, r: Rect, visible: Rect) {
         let p = ui.painter();
-        let c = r.center() - vec2(0., 40.);
+        let c = visible.center() - vec2(0., 40.);
         self.ropes.paint(
             p,
             &self.art,
@@ -836,8 +941,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_filter_includes_stickies_and_search_spans_their_tasks() {
+        let mut data = Library::default();
+        let id = data.create_sticky();
+        let item = data.get_mut(id).unwrap();
+        item.text = "周五".into();
+        item.star = true;
+        data.stickies.get_mut(&id).unwrap().tasks = vec![
+            history::Task {
+                done: true,
+                text: "寄出 PDF".into(),
+            },
+            history::Task {
+                done: false,
+                text: "开会".into(),
+            },
+        ];
+        let card = data.find(id).unwrap();
+        assert!(matches_filter(
+            &data,
+            card,
+            Tab::Kind(Kind::Text),
+            "周五 pdf 开会"
+        ));
+        assert!(matches_filter(&data, card, Tab::Stars, "收藏 寄出"));
+        assert!(!matches_filter(&data, card, Tab::Kind(Kind::Link), ""));
+        assert!(!matches_filter(&data, card, Tab::All, "周五 周六"));
+    }
+
+    #[test]
     fn reflow_keeps_the_requested_paper_size_and_gap() {
-        for width in [850_f32, 1079., 1080., 1340., 1920., 3840.] {
+        for width in (850..=1920).chain([3840]).map(|w| w as f32) {
             let side = ((width - 1500.) * 0.5).max(0.044 * width);
             for height in [439., 655., 888.] {
                 let visible = rect(0., 0., width, height);
@@ -851,7 +985,8 @@ mod tests {
                     assert!(g.columns <= previous && g.columns > 0);
                     previous = g.columns;
                     assert!(g.pitch > g.card.x + 10.);
-                    assert!(g.pitch * (g.columns - 1) as f32 + g.card.x <= width - 30.);
+                    let span = g.pitch * (g.columns - 1) as f32 + g.card.x;
+                    assert!(span <= width - 2. * sweep::end_margin(scale) + 0.001);
                     assert!(g.row_h > g.rope_height + g.card.y + 20.);
                 }
             }

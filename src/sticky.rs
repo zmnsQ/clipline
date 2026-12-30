@@ -1,0 +1,332 @@
+//! A sticky is one library entry whether it is on the line or in a native
+//! window. The editor keeps a short-lived draft so keystrokes never rewrite
+//! the entire library. Images are committed independently as local PNGs.
+use crate::{
+    art::*,
+    card::sticky_color,
+    history::{Library, StickyData, Store, Task},
+    motion, platform,
+};
+use egui::{ViewportCommand as View, *};
+use std::{
+    collections::HashMap,
+    io,
+    time::{Duration, Instant},
+};
+
+mod paper;
+
+#[derive(Default)]
+pub(super) struct Notes {
+    pending: Vec<Option<u64>>,
+    papers: Vec<Paper>,
+}
+
+struct Paper {
+    id: u64,
+    data: StickyData,
+    text: String,
+    color: u8,
+    thumbs: HashMap<u64, TextureHandle>,
+    mounted: bool,
+    focus: bool,
+    focus_task: Option<usize>,
+    modified: Option<Instant>,
+    error: Option<(String, Instant)>,
+    pasting_text: bool,
+}
+
+pub(super) fn contents(text: &str, note: &StickyData) -> String {
+    let mut out = text.trim_end().to_owned();
+    for task in note.tasks.iter().filter(|t| !t.text.trim().is_empty()) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(if task.done { "☑ " } else { "☐ " });
+        out.push_str(&task.text);
+    }
+    out
+}
+
+impl Notes {
+    pub fn restore(store: &Store) -> Self {
+        let mut result = Self::default();
+        for (&id, note) in &store.data.stickies {
+            if note.desktop
+                && let Some(paper) = Paper::load(&store.data, id, false)
+            {
+                result.papers.push(paper);
+            }
+        }
+        result
+    }
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.papers.is_empty()
+    }
+    pub fn is_open(&self, id: u64) -> bool {
+        self.papers.iter().any(|p| p.id == id)
+    }
+    pub fn create(&mut self) {
+        self.pending.push(None);
+    }
+    pub fn open(&mut self, id: u64) {
+        self.pending.push(Some(id));
+    }
+    pub fn unmount(&mut self) {
+        for p in &mut self.papers {
+            p.mounted = false;
+        }
+    }
+    pub fn flush(&mut self, store: &mut Store) {
+        for p in &mut self.papers {
+            if store.data.find(p.id).is_some() && (p.modified.is_some() || p.data.is_blank(&p.text))
+            {
+                let _ = p.save(store, p.data.is_blank(&p.text));
+            }
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        frame: &eframe::Frame,
+        store: &mut Store,
+    ) -> io::Result<bool> {
+        for request in std::mem::take(&mut self.pending) {
+            let mut id = request.unwrap_or(0);
+            if let Some(paper) = self.papers.iter_mut().find(|p| p.id == id) {
+                paper.focus = true;
+                continue;
+            }
+            store.change(|library| {
+                if request.is_none() {
+                    id = library.create_sticky();
+                } else if let Some(data) = library.stickies.get_mut(&id) {
+                    data.desktop = true;
+                }
+            })?;
+            if let Some(paper) = Paper::load(&store.data, id, true) {
+                self.papers.push(paper);
+            }
+            ctx.request_repaint();
+        }
+        let mut hung = false;
+        let mut index = 0;
+        let mut work = None;
+        self.papers.retain_mut(|paper| {
+            if store.data.find(paper.id).is_none() {
+                return false;
+            }
+            let id = ViewportId::from_hash_of(("clipline-sticky", paper.id));
+            let mut window = ViewportBuilder::default()
+                .with_title(format!("Clipline · 便利贴 #{}", paper.id))
+                .with_decorations(false)
+                .with_titlebar_shown(false)
+                .with_transparent(true)
+                .with_taskbar(false)
+                .with_drag_and_drop(true)
+                .with_resizable(true)
+                .with_min_inner_size(MIN)
+                .with_window_level(if paper.data.pinned {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                });
+            if !paper.mounted {
+                let work = *work.get_or_insert_with(|| platform::desktop::work_area(frame, ctx));
+                let rect = bounds(&paper.data, work, index);
+                window = window
+                    .with_active(paper.focus)
+                    .with_position(rect.min)
+                    .with_inner_size(rect.size());
+                paper.mounted = true;
+            }
+            index += 1;
+            let close = ctx.show_viewport_immediate(id, window, |ctx, _| paper.render(ctx, store));
+            if close {
+                hung |= store.data.find(paper.id).is_some();
+                ctx.request_repaint();
+            }
+            !close
+        });
+        Ok(hung)
+    }
+}
+
+const MIN: Vec2 = vec2(302., 244.);
+fn bounds(note: &StickyData, work: Rect, index: usize) -> Rect {
+    let size = note
+        .size
+        .map(Vec2::from)
+        .filter(|s| s.is_finite())
+        .unwrap_or(vec2(368., 382.))
+        .min(work.size() - Vec2::splat(16.))
+        .max(MIN);
+    // Alternate sides so a pinned first note cannot cover the next one.
+    let offset = (index / 2 % 5) as f32 * 26.;
+    let center = (work.width() - size.x) * 0.5;
+    let side = if index.is_multiple_of(2) { 1. } else { -1. };
+    let fallback = work.min
+        + vec2(
+            center + side * (size.x * 0.5 + 10. + offset),
+            (work.height() - size.y) * 0.58 + offset,
+        );
+    let min = work.min + Vec2::splat(6.);
+    let origin = note
+        .position
+        .map(Pos2::from)
+        .filter(|p| p.is_finite())
+        .unwrap_or(fallback)
+        .clamp(min, (work.max - size - Vec2::splat(6.)).max(min));
+    Rect::from_min_size(origin, size)
+}
+
+impl Paper {
+    fn load(lib: &Library, id: u64, focus: bool) -> Option<Self> {
+        let item = lib.find(id)?;
+        Some(Self {
+            id,
+            data: lib.stickies.get(&id)?.clone(),
+            text: item.text.clone(),
+            color: item.color,
+            thumbs: HashMap::new(),
+            mounted: false,
+            focus,
+            focus_task: None,
+            modified: None,
+            error: None,
+            pasting_text: false,
+        })
+    }
+
+    fn save(&mut self, store: &mut Store, hang: bool) -> io::Result<()> {
+        store.change(|lib| {
+            if let Some(item) = lib.get_mut(self.id) {
+                item.text.clone_from(&self.text);
+                item.color = self.color;
+                lib.stickies.insert(self.id, self.data.clone());
+                if hang {
+                    lib.hang_sticky(self.id);
+                }
+            }
+        })?;
+        self.modified = None;
+        Ok(())
+    }
+
+    fn changed(&mut self) {
+        self.modified = Some(Instant::now());
+    }
+    fn warn(&mut self, error: impl ToString) {
+        self.error = Some((error.to_string(), Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn render(&mut self, ctx: &Context, store: &mut Store) -> bool {
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close {
+            ctx.send_viewport_cmd(View::CancelClose);
+        }
+        if self.focus {
+            ctx.send_viewport_cmd(View::Minimized(false));
+            ctx.send_viewport_cmd(View::Focus);
+        }
+        let (pos, size) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
+        });
+        if let (Some(p), Some(s)) = (pos, size)
+            && s.x >= MIN.x - 1.
+            && s.y >= MIN.y - 1.
+            && p.is_finite()
+            && s.is_finite()
+            && (self.data.position != Some(p.into()) || self.data.size != Some(s.into()))
+        {
+            self.data.position = Some(p.into());
+            self.data.size = Some(s.into());
+            self.changed();
+        }
+        let hang = CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| self.sheet(ui, store))
+            .inner
+            || close
+            || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::W));
+        self.focus = false;
+        let save = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S));
+        let interval = Duration::from_millis(400);
+        let due = self.modified.is_some_and(|t| t.elapsed() >= interval);
+        if hang || due || save {
+            if let Err(err) = self.save(store, hang) {
+                self.modified = None;
+                self.warn(format!("未保存 · {err}"));
+            } else if hang {
+                return true;
+            }
+        }
+        if let Some(t) = self.modified {
+            ctx.request_repaint_after(interval.saturating_sub(t.elapsed()));
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pasteable_checklist_has_stable_order() {
+        let note = StickyData {
+            tasks: vec![
+                Task {
+                    text: "查资料".into(),
+                    done: true,
+                },
+                Task::default(),
+                Task {
+                    text: "画草稿".into(),
+                    done: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(contents("周一\n", &note), "周一\n☑ 查资料\n☐ 画草稿");
+    }
+    #[test]
+    fn sticky_reopens_in_the_current_work_area() {
+        let work = rect(-1440., 26., 1440., 780.);
+        let note = StickyData {
+            position: Some([3580., -9.]),
+            size: Some([1240., 960.]),
+            ..Default::default()
+        };
+        assert!(work.contains_rect(bounds(&note, work, 1)));
+        assert_ne!(
+            bounds(&StickyData::default(), work, 1),
+            bounds(&StickyData::default(), work, 0)
+        );
+    }
+    #[test]
+    fn relaunch_and_rehang_keep_a_single_note_and_unsaved_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store
+            .change(|data| {
+                data.create_sticky();
+            })
+            .unwrap();
+        let mut notes = Notes::restore(&store);
+        let first = &mut notes.papers[0];
+        let id = first.id;
+        first.text = "整理计划".into();
+        first.changed();
+        notes.flush(&mut store);
+        drop(store);
+        let mut next = Store::open(dir.path().into()).unwrap();
+        let mut notes = Notes::restore(&next);
+        assert_eq!(notes.papers[0].text, "整理计划");
+        notes.papers[0].save(&mut next, true).unwrap();
+        assert!(Notes::restore(&next).is_empty());
+        assert_eq!(next.data.items.len(), 1);
+        assert_eq!(next.data.items[0].id, id);
+    }
+}

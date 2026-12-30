@@ -20,23 +20,10 @@ struct Row {
     pegs: Vec<(u64, f32)>,
 }
 
-fn cord(key: SlotKey, bounds: Rect, scale: f32) -> Rect {
-    if key == SlotKey::Empty {
-        rect(
-            -3.,
-            bounds.top() + 16. * scale,
-            bounds.width() + 6.,
-            46. * scale,
-        )
-    } else {
-        bounds
-    }
-}
-
 fn spare_peg(bounds: Rect, shift: Vec2, scale: f32) -> Rect {
     center(
         bounds.center().x,
-        bounds.top() + 55. * scale,
+        bounds.top() + 0.85 * bounds.height(),
         22. * scale,
         55. * scale,
     )
@@ -88,9 +75,7 @@ impl Ropes {
         }
         self.rows.retain(|&key, row| {
             visuals.iter().any(|v| {
-                !v.leaving
-                    && v.slot.key == key
-                    && cord(key, v.pose.rect.translate(offset), scale) == row.rect
+                !v.leaving && v.slot.key == key && v.pose.rect.translate(offset) == row.rect
             })
         });
         // Card bounds come from the last paint, before scrolling or advancing
@@ -118,7 +103,7 @@ impl Ropes {
             .filter(|v| !v.leaving && matches!(v.slot.key, SlotKey::Rope(_) | SlotKey::Empty))
         {
             let key = v.slot.key;
-            let r = cord(key, v.pose.rect.translate(offset), scale);
+            let r = v.pose.rect.translate(offset);
             let row = self.rows.entry(key).or_insert_with(|| Row {
                 rect: r,
                 line: Line::default(),
@@ -152,14 +137,22 @@ impl Ropes {
         }
     }
 
+    pub(super) fn anchor(&self, key: SlotKey, r: Rect, x: f32) -> Pos2 {
+        let t = (x - r.left()) / r.width().max(1.);
+        let shift = self
+            .rows
+            .get(&key)
+            .map_or(Vec2::ZERO, |row| row.line.shift(x - r.left()));
+        pos2(x, r.top() + r.height() * (0.07 + 3.31 * t * (1. - t))) + shift
+    }
+
     fn middle_shift(&self) -> Vec2 {
         self.rows
             .get(&SlotKey::Empty)
             .map_or(Vec2::ZERO, |row| row.line.shift(row.rect.width() * 0.5))
     }
 
-    pub(super) fn paint(&self, p: &Painter, art: &Art, key: SlotKey, bounds: Rect, scale: f32) {
-        let r = cord(key, bounds, scale);
+    pub(super) fn paint(&self, p: &Painter, art: &Art, key: SlotKey, r: Rect, scale: f32) {
         if let Some(row) = self.rows.get(&key) {
             if row.moving || row.tug.held() {
                 row.line.paint(p, &art.rope, r, &mut vec![]);
@@ -171,7 +164,7 @@ impl Ropes {
             image(p, &art.rope, r);
         }
         if key == SlotKey::Empty {
-            image(p, &art.peg, spare_peg(bounds, self.middle_shift(), scale));
+            image(p, &art.peg, spare_peg(r, self.middle_shift(), scale));
         }
     }
 }

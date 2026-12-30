@@ -2,8 +2,12 @@
 //! Anchor each pose at its paws (tails and floppy ears are asymmetric).
 use crate::art::{Rotation, WHITE};
 use egui::*;
+mod idle;
+mod scale;
 mod silhouette;
+mod transition;
 use silhouette::{Body, Sprite};
+use transition::{Cel, Transition};
 
 pub fn load_atlas(ctx: &Context) {
     let image = image::load_from_memory(include_bytes!("../assets/companions.png"))
@@ -123,7 +127,8 @@ pub enum Frame {
     Trot(bool, usize),
 }
 
-type Frames = [Sprite; 17];
+const RESTING: usize = 17;
+type Frames = [Sprite; RESTING + 1];
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -181,7 +186,7 @@ fn bounds(kind: usize, n: usize) -> (u32, u32, u32, u32) {
 }
 
 fn load_frames(ctx: &Context, kind: usize) -> Frames {
-    let mut textures = Vec::with_capacity(17);
+    let mut textures = Vec::with_capacity(RESTING + 1);
     let mut carried = None;
     for (sheet, bytes) in [
         include_bytes!("../assets/rest.png").as_slice(),
@@ -217,6 +222,7 @@ fn load_frames(ctx: &Context, kind: usize) -> Frames {
         }
     }
     textures.push(carried.expect("falling cel"));
+    textures.push(idle::load(ctx, kind));
     textures.try_into().ok().unwrap()
 }
 
@@ -227,9 +233,8 @@ pub struct Player {
     pub body: Body,
     kind: Option<u8>,
     loaded: std::sync::Arc<std::sync::OnceLock<Frames>>,
-    frame: Frame,
-    previous: Frame,
-    since: f64,
+    transition: Transition,
+    rhythm: idle::Rhythm,
 }
 impl Player {
     pub fn still(&mut self, p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose) {
@@ -286,80 +291,93 @@ impl Player {
                 }
             });
     }
-    pub fn draw(&mut self, p: &Painter, kind: u8, at: Pos2, pose: Pose, frame: Frame) {
+
+    pub fn draw(
+        &mut self,
+        p: &Painter,
+        kind: u8,
+        at: Pos2,
+        pose: Pose,
+        frame: Frame,
+        active: bool,
+    ) {
+        if !active || !crate::motion::enabled(p.ctx()) {
+            self.transition = Transition::default();
+            self.still(p, kind, at, 140., pose);
+            return;
+        }
         let Some(images) = self.loaded.get() else {
             self.still(p, kind, at, 140., pose);
             return;
         };
         let now = p.ctx().input(|i| i.time);
-        if self.frame != frame {
-            // Keep the first transition running across successive footfalls.
-            if !matches!((self.frame, frame), (Frame::Trot(..), Frame::Trot(..))) {
-                self.previous = self.frame;
-                self.since = now;
-            }
-            self.frame = frame;
-        }
-        let mut paint_one = |p: &Painter, f| {
-            let (idx, flip, height, bias) = match f {
-                Frame::Sit => {
-                    front(p, kind, at, 140., pose, Some(&mut self.body));
-                    return;
-                }
-                Frame::Look(right) => (0, !right, 138., -0.042),
-                Frame::Stretch(right) => (1, right, 117., 0.),
-                Frame::Drowsy => (2, false, 110., -0.034),
-                Frame::Nap => (3, false, 91., 0.),
-                Frame::Trot(right, row) => (4 + row, right, 109., -0.06),
-            };
-            let tex = &images[idx];
-            let size = tex.texture.size_vec2() * (height / tex.texture.size_vec2().y);
-            let origin = at + vec2(0., 65.);
-            let left = if flip { 0.5 - bias } else { 0.5 + bias };
-            let bounds = Rect::from_min_size(origin - vec2(size.x * left, size.y), size);
-            let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
-            if flip {
-                std::mem::swap(&mut uv.min.x, &mut uv.max.x)
-            }
-            let angle = if idx == 0 {
-                pose.look.x * (0.08 + pose.look.y * 0.06)
-            } else {
-                0.
-            };
-            quad(
-                p,
-                tex,
-                bounds,
-                uv,
-                Rotation { origin, angle },
-                Some(&mut self.body),
-            );
-        };
-        // Wake with one sleepy blink before looking up. A file delivery can
-        // interrupt this at once, without finishing a queued animation.
-        let elapsed = (now - self.since) as f32;
-        let (from, to, time) = if self.previous == Frame::Nap && matches!(frame, Frame::Look(_)) {
-            if elapsed < 0.11 {
-                (Frame::Nap, Frame::Drowsy, elapsed / 0.11)
-            } else {
-                (Frame::Drowsy, frame, (elapsed - 0.11) / 0.14)
-            }
-        } else if matches!(frame, Frame::Trot(..)) || matches!(self.previous, Frame::Trot(..)) {
-            (self.previous, frame, elapsed / 0.072)
-        } else {
-            (self.previous, frame, elapsed / 0.135)
-        };
-        let t = crate::motion::smooth(time);
-        if t < 1. && from != to {
-            let mut old = p.clone();
-            old.multiply_opacity(1. - t * t);
-            paint_one(&old, from);
-            let mut new = p.clone();
-            new.multiply_opacity(t);
-            paint_one(&new, to);
+        let transition::Sample {
+            cel,
+            sink,
+            lean,
+            moving,
+        } = self.transition.sample(now, Cel::choose(frame, pose));
+        if moving {
             p.ctx().request_repaint();
-        } else {
-            paint_one(p, frame)
+        }
+        match cel {
+            Cel::Seated => self.rhythm.draw(
+                p,
+                &images[RESTING],
+                kind.min(3) as usize,
+                idle::Stance {
+                    at,
+                    pose,
+                    sink,
+                    lean,
+                },
+                &mut self.body,
+            ),
+            Cel::Welcome | Cel::Happy => {
+                // Resolve the outgoing greeting from the selected key pose,
+                // even if the initiating gesture has already been released.
+                let mut mood = pose;
+                if cel == Cel::Welcome {
+                    mood.cheer = 0.;
+                    mood.blink = 0.;
+                    mood.welcome = pose.welcome.max(0.47);
+                } else {
+                    mood.blink = 1.;
+                }
+                mood.wag += lean * 14.;
+                let size = 140.;
+                front(
+                    p,
+                    kind,
+                    at + vec2(0., 1.6 * sink),
+                    size,
+                    mood,
+                    Some(&mut self.body),
+                );
+            }
+            Cel::Side(view) => {
+                let pose_scale = scale::Ground::pose(kind, view);
+                let tex = &images[pose_scale.index];
+                let (bounds, origin) = pose_scale.bounds(at, tex.texture.size_vec2());
+                let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+                if pose_scale.flip {
+                    std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+                }
+                let angle = lean
+                    + if pose_scale.index == 0 {
+                        pose.look.x * (0.053 + pose.look.y * 0.035)
+                    } else {
+                        0.
+                    };
+                quad(
+                    p,
+                    tex,
+                    bounds,
+                    uv,
+                    Rotation { origin, angle },
+                    Some(&mut self.body),
+                );
+            }
         }
     }
 }

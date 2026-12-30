@@ -75,11 +75,16 @@ fn update_region(
     handle: RawWindowHandle,
     ctx: &Context,
     areas: &[Rect],
-) {
+    _reference: bool,
+) -> bool {
     #[cfg(target_os = "macos")]
-    region.update(handle, scale(ctx), areas, ctx);
+    {
+        region.update(handle, scale(ctx), areas, ctx, _reference)
+    }
     #[cfg(not(target_os = "macos"))]
-    region.update(handle, scale(ctx), areas);
+    {
+        region.update(handle, scale(ctx), areas)
+    }
 }
 
 #[derive(Default)]
@@ -90,7 +95,7 @@ pub struct HitTest {
 impl HitTest {
     pub fn update(&mut self, frame: &eframe::Frame, ctx: &Context, interactive: &[Rect]) {
         if let Some(handle) = handle(frame) {
-            update_region(&mut self.native, handle, ctx, interactive);
+            update_region(&mut self.native, handle, ctx, interactive, false);
         }
     }
 
@@ -147,7 +152,7 @@ impl Companion {
 
     pub fn update(&mut self, ctx: &Context, frame: &eframe::Frame, areas: &[Rect], _below: bool) {
         if self.handle.is_none() {
-            self.handle = native::companion();
+            self.handle = native::owned_window(PET_TITLE);
         }
         if let Some(handle) = self.handle {
             if std::mem::take(&mut self.fallback) {
@@ -162,7 +167,7 @@ impl Companion {
                 native::background(handle, _below);
                 self.below = Some(_below);
             }
-            update_region(&mut self.region, handle, ctx, areas);
+            update_region(&mut self.region, handle, ctx, areas, false);
         } else {
             // During creation a platform can delay publishing the new handle.
             // Leave the desktop usable even while waiting for its native mask.
@@ -175,4 +180,70 @@ impl Companion {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
+}
+
+// Deferred viewport callbacks must be Send + Sync. Keep raw window handles
+// and (on AppKit) monitor tokens on the UI thread, one per mounted photo.
+#[derive(Default)]
+struct ReferenceMask {
+    handle: Option<RawWindowHandle>,
+    region: native::Region,
+    passthrough: bool,
+}
+
+thread_local! {
+    static REFERENCES: std::cell::RefCell<std::collections::HashMap<String, ReferenceMask>>
+        = Default::default();
+}
+
+pub(crate) fn reference_pointer(ctx: &Context, _title: &str) -> Option<Pos2> {
+    // AppKit may stop dispatching moves without sending mouseExited. On
+    // the repaint requested by Tracking::sync read the real cursor position.
+    #[cfg(target_os = "macos")]
+    if let Some(p) = REFERENCES.with_borrow(|items| native::pointer(items.get(_title)?.handle?)) {
+        return Some(p / scale(ctx));
+    }
+    ctx.input(|i| i.pointer.hover_pos())
+}
+
+pub(crate) fn reference_mask(ctx: &Context, title: &str, hits: &[Rect]) {
+    if ctx.viewport_id() == egui::ViewportId::ROOT || title == PET_TITLE {
+        return;
+    }
+    REFERENCES.with_borrow_mut(|items| {
+        let mask = match items.get_mut(title) {
+            Some(mask) => mask,
+            None => items.entry(title.to_owned()).or_default(),
+        };
+        if mask.handle.is_none() {
+            mask.handle = native::owned_window(title);
+        }
+        if let Some(handle) = mask.handle
+            && update_region(&mut mask.region, handle, ctx, hits, true)
+        {
+            // AppKit updates ignoresMouseEvents directly. On X11 enabling
+            // full hit tests in winit would overwrite our shape on resize.
+            #[cfg(windows)]
+            if mask.passthrough {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+            }
+            mask.passthrough = false;
+            return;
+        }
+        // The OS may not have published the title yet. Never let the large
+        // transparent part intercept clicks while waiting for the right window.
+        mask.handle = None;
+        mask.region = native::Region::default();
+        if !mask.passthrough {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(true));
+            mask.passthrough = true;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+    });
+}
+
+pub(crate) fn forget_reference(title: &str) {
+    // Keep the native shape in place during the last frame before destruction.
+    // AppKit also tears down both event monitors when dropping the region.
+    REFERENCES.with_borrow_mut(|items| items.remove(title));
 }

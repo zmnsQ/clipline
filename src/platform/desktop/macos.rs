@@ -65,6 +65,7 @@ pub fn pointer(handle: RawWindowHandle) -> Option<Pos2> {
 struct Tracking {
     ctx: Context,
     id: egui::ViewportId,
+    reference: bool,
     view: Retained<NSView>,
     window: Retained<NSWindow>,
     areas: RefCell<Vec<Rect>>,
@@ -80,9 +81,12 @@ thread_local! {
 
 impl HitTest {
     pub(crate) fn outgoing_drag(active: bool) {
-        for tracking in
-            OVERLAYS.with_borrow(|all| all.iter().filter_map(Weak::upgrade).collect::<Vec<_>>())
-        {
+        for tracking in OVERLAYS.with_borrow(|all| {
+            all.iter()
+                .filter_map(Weak::upgrade)
+                .filter(|t| !t.reference)
+                .collect::<Vec<_>>()
+        }) {
             tracking.local_grab.set(false);
             tracking.outgoing.set(active);
             tracking.sync();
@@ -122,7 +126,11 @@ impl Tracking {
             self.window.setIgnoresMouseEvents(ignore);
             // AppKit need not send mouseExited or replay the last global move
             // after switching dispatch. Let even a motionless pet update once.
-            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+            self.ctx.request_repaint_of(if self.reference {
+                self.id
+            } else {
+                egui::ViewportId::ROOT
+            });
         }
     }
 }
@@ -137,7 +145,7 @@ struct Monitors {
 }
 
 impl Monitors {
-    fn new(handle: RawWindowHandle, ctx: &Context) -> Option<Self> {
+    fn new(handle: RawWindowHandle, ctx: &Context, reference: bool) -> Option<Self> {
         let view = view(handle)?;
         let window = view.window()?;
         let shadow = window.hasShadow();
@@ -145,6 +153,7 @@ impl Monitors {
         let tracking = Rc::new(Tracking {
             ctx: ctx.clone(),
             id: ctx.viewport_id(),
+            reference,
             view,
             window,
             areas: RefCell::default(),
@@ -205,8 +214,11 @@ impl Monitors {
             // and invalidating occur on AppKit's main thread.
             unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1. / 30., true, &tick) }
         });
-        // Receiving a drop does not require global mouse monitoring.
-        tracking.drops.attach(&tracking.view);
+        // Only the line and companion accept files. A reference owns its
+        // mouse mask but must not register a pasteboard destination.
+        if !reference {
+            tracking.drops.attach(&tracking.view);
+        }
         OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
         Some(Self {
             tracking,
@@ -222,15 +234,20 @@ impl Drop for Monitors {
         if let Some(timer) = &self.fallback {
             timer.invalidate();
         }
-        OVERLAYS.with_borrow_mut(|all| {
-            all.retain(|v| !std::ptr::eq(v.as_ptr(), Rc::as_ptr(&self.tracking)))
+        // The registry can already be gone at thread shutdown if a photo
+        // remained open when the application quit.
+        let _ = OVERLAYS.try_with(|all| {
+            all.borrow_mut()
+                .retain(|v| !std::ptr::eq(v.as_ptr(), Rc::as_ptr(&self.tracking)))
         });
         for token in self.tokens.drain(..) {
             // SAFETY: both tokens come exclusively from NSEvent above and
             // are removed exactly once, on the thread that registered them.
             unsafe { NSEvent::removeMonitor(&token) };
         }
-        self.tracking.drops.detach(&self.tracking.view);
+        if !self.tracking.reference {
+            self.tracking.drops.detach(&self.tracking.view);
+        }
         // Only the root becomes an ordinary application window. The detached
         // pet viewport can still be on screen until winit processes its close.
         self.tracking
@@ -244,11 +261,18 @@ impl Drop for Monitors {
 pub struct Region(Option<Monitors>);
 
 impl Region {
-    pub fn update(&mut self, handle: RawWindowHandle, scale: f32, rects: &[Rect], ctx: &Context) {
+    pub fn update(
+        &mut self,
+        handle: RawWindowHandle,
+        scale: f32,
+        rects: &[Rect],
+        ctx: &Context,
+        reference: bool,
+    ) -> bool {
         if self.0.is_none() {
-            self.0 = Monitors::new(handle, ctx);
+            self.0 = Monitors::new(handle, ctx, reference);
         }
-        let Some(state) = &self.0 else { return };
+        let Some(state) = &self.0 else { return false };
         let model = &state.tracking;
         if state.fallback.is_some() {
             // The local monitor may be unavailable. Input in this viewport
@@ -267,6 +291,7 @@ impl Region {
             );
         }
         model.sync();
+        true
     }
 
     pub fn reset(&mut self, _: RawWindowHandle) {
@@ -274,12 +299,12 @@ impl Region {
     }
 }
 
-pub(super) fn companion() -> Option<RawWindowHandle> {
+pub(super) fn owned_window(expected: &str) -> Option<RawWindowHandle> {
     let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new()?);
     let window = app
         .windows()
         .iter()
-        .find(|window| window.title().to_string() == PET_TITLE)?;
+        .find(|window| window.title().to_string() == expected)?;
     let content = window.contentView()?;
     // The viewport owns its NSView. Region::update immediately retains the
     // view and window for the monitors, both released on unmount.

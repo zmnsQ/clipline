@@ -58,6 +58,7 @@ impl Keys {
                     Action::Show => Event::Show,
                     Action::Capture => Event::Capture,
                     Action::Summon => Event::Summon,
+                    Action::Sticky => Event::Sticky,
                     _ => unreachable!("only global actions have registrations"),
                 });
             }
@@ -191,6 +192,45 @@ mod tests {
 
     fn bind(key: Key) -> Binding {
         Binding::from_key(key, Modifiers::ALT | Modifiers::SHIFT).unwrap()
+    }
+
+    #[test]
+    fn sticky_hotkey_dispatches_only_while_registered() {
+        let (tx, presses) = mpsc::channel();
+        let mut keys = Keys {
+            active: Shortcuts::default(),
+            manager: None,
+            presses,
+            recording: false,
+            recorded: None,
+        };
+        let key = bind(Key::S);
+        let mut changes = Vec::new();
+        for enabled in [true, false] {
+            let saved = keys.active;
+            let mut next = saved;
+            next[Action::Sticky] = enabled.then_some(key);
+            apply(
+                &mut keys.active,
+                saved,
+                next,
+                |binding, register| {
+                    changes.push((binding, register));
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap();
+            tx.send(key.native().id()).unwrap();
+            let mut events = Vec::new();
+            keys.poll(&mut events);
+            if enabled {
+                assert!(matches!(events.as_slice(), [Event::Sticky]));
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+        assert_eq!(changes, [(key, true), (key, false)]);
     }
 
     #[test]

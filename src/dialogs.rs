@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
-    card::{file_icon, kind_icon, paper_color},
+    card::{file_icon, kind_icon, paper_color, sticky_color, sticky_preview},
     motion::{ease_out, enabled, fade, glide, hover, mix, smooth},
 };
 use egui::*;
 
 mod attachment;
 mod bindings;
+mod card_menu;
 pub(super) use attachment::Placement;
 pub(crate) use bindings::BindingsPanel;
 
@@ -33,6 +34,16 @@ impl Transition {
 
 impl App {
     pub fn write(&mut self, id: Option<u64>) {
+        if let Some(id) = id
+            && self
+                .store
+                .data
+                .find(id)
+                .is_some_and(|i| i.kind == Kind::Sticky)
+        {
+            self.operate(Operation::Pin(id));
+            return;
+        }
         if id.is_none() {
             self.tools.card = None;
         }
@@ -56,6 +67,7 @@ impl App {
             Dialog::Shortcuts(_) => "shortcuts",
             Dialog::Write { .. } => "write",
             Dialog::Remove(_) => "delete",
+            Dialog::CardMenu(_) => "card-menu",
             Dialog::Detail(id)
                 if self
                     .store
@@ -68,12 +80,19 @@ impl App {
             Dialog::Detail(_) => "detail",
         };
         let card = self.tools.card.filter(|(key, _)| match &dialog {
-            Dialog::Detail(id)
+            Dialog::CardMenu(id)
+            | Dialog::Detail(id)
             | Dialog::Write { edit: Some(id), .. }
             | Dialog::Remove(Remove::One(id)) => id == key,
             _ => false,
         });
         self.tools.card = card;
+        // A quick menu must always have a live paper on this surface.
+        if let Dialog::CardMenu(id) = &dialog
+            && (card.is_none() || self.store.data.find(*id).is_none())
+        {
+            return;
+        }
         let panel = Id::new(("dialog", ctx.viewport_id(), tag, card.map(|(key, _)| key)));
         let state = Id::new(("dialog-transition", ctx.viewport_id()));
         let now = ctx.input(|i| i.time);
@@ -101,12 +120,19 @@ impl App {
                 .data
                 .find(key)
                 .map_or(Kind::Text, |item| item.kind);
-            let placement = Placement::for_dialog(ctx.screen_rect(), origin, &dialog, kind);
-            let preview = matches!(dialog, Dialog::Detail(_));
-            let attached = placement.show(ctx, panel, alpha, !preview, closing, |ui, size| {
-                self.dialog_content(ctx, ui, &mut dialog, Some(size))
-            });
-            self.tools.bounds = Some(attached.response.rect);
+            let placement = Placement::for_dialog(
+                ctx.screen_rect(),
+                origin,
+                &dialog,
+                kind,
+                self.card_panel_scale(),
+            );
+            let preview = matches!(dialog, Dialog::Detail(_) | Dialog::CardMenu(_));
+            let (close, bounds) =
+                placement.show(ctx, panel, alpha, !preview, closing, |ui, size| {
+                    self.dialog_content(ctx, ui, &mut dialog, Some(size))
+                });
+            self.tools.bounds = Some(bounds);
             let established = previous.is_some_and(|v| v.panel == panel);
             let outside = established
                 && ctx.input(|input| {
@@ -114,7 +140,7 @@ impl App {
                         && input
                             .pointer
                             .interact_pos()
-                            .is_some_and(|p| !attached.response.rect.contains(p)))
+                            .is_some_and(|p| !bounds.contains(p)))
                         || (preview
                             && input
                                 .events
@@ -123,7 +149,7 @@ impl App {
                 });
             let dismissed = ctx.input(|i| i.key_pressed(Key::Escape))
                 || (outside && !matches!(dialog, Dialog::Write { .. }));
-            (attached.inner, dismissed)
+            (close, dismissed)
         } else {
             let dim = if transition.replacing && !closing {
                 1.
@@ -216,7 +242,7 @@ impl App {
             Dialog::Settings | Dialog::Shortcuts(_) => 516.,
             Dialog::Write { .. } => 366.,
             Dialog::Detail(_) if img => (ctx.screen_rect().height() - 140.).min(704.),
-            Dialog::Detail(_) => 358.,
+            Dialog::Detail(_) | Dialog::CardMenu(_) => 358.,
         };
         let size = attached.unwrap_or(vec2(w, h));
         let w = size.x;
@@ -225,6 +251,7 @@ impl App {
         let y = r.top();
         let p = ui.painter().clone();
         let heading = match &*dialog {
+            Dialog::CardMenu(id) => return self.card_menu(ui, r, *id),
             Dialog::Settings => "设置",
             Dialog::Shortcuts(_) => "快捷键",
             Dialog::Write { edit, .. } => {
@@ -241,6 +268,15 @@ impl App {
                         .store
                         .data
                         .find(*id)
+                        .is_some_and(|i| i.kind == Kind::Sticky) =>
+                {
+                    "删除这张便利贴？"
+                }
+                Remove::One(id)
+                    if self
+                        .store
+                        .data
+                        .find(*id)
                         .is_some_and(|i| i.kind == Kind::File) =>
                 {
                     "移除文件记录？"
@@ -251,6 +287,7 @@ impl App {
             Dialog::Detail(id) => match self.store.data.find(*id).map(|i| i.kind) {
                 Some(Kind::File) => "文件详情",
                 Some(Kind::Text) => "文本详情",
+                Some(Kind::Sticky) => "便利贴预览",
                 Some(Kind::Link) => "链接详情",
                 Some(Kind::Shot) => "截图预览",
                 _ => "图片预览",
@@ -261,7 +298,7 @@ impl App {
             Dialog::Shortcuts(_) => ("chevron-left", BLUE),
             Dialog::Write { .. } => ("square-pen", BLUE),
             Dialog::Remove(_) => ("trash-2", RED),
-            Dialog::Detail(id) => self
+            Dialog::Detail(id) | Dialog::CardMenu(id) => self
                 .store
                 .data
                 .find(*id)
@@ -299,6 +336,14 @@ impl App {
                 color,
                 focus,
             } => {
+                if edit.is_some_and(|id| {
+                    self.store
+                        .data
+                        .find(id)
+                        .is_some_and(|i| i.kind == Kind::Sticky)
+                }) {
+                    return true;
+                }
                 let save_key = ui.is_enabled()
                     && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
                 let box_r = rect(x, y + 56., w, 200.);
@@ -473,7 +518,7 @@ impl App {
                     }
                 }
             }
-            Dialog::Detail(id) => {
+            Dialog::Detail(id) | Dialog::CardMenu(id) => {
                 let Some(item) = self.store.data.find(*id).cloned() else {
                     return true;
                 };
@@ -486,13 +531,22 @@ impl App {
                             .store
                             .data
                             .find(*id)
+                            .is_some_and(|i| i.kind == Kind::Sticky) =>
+                    {
+                        ("便利贴里的待办和图片也会删除，无法恢复。", "删除")
+                    }
+                    Remove::One(id)
+                        if self
+                            .store
+                            .data
+                            .find(*id)
                             .is_some_and(|i| i.kind == Kind::File) =>
                     {
                         ("只从晾剪移除这条记录，原文件仍保留在电脑上。", "移除")
                     }
                     Remove::One(_) => ("删除后无法恢复。", "删除"),
                     Remove::All => (
-                        "收藏和应用内的图片也会清空，引用的原文件会保留。此操作无法撤销。",
+                        "便利贴、收藏和图片也会删除，原文件会保留。此操作无法撤销。",
                         "清空",
                     ),
                     Remove::Samples => {
@@ -516,13 +570,15 @@ impl App {
                     "",
                     confirm,
                     RED,
-                ) && self.change(|data| {
-                    data.items.retain(|c| match *mode {
-                        Remove::One(id) => c.id != id,
-                        Remove::Samples => !c.sample,
-                        Remove::All => false,
+                ) && (!matches!(mode, Remove::All) || self.finish_sweep())
+                    && self.change(|data| {
+                        data.items.retain(|c| match *mode {
+                            Remove::One(id) => c.id != id,
+                            Remove::Samples => !c.sample,
+                            Remove::All => false,
+                        })
                     })
-                }) {
+                {
                     self.message("已移除");
                     self.reset();
                     close = true;
@@ -545,10 +601,14 @@ impl App {
         } else {
             item.age()
         };
+        let sticky = item.kind == Kind::Sticky;
         if !item.kind.image() || r.width() > 476. {
-            label(&p, pos2(x + 145., y + 19.), &age, 13.5, DIM);
+            let offset = if sticky { 165. } else { 145. };
+            label(&p, pos2(x + offset, y + 19.), &age, 13.5, DIM);
         }
-        let surface = if item.kind.image() {
+        let surface = if sticky {
+            sticky_color(item.color)
+        } else if item.kind.image() {
             rgb(0xf5f8fc)
         } else {
             mix(rgb(0xf5f8fc), paper_color(item.color), 0.45)
@@ -556,7 +616,33 @@ impl App {
         p.rect_filled(image_area, 13, surface);
         p.rect_stroke(image_area, 13, Stroke::new(1_f32, EDGE), StrokeKind::Inside);
         let file = item.kind == Kind::File;
-        if file {
+        if sticky {
+            if let Some(task) =
+                sticky_preview(ui, image_area, item, &self.store, &mut self.tools.preview)
+            {
+                self.operate(Operation::Check(id, task));
+            }
+            if button(
+                ui,
+                rect(right - 249., bottom - 40., 111., 40.),
+                "copy",
+                "复制内容",
+                WHITE,
+            ) {
+                self.operate(Operation::Copy(id, None));
+                return true;
+            }
+            if button(
+                ui,
+                rect(right - 128., bottom - 40., 128., 40.),
+                "move-up-right",
+                "移到桌面",
+                BLUE,
+            ) {
+                self.operate(Operation::Pin(id));
+                return true;
+            }
+        } else if file {
             file_details(ui, image_area, item);
             if button(
                 ui,
@@ -692,13 +778,15 @@ impl App {
             }
         }
         let copy_width = if file { 126. } else { 92. };
-        if button(
-            ui,
-            rect(right - copy_width, bottom - 40., copy_width, 40.),
-            "copy",
-            if file { "复制文件" } else { "复制" },
-            BLUE,
-        ) {
+        if !sticky
+            && button(
+                ui,
+                rect(right - copy_width, bottom - 40., copy_width, 40.),
+                "copy",
+                if file { "复制文件" } else { "复制" },
+                BLUE,
+            )
+        {
             self.operate(Operation::Copy(id, None));
             return true;
         }
@@ -768,14 +856,21 @@ impl App {
         p.hline(x..=right, y + 51., Stroke::new(1_f32, EDGE));
         let entries = [
             (
-                76.,
+                80.,
                 "clipboard",
                 "监听剪贴板",
                 "自动保存之后复制的文字、链接和图片",
                 self.store.data.monitoring,
             ),
             (
-                223.,
+                144.,
+                "pin",
+                "主窗口置顶",
+                "桌宠和晾衣绳可在桌宠右键菜单中分别置顶",
+                self.store.data.on_top,
+            ),
+            (
+                208.,
                 "mouse-pointer-click",
                 "减少动态效果",
                 "关闭桌宠自由活动、悬停和切换动画",
@@ -800,7 +895,8 @@ impl App {
             if row.clicked() {
                 match i {
                     0 => self.monitor(),
-                    1 => {
+                    1 => self.on_top(ctx),
+                    2 => {
                         self.change(|s| s.reduce_motion = !active);
                     }
                     _ => {
@@ -815,44 +911,6 @@ impl App {
             label(p, pos2(x + 46., cy - 10.), title, 16., INK);
             label(p, pos2(x + 46., cy + 11.), desc, 13.5, DIM);
             setting_switch(p, &row, pos2(right - 24., cy), active, over);
-        }
-
-        icon(p, "pin", pos2(x + 17., y + 121.), 20., SUB);
-        label(p, pos2(x + 46., y + 121.), "独立置顶", 16., INK);
-        label(
-            p,
-            pos2(x + 123., y + 121.),
-            "选择要保持在其他应用上方的内容",
-            13.5,
-            DIM,
-        );
-        for (i, (title, active)) in [
-            ("主窗口", self.store.data.on_top),
-            ("晾衣绳", self.store.data.desktop_on_top),
-            ("桌宠", self.store.data.pet_on_top),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cy = y + 166.;
-            let hit = center(r.center().x + (i as f32 - 1.) * 173., cy, 164., 44.);
-            let row = area(ui, ("pin", title), hit, "");
-            let over = hover(ctx, row.id.with("over"), row.hovered());
-            p.rect_filled(hit, 12, mix(rgb(0xf5f8fd), FAINT, over));
-            label(p, pos2(hit.left() + 16., cy), title, 15., INK);
-            setting_switch(p, &row, pos2(hit.right() - 36., cy), active, over);
-            if row.clicked() {
-                match i {
-                    0 => self.on_top(ctx),
-                    1 => {
-                        self.change(|s| s.desktop_on_top = !active);
-                    }
-                    _ => {
-                        self.change(|s| s.pet_on_top = !active);
-                    }
-                }
-                ctx.request_repaint_of(ViewportId::ROOT);
-            }
         }
 
         if let Some(percent) = rope_slider(ui, pos2(x, y + 324.), self.store.data.rope_percent)
@@ -877,7 +935,7 @@ impl App {
         label(
             p,
             pos2(x + 17., info.top() + 45.),
-            "数据仅保存在本机，保留最近 200 条记录，收藏不受限制。",
+            "本机保留最近 200 条记录，收藏和便利贴不受限制。",
             13.5,
             SUB,
         );
@@ -935,7 +993,7 @@ impl App {
     }
 }
 
-fn setting_switch(p: &Painter, row: &Response, c: Pos2, active: bool, over: f32) {
+pub(crate) fn setting_switch(p: &Painter, row: &Response, c: Pos2, active: bool, over: f32) {
     let pressed = hover(
         &row.ctx,
         row.id.with("press"),
