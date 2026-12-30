@@ -123,6 +123,18 @@ pub fn work_area(handle: RawWindowHandle) -> Option<Rect> {
     })
 }
 
+pub(super) fn drag_pointer() -> Option<(Pos2, bool)> {
+    DISPLAY.with(|display| {
+        let d = display.as_ref()?;
+        let p = d.conn.query_pointer(d.root).ok()?.reply().ok()?;
+        p.same_screen.then_some((
+            pos2(p.root_x.into(), p.root_y.into()),
+            p.mask
+                .contains(x11rb::protocol::xproto::KeyButMask::BUTTON1),
+        ))
+    })
+}
+
 pub fn pointer(handle: RawWindowHandle) -> Option<Pos2> {
     DISPLAY.with(|display| {
         let p = display

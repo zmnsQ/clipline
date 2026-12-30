@@ -41,6 +41,26 @@ impl Press {
     }
 }
 
+fn primary_down() -> bool {
+    // SAFETY: these read-only queries take only predefined constants.
+    // GetAsyncKeyState reports the physical button, irrespective of swaps.
+    unsafe {
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(i32::from(key)) < 0
+    }
+}
+
+pub(in crate::platform) fn drag_pointer() -> Option<(Pos2, bool)> {
+    let mut point = windows_sys::Win32::Foundation::POINT::default();
+    // SAFETY: User32 writes into the caller-owned POINT.
+    (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0)
+        .then(|| (pos2(point.x as f32, point.y as f32), primary_down()))
+}
+
 impl Sensor {
     pub(super) fn sample(&mut self) -> Option<Sample> {
         let mut cursor = CURSORINFO {
@@ -55,15 +75,7 @@ impl Sensor {
         }
         let point = cursor.ptScreenPos;
         let pos = pos2(point.x as f32, point.y as f32);
-        // GetAsyncKeyState reports the physical button, irrespective of swaps.
-        let down = unsafe {
-            let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
-                VK_RBUTTON
-            } else {
-                VK_LBUTTON
-            };
-            GetAsyncKeyState(i32::from(key)) < 0
-        };
+        let down = primary_down();
         if !down {
             self.press = None;
             return Some(Sample {

@@ -35,6 +35,13 @@ fn cursor() -> Option<egui::Pos2> {
     }
 }
 
+pub(in crate::platform) fn drag_pointer() -> Option<(egui::Pos2, bool)> {
+    Some((
+        cursor()?,
+        objc2_app_kit::NSEvent::pressedMouseButtons() & 1 != 0,
+    ))
+}
+
 fn primary_press() -> Option<u32> {
     const SESSION: i32 = 0; // kCGEventSourceStateCombinedSessionState
     const LEFT: u32 = 0; // kCGMouseButtonLeft

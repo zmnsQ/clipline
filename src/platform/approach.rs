@@ -13,6 +13,9 @@ use std::{
 #[cfg_attr(target_os = "linux", path = "approach/linux.rs")]
 mod native;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) use native::drag_pointer;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sample {
     pub pos: Pos2,

@@ -27,7 +27,10 @@ impl Pins {
     pub fn unmount(&self) {
         for (id, photo) in &self.open {
             platform::desktop::forget_reference(&title(*id));
-            photo.lock().unwrap().mounted = false;
+            let mut photo = photo.lock().unwrap();
+            photo.mounted = false;
+            photo.grab = None;
+            photo.corner = None;
         }
     }
 
@@ -135,6 +138,7 @@ struct Photo {
     shown_zoom: f32,
     shown_opacity: f32,
     corner: Option<CornerDrag>,
+    grab: Option<Pos2>,
     focus: bool,
     mounted: bool,
     closed: bool,
@@ -286,6 +290,7 @@ impl Photo {
             opacity: 100.,
             shown_opacity: 100.,
             corner: None,
+            grab: None,
             mounted: false,
             closed: false,
             focus: true,
@@ -318,6 +323,56 @@ impl Photo {
             (frame.right() - pad).max(frame.left() + pad),
         );
         center(x, self.foot.y + 32., WIDTH, 44.)
+    }
+
+    // A pin reserves transparent space *above* the picture for zooming.
+    // A native title-bar drag can hit the menu bar before the image moves,
+    // or consume the release and leave the next gesture without a press.
+    // Translate the borderless window directly, including negative origins.
+    fn move_picture(&mut self, ctx: &Context, picture: Rect, corners: &[Rect; 4], held: bool) {
+        let mut motion = None;
+        let mut released = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                match *event {
+                    Event::WindowFocused(false) => self.grab = None,
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        ..
+                    } => {
+                        released = !pressed;
+                        if pressed {
+                            let body =
+                                picture.contains(pos) && !corners.iter().any(|r| r.contains(pos));
+                            self.grab = body.then_some(pos);
+                            motion = None;
+                        }
+                    }
+                    Event::PointerMoved(pos) if !released => motion = Some(pos),
+                    _ => {}
+                }
+            }
+        });
+        let Some(grab) = self.grab else { return };
+        let live = platform::desktop::reference_drag(ctx);
+        // Stop at the last motion before mouse-up, even if the same frame
+        // contains more hovering. A lost release outside the view also ends
+        // the grab. Never accumulate the window's own motion as a mouse delta.
+        let pointer = if released || !held || live.is_some_and(|(_, down)| !down) {
+            self.grab = None;
+            motion.map(|p| self.surface.min + p.to_vec2())
+        } else {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            live.map(|(p, _)| p)
+                .or_else(|| motion.map(|p| self.surface.min + p.to_vec2()))
+        };
+        let Some(pointer) = pointer else { return };
+        let target = pointer - grab.to_vec2();
+        if (target - self.surface.min).abs().max_elem() * ctx.pixels_per_point() >= 0.5 {
+            ctx.send_viewport_cmd(View::OuterPosition(target));
+        }
     }
 
     fn render(&mut self, ctx: &Context, title: &str) {
@@ -363,18 +418,9 @@ impl Photo {
         let mut hits = Vec::new();
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let corners = self.corners(before);
-            let drag = ui
-                .interact(before, id.with("move"), Sense::click_and_drag())
+            ui.interact(before, id.with("move"), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab);
-            if drag.drag_started_by(PointerButton::Primary)
-                && !ctx.input(|i| {
-                    i.pointer
-                        .press_origin()
-                        .is_some_and(|p| corners.iter().any(|r| r.contains(p)))
-                })
-            {
-                ctx.send_viewport_cmd(View::StartDrag);
-            }
+            self.move_picture(ctx, before, &corners, held);
             for (index, hit) in corners.into_iter().enumerate() {
                 let res = ui
                     .interact(hit, id.with(("corner", index)), Sense::drag())
@@ -586,6 +632,149 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    fn drag_frame(
+        ctx: &Context,
+        photo: &mut Photo,
+        origin: Pos2,
+        events: Vec<Event>,
+    ) -> Option<Pos2> {
+        let size = photo.surface.size();
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .inner_rect = Some(Rect::from_min_size(origin, size));
+        let out = ctx.run(input, |ctx| photo.render(ctx, "test-pin-move"));
+        let mut target = None;
+        for cmd in out.viewport_output.values().flat_map(|v| &v.commands) {
+            match cmd {
+                View::OuterPosition(pos) => assert!(target.replace(*pos).is_none()),
+                View::StartDrag | View::InnerSize(_) => panic!("unexpected native drag/resize"),
+                _ => {}
+            }
+        }
+        target
+    }
+
+    #[test]
+    fn pin_moves_up_after_down_even_with_the_surface_already_at_the_screen_top() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let img = ctx.load_texture(
+            "pin",
+            ColorImage::filled([300, 180], WHITE),
+            TextureOptions::LINEAR,
+        );
+        for work in [rect(0., 26., 1440., 880.), rect(-1440., -874., 1440., 880.)] {
+            let mut photo = Photo::new(img.clone(), work, 0., &[]);
+            let mut origin = photo.surface.min;
+            let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+            assert_eq!(origin.y, work.top());
+            for zoom in [1., 0.7, 1.] {
+                photo.zoom = zoom;
+                photo.shown_zoom = zoom;
+                let image = photo.picture(frame);
+                let bar = photo.bar(frame);
+                let at = image.center() + vec2(12., -8.);
+                for delta in [
+                    vec2(30., 100.),
+                    vec2(-30., work.top() + 14. - image.top() - origin.y - 100.),
+                ] {
+                    assert_eq!(
+                        drag_frame(&ctx, &mut photo, origin, vec![press(at, true)]),
+                        None
+                    );
+                    let next = drag_frame(
+                        &ctx,
+                        &mut photo,
+                        origin,
+                        vec![Event::PointerMoved(at + delta)],
+                    );
+                    origin += delta;
+                    assert_eq!(next, Some(origin));
+                    // The moved window catches up, with no new pointer event.
+                    assert_eq!(drag_frame(&ctx, &mut photo, origin, vec![]), None);
+                    assert_eq!(
+                        drag_frame(&ctx, &mut photo, origin, vec![press(at, false)]),
+                        None
+                    );
+                    assert!(photo.grab.is_none());
+                    assert_eq!(photo.bar(frame), bar);
+                    assert_eq!(photo.picture(frame), image);
+                }
+                assert!(origin.y < work.top());
+                assert!((photo.occupied().top() - work.top() - 14.).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_pin_drag_stops_at_release_or_focus_loss() {
+        let ctx = Context::default();
+        let img = ctx.load_texture(
+            "pin",
+            ColorImage::filled([300, 180], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut photo = Photo::new(img, rect(0., 26., 1440., 880.), 0., &[]);
+        let origin = photo.surface.min;
+        let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+        let picture = photo.picture(frame);
+        let at = picture.center();
+        for start in [
+            photo.bar(frame).center(),
+            picture.left_top() + vec2(5., 5.),
+            pos2(4., 3.),
+        ] {
+            assert_eq!(
+                drag_frame(
+                    &ctx,
+                    &mut photo,
+                    origin,
+                    vec![
+                        press(start, true),
+                        Event::PointerMoved(at),
+                        press(at, false),
+                    ]
+                ),
+                None
+            );
+        }
+        let delta = vec2(-35., -160.);
+        let events = vec![
+            press(at, true),
+            Event::PointerMoved(at + delta * 0.5),
+            Event::PointerMoved(at + delta),
+            press(at + delta, false),
+            Event::PointerMoved(at + vec2(45., 120.)),
+        ];
+        assert_eq!(
+            drag_frame(&ctx, &mut photo, origin, events),
+            Some(origin + delta)
+        );
+        assert!(photo.grab.is_none());
+        assert_eq!(
+            drag_frame(&ctx, &mut photo, origin, vec![press(at, true)]),
+            None
+        );
+        assert!(photo.grab.is_some());
+        assert_eq!(
+            drag_frame(
+                &ctx,
+                &mut photo,
+                origin,
+                vec![Event::WindowFocused(false), Event::PointerMoved(at + delta)]
+            ),
+            None
+        );
+        assert!(photo.grab.is_none());
     }
 
     #[test]

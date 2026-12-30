@@ -230,6 +230,19 @@ pub(crate) fn reference_pointer(ctx: &Context, _title: &str) -> Option<Pos2> {
     ctx.input(|i| i.pointer.hover_pos())
 }
 
+/// A moving window can receive local cursor coordinates from its previous
+/// position. Sample the desktop only for the duration of a pin gesture.
+pub(crate) fn reference_drag(ctx: &Context) -> Option<(Pos2, bool)> {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let (pos, down) = native::drag_pointer()?;
+    #[cfg(any(windows, target_os = "macos"))]
+    let (pos, down) = super::approach::drag_pointer()?;
+    Some((pos / scale(ctx), down))
+}
+
 pub(crate) fn reference_mask(ctx: &Context, title: &str, hits: &[Rect]) {
     if ctx.viewport_id() == egui::ViewportId::ROOT || title == PET_TITLE {
         return;
