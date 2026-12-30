@@ -5,3 +5,7 @@ Sunset coast: https://images.unsplash.com/photo-1507525428034-b723cf961d3e
 Figma logo used to identify the figma.com sample bookmark. Figma is a trademark of Figma, Inc.
 Plus Jakarta Sans — see Plus-Jakarta-Sans-LICENSE.txt.
 Companion illustrations (companions.png, rest.png, trot.png, leap.png and grip.png) generated for Clipline with OpenAI ImageGen.
+
+Grok mark (grok.png), unmodified Grok_Mark_Black_512px.png from the official brand kit.
+https://x.ai/brand — https://data.x.ai/logos/SpaceXSI_Logos.zip
+Used only to identify the Grok service. The mark belongs to its owner and is not covered by the MIT license. No endorsement is implied.

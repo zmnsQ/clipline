@@ -1,4 +1,126 @@
 use super::*;
+mod symbols;
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+pub(super) enum Confirm {
+    Lid,
+    Display,
+    Clean,
+    Update,
+}
+
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+enum Tool {
+    Focus,
+    Wellness,
+    Icons,
+    Storage,
+    Ask(Confirm),
+}
+
+const TOOLS: [Tool; 8] = [
+    Tool::Focus,
+    Tool::Wellness,
+    Tool::Icons,
+    Tool::Ask(Confirm::Lid),
+    Tool::Ask(Confirm::Display),
+    Tool::Storage,
+    Tool::Ask(Confirm::Clean),
+    Tool::Ask(Confirm::Update),
+];
+
+impl Tool {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Focus => "番茄钟",
+            Self::Wellness => "生活提醒",
+            Self::Icons => "隐藏桌面图标",
+            Self::Storage => "USB 存储",
+            Self::Ask(Confirm::Lid) => "合盖不休眠",
+            Self::Ask(Confirm::Display) => "屏幕休眠",
+            Self::Ask(Confirm::Clean) => "清洁模式",
+            Self::Ask(Confirm::Update) => "系统更新摸鱼",
+        }
+    }
+    fn card(self, ui: &Ui, p: &Painter, bounds: Rect, subtitle: &str, active: bool) -> bool {
+        let tap = area(ui, ("tool-card", self), bounds, "");
+        let hot = hover(
+            ui.ctx(),
+            tap.id.with("hot"),
+            tap.hovered() || tap.has_focus(),
+        );
+        let press = hover(
+            ui.ctx(),
+            tap.id.with("press"),
+            tap.is_pointer_button_down_on(),
+        );
+        let tint = self.color();
+        let tile = if crate::motion::enabled(ui.ctx()) {
+            bounds
+                .translate(vec2(0., press - hot * 0.65))
+                .shrink(press * 0.8)
+        } else {
+            bounds
+        };
+        let base = if active {
+            mix(WHITE, tint, 0.085)
+        } else {
+            rgb(0xf4f7fb)
+        };
+        p.rect_filled(tile, 13, mix(base, mix(WHITE, tint, 0.11), hot));
+        p.rect_stroke(
+            tile,
+            13,
+            Stroke::new(1_f32, tint.gamma_multiply(0.24 * hot)),
+            StrokeKind::Inside,
+        );
+        let left = tile.left_center();
+        self.symbol(p, left + vec2(26., 0.), hot);
+        p.text(
+            left + vec2(52., -9.5),
+            Align2::LEFT_CENTER,
+            self.title(),
+            bold(14.5),
+            INK,
+        );
+        label(
+            p,
+            left + vec2(52., 10.5),
+            subtitle,
+            12.,
+            if active { mix(tint, INK, 0.28) } else { SUB },
+        );
+        if matches!(self, Self::Icons | Self::Ask(Confirm::Lid)) {
+            crate::dialogs::setting_switch(
+                p,
+                &tap,
+                tile.right_center() - vec2(32., 0.),
+                active,
+                hot,
+            );
+        } else {
+            icon(
+                p,
+                "chevron-right",
+                tile.right_center() - vec2(18. - hot * 1.8, 0.),
+                15.,
+                mix(rgb(0x8da0b8), tint, hot),
+            );
+        }
+        tap.clicked()
+    }
+}
+
+fn bounds(r: Rect, i: usize) -> Rect {
+    Rect::from_min_size(
+        r.min + vec2(14. + 209. * (i % 2) as f32, 51. + 58. * (i / 2) as f32),
+        vec2(201., 51.),
+    )
+}
+
+pub(super) fn clean_icon(p: &Painter, c: Pos2) {
+    Tool::Ask(Confirm::Clean).symbol(p, c, 0.);
+}
 
 impl Toolbox {
     pub(crate) fn picker(
@@ -13,215 +135,200 @@ impl Toolbox {
             self.timer.picker(ui, p, r, enabled, minutes);
             return false;
         }
-        let at = |x, y| r.min + vec2(x, y);
+        if let Some(step) = self.confirm {
+            return self.confirm_action(ui, p, r, enabled, step);
+        }
         let ctx = ui.ctx();
-        let title = if self.confirm_lid {
-            "合盖不休眠"
+        let header = r.min + vec2(50., 29.);
+        p.text(header, Align2::LEFT_CENTER, "工具箱", bold(17.), INK);
+        if let Some(error) = &self.error {
+            let message = short(p, error, font(12.5), 273.);
+            icon(p, "circle-alert", header + vec2(83., 0.), 15., RED);
+            label(p, header + vec2(95., 0.), &message, 12.5, RED);
+        }
+
+        let timer = self.timer.summary(minutes);
+        let power = if self.lid.pending() {
+            "等待系统授权".to_string()
+        } else if let Some(n) = self.lid.minutes() {
+            format!("剩余 {n} 分钟")
         } else {
-            "工具箱"
+            "最长 1 小时".to_string()
         };
-        p.text(at(50., 29.), Align2::LEFT_CENTER, title, bold(17.), INK);
-        if self.confirm_lid {
-            symbol(p, at(219., 83.), 3, 1.);
-            let warning = if cfg!(target_os = "macos") {
-                "需要管理员授权，期间会暂停整台 Mac 的睡眠。"
-            } else {
-                "临时调整当前电源计划，接通电源和使用电池时均生效。"
+        for (i, tool) in TOOLS.into_iter().enumerate() {
+            let (text, active) = match tool {
+                Tool::Focus => (timer.as_str(), self.timer.active()),
+                Tool::Wellness => ("天气、喝水和久坐", false),
+                Tool::Icons if self.hidden.is_some() => ("已隐藏", true),
+                Tool::Icons => ("只保留壁纸", false),
+                Tool::Storage => ("查看外接设备", false),
+                Tool::Ask(Confirm::Lid) => (power.as_str(), self.lid.active()),
+                Tool::Ask(Confirm::Display) => ("关闭显示，保持运行", false),
+                Tool::Ask(Confirm::Clean) => ("暂时锁定键盘", false),
+                Tool::Ask(Confirm::Update) => ("全屏模拟更新", false),
             };
-            for (i, line) in [
-                warning,
-                "最长 1 小时，退出桌面模式时提前恢复。",
-                "请保持散热，放入包中前先关闭此功能。",
-            ]
-            .iter()
-            .enumerate()
-            {
-                centered(
-                    p,
-                    at(219., 130. + i as f32 * 25.),
-                    line,
-                    14.,
-                    if i == 2 { rgb(0xc26432) } else { SUB },
-                );
-            }
-            if button(ui, p, "取消", at(145., 235.), 124., false) && enabled {
-                self.confirm_lid = false;
-            }
-            if button(ui, p, "开启 1 小时", at(293., 235.), 144., true) && enabled {
-                self.confirm_lid = false;
-                self.error = self.lid.start(ctx).err();
-            }
-            return false;
-        }
-        if self.timer.entry(ui, p, at(176., 28.), minutes) && enabled {
-            self.open_pomodoro();
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-        let wellness = Rect::from_center_size(at(297., 28.), vec2(94., 32.));
-        let item = area(ui, "life-reminders", wellness, "");
-        let over = hover(ctx, item.id.with("hot"), item.hovered());
-        p.rect_filled(wellness, 12, mix(rgb(0xfff3dd), rgb(0xffe7bd), over));
-        crate::wellness::bell(p, at(268., 28.), over);
-        label(p, at(281., 28.), "生活提醒", 13., rgb(0xa65a0e));
-        if item.clicked() && enabled {
-            self.open_wellness();
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-        let sleep = Rect::from_center_size(at(386., 28.), vec2(74., 32.));
-        let power = area(ui, "sleep-display", sleep, "让屏幕休眠");
-        let h = hover(ctx, power.id.with("over"), power.hovered());
-        p.rect_filled(sleep, 12, mix(rgb(0xeceaff), rgb(0xe1dcff), h));
-        let moon = sleep.left_center() + vec2(20., 0.);
-        let violet = rgb(0x6957ce);
-        p.circle_filled(moon, 7.3, violet);
-        p.circle_filled(
-            moon + vec2(3.3, -3.2),
-            6.4,
-            mix(rgb(0xeceaff), rgb(0xe1dcff), h),
-        );
-        p.circle_filled(moon + vec2(5., -4. - h), 1.5, violet);
-        label(p, moon + vec2(15., 0.), "息屏", 13.5, violet);
-        if power.clicked() && enabled {
-            self.error = display_off().err();
-            return self.error.is_none();
-        }
-        // Two toggles above two actions. The component sits beside the pet
-        // and fits inside the same input mask as the other settings pages.
-        for (i, name) in ["隐藏桌面图标", "合盖不休眠"].into_iter().enumerate() {
-            let tile = Rect::from_min_size(at(14. + 208. * i as f32, 53.), vec2(201., 61.));
-            let row = area(ui, ("tool-option", i), tile, "");
-            let over = hover(ctx, row.id.with("hot"), row.hovered());
-            let active = if i == 0 {
-                self.hidden.is_some()
-            } else {
-                self.lid.active()
-            };
-            let left = tile.left_center();
-            p.rect_filled(
-                tile,
-                15,
-                mix(
-                    if active { rgb(0xeaf4ff) } else { rgb(0xf3f6fb) },
-                    rgb(0xe8effa),
-                    over,
-                ),
-            );
-            symbol(p, left + vec2(26., 0.), if i == 0 { 0 } else { 3 }, over);
-            let sub = if i == 0 {
-                if active {
-                    "已隐藏".into()
-                } else {
-                    "保留壁纸".into()
-                }
-            } else if self.lid.pending() {
-                "等待系统授权".into()
-            } else if let Some(n) = self.lid.minutes() {
-                format!("剩余 {n} 分钟")
-            } else {
-                "最长 1 小时".into()
-            };
-            label(p, left + vec2(50., -10.), name, 14., INK);
-            label(p, left + vec2(50., 11.), &sub, 12., DIM);
-            crate::dialogs::setting_switch(p, &row, left + vec2(169., 0.), active, over);
-            if row.clicked() && enabled {
+            if tool.card(ui, p, bounds(r, i), text, active) && enabled {
                 self.error = None;
-                if i == 0 {
-                    self.error = self.toggle_icons().err();
-                } else if matches!(self.overlay, Some(Overlay::Cleaning { .. })) {
-                    self.error = Some("请先结束清洁模式".into());
-                } else if active {
-                    self.lid = lid::Session::default();
-                } else {
-                    self.confirm_lid = true;
+                match tool {
+                    Tool::Focus => self.open_pomodoro(),
+                    Tool::Wellness => self.open_wellness(),
+                    Tool::Storage => self.open_storage(),
+                    Tool::Icons => self.error = self.toggle_icons().err(),
+                    Tool::Ask(_) if self.lid.pending() => {
+                        self.error = Some("请先完成电源授权".into())
+                    }
+                    Tool::Ask(Confirm::Lid) if active => self.lid = lid::Session::default(),
+                    Tool::Ask(Confirm::Clean)
+                        if matches!(self.overlay, Some(Overlay::Cleaning { .. })) =>
+                    {
+                        return true;
+                    }
+                    Tool::Ask(_) if self.overlay.is_some() => {
+                        self.error = Some("请先结束当前全屏或清洁模式".into())
+                    }
+                    Tool::Ask(step) => self.confirm = Some(step),
                 }
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
         }
-        let error = self.error.is_some();
-        let (h, gap) = if error { (61., 6.) } else { (73., 8.) };
-        for (i, title) in ["清洁模式", "系统更新摸鱼"].into_iter().enumerate() {
-            let row = Rect::from_min_size(at(14., 121. + i as f32 * (h + gap)), vec2(409., h));
-            let c = row.left_center();
-            p.rect_filled(row, 15, rgb(0xf3f6fb));
-            let hovered = ctx.input(|s| s.pointer.hover_pos().is_some_and(|pos| row.contains(pos)));
-            let hot = hover(ctx, ui.id().with(("tool-ink", i)), hovered);
-            symbol(p, c + vec2(29., 0.), i + 1, hot);
-            label(p, c + vec2(56., -11.), title, 15., INK);
-            if i == 0 {
-                label(
-                    p,
-                    c + vec2(56., 12.),
-                    &format!("{UNLOCK} 解锁 · 最长 3 分钟"),
-                    12.,
-                    SUB,
-                );
-                if button(
+        false
+    }
+
+    // Opening a card never locks input, starts a fullscreen window or
+    // changes the power plan. The second click uses a different widget ID.
+    fn confirm_action(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        r: Rect,
+        enabled: bool,
+        step: Confirm,
+    ) -> bool {
+        let at = |x, y| r.min + vec2(x, y);
+        let ctx = ui.ctx();
+        let tool = Tool::Ask(step);
+        p.text(
+            at(50., 29.),
+            Align2::LEFT_CENTER,
+            tool.title(),
+            bold(17.),
+            INK,
+        );
+        let update = step == Confirm::Update;
+        tool.symbol(p, at(219., if update { 64. } else { 80. }), 1.);
+        let unlock = format!("按 {UNLOCK} 或点击「解锁」恢复输入。");
+        let (action, lines) = match step {
+            Confirm::Lid => (
+                "开启 1 小时",
+                [
+                    if cfg!(target_os = "macos") {
+                        "需要管理员授权，期间会暂停整台 Mac 的睡眠。"
+                    } else {
+                        "临时调整当前电源计划，接通电源和使用电池时均生效。"
+                    },
+                    "最长 1 小时，退出桌面模式时提前恢复。",
+                    "请保持散热，放入包中前先关闭此功能。",
+                ],
+            ),
+            Confirm::Display => (
+                "立即息屏",
+                [
+                    "关闭屏幕显示，电脑继续运行。",
+                    "移动鼠标或按键即可唤醒屏幕。",
+                    "息屏不会代替系统锁屏。",
+                ],
+            ),
+            Confirm::Clean => (
+                "锁定键盘",
+                [
+                    "临时阻止键盘输入，方便擦拭键盘。",
+                    unlock.as_str(),
+                    "3 分钟后自动解锁。",
+                ],
+            ),
+            Confirm::Update => (
+                "",
+                [
+                    "选择一种全屏效果，不会安装更新。",
+                    "按任意键或点击屏幕退出。",
+                    "",
+                ],
+            ),
+        };
+        for (i, line) in lines.into_iter().enumerate() {
+            let y = if update { 106. } else { 125. };
+            centered(
+                p,
+                at(219., y + 25. * i as f32),
+                line,
+                14.,
+                if i == 2 { rgb(0xb36528) } else { SUB },
+            );
+        }
+        let cancel = if update { 219. } else { 145. };
+        if button(ui, p, "取消", at(cancel, 235.), 124., false) && enabled {
+            self.confirm = None;
+            ctx.request_repaint_of(ViewportId::ROOT);
+            return false;
+        }
+        let mut mac = false;
+        if update {
+            // The platform choices are clear of the original tile. A double
+            // click on that tile must never open a fullscreen simulation.
+            for (apple, name, x) in [(true, "macOS", 145.), (false, "Windows", 293.)] {
+                let selected = button(
                     ui,
                     p,
-                    "锁定键盘",
-                    row.right_center() - vec2(66., 0.),
-                    101.,
-                    true,
-                ) && enabled
-                {
-                    if self.lid.pending() {
-                        self.error = Some("请先完成电源授权".into());
-                        return false;
-                    }
-                    if matches!(self.overlay, Some(Overlay::Cleaning { .. })) {
-                        return true;
-                    }
-                    match clean::Guard::start() {
-                        Ok(guard) => {
-                            self.overlay = Some(Overlay::Cleaning {
-                                started: Instant::now(),
-                                _guard: guard,
-                            });
-                            ctx.request_repaint_of(ViewportId::ROOT);
-                            return true;
-                        }
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-            } else {
-                label(p, c + vec2(56., 12.), "全屏模拟 · 按任意键退出", 12., SUB);
-                for (apple, txt, offset, w) in
-                    [(true, "macOS", 155., 80.), (false, "Windows", 61., 94.)]
-                {
-                    if button(
-                        ui,
-                        p,
-                        txt,
-                        row.right_center() - vec2(offset, 0.),
-                        w,
-                        apple == cfg!(target_os = "macos"),
-                    ) && enabled
-                    {
-                        if self.lid.pending() {
-                            self.error = Some("请先完成电源授权".into());
-                            return false;
-                        }
-                        if self.overlay.is_some() {
-                            self.error = Some("请先结束清洁模式".into());
-                            return false;
-                        }
-                        self.overlay = Some(Overlay::Update {
-                            started: Instant::now(),
-                            apple,
-                            focused: false,
-                            requested: false,
-                        });
-                        ctx.request_repaint_of(ViewportId::ROOT);
-                        return true;
-                    }
+                    name,
+                    at(x, 178.),
+                    137.,
+                    apple == cfg!(target_os = "macos"),
+                );
+                if enabled && selected {
+                    self.confirm = None;
+                    mac = apple;
                 }
             }
+            if self.confirm.is_some() {
+                return false;
+            }
+        } else if !(button(ui, p, action, at(293., 235.), 144., true) && enabled) {
+            return false;
         }
-        if let Some(e) = &self.error {
-            let msg = short(p, e, font(12.5), 407.);
-            label(p, at(17., 269.), &msg, 12.5, RED);
+        self.confirm = None;
+        ctx.request_repaint_of(ViewportId::ROOT);
+        match step {
+            Confirm::Lid => {
+                self.error = self.lid.start(ctx).err();
+                false
+            }
+            Confirm::Display => {
+                self.error = display_off().err();
+                self.error.is_none()
+            }
+            Confirm::Clean => match clean::Guard::start() {
+                Ok(guard) => {
+                    self.overlay = Some(Overlay::Cleaning {
+                        started: Instant::now(),
+                        _guard: guard,
+                    });
+                    true
+                }
+                Err(e) => {
+                    self.error = Some(e);
+                    false
+                }
+            },
+            Confirm::Update => {
+                self.overlay = Some(Overlay::Update {
+                    started: Instant::now(),
+                    apple: mac,
+                    focused: false,
+                    requested: false,
+                });
+                true
+            }
         }
-        false
     }
 }
 
@@ -242,52 +349,6 @@ fn button(ui: &Ui, p: &Painter, text: &str, pos: Pos2, width: f32, primary: bool
     p.rect_filled(r.shrink(pressed), 12, fill);
     centered(p, pos, text, 13.5, if primary { WHITE } else { BLUE });
     res.clicked()
-}
-
-pub(super) fn symbol(p: &Painter, c: Pos2, i: usize, hot: f32) {
-    let at = |x, y| c + vec2(x, y);
-    let box_at = |x, y, w, h| Rect::from_center_size(at(x, y), vec2(w, h));
-    let color = rgb([0x367feb, 0x15ad98, 0x7c65ee, 0xe9903e][i]);
-    p.circle_filled(c, 18.5, mix(WHITE, color, 0.14));
-    if i == 1 {
-        p.rect_filled(box_at(0., 1., 25., 16.), 4, color);
-        for y in [-3., 1.] {
-            for x in [-8., -4., 0., 4., 8.] {
-                p.rect_filled(box_at(x, y, 2.4, 2.2), 1, WHITE);
-            }
-        }
-        p.rect_filled(box_at(0., 5., 12., 1.8), 1, WHITE);
-        let star = at(8., -9. - hot * 2.);
-        for d in [Vec2::X, Vec2::Y] {
-            p.line_segment(
-                [star - d * 3., star + d * 3.],
-                Stroke::new(1.8_f32, rgb(0xffaf39)),
-            );
-        }
-        return;
-    }
-    let y = if i == 3 { -1. - hot } else { -2. };
-    p.rect_filled(box_at(0., y, 22., 15.), 3, color);
-    if i == 3 {
-        p.rect_filled(box_at(0., y, 18., 11.), 2, rgb(0xfff3da));
-        p.rect_filled(box_at(0., 8., 27., 2.7), 1, color);
-        p.circle_filled(at(0., y), 4., color);
-        p.circle_filled(at(2., y - 2.), 3.5, rgb(0xfff3da));
-    } else {
-        p.rect_filled(box_at(0., 6., 3., 6.), 1, color);
-        p.rect_filled(box_at(0., 9., 12., 2.3), 1, color);
-        if i == 0 {
-            for y in [-5., 0.] {
-                for x in [-7., -2.] {
-                    p.rect_filled(box_at(x, y, 3.2, 3.2), 1, white((245. - hot * 159.) as u8));
-                }
-            }
-        } else {
-            p.rect_filled(box_at(0., -2., 15., 2.6), 1, white(100));
-            let w = 7. + hot * 5.;
-            p.rect_filled(box_at(-7.5 + w / 2., -2., w, 2.6), 1, WHITE);
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -325,5 +386,55 @@ fn display_off() -> Result<(), String> {
         Ok(())
     } else {
         Err("当前显示设备无法进入休眠".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_have_separate_targets_and_a_second_click_away_from_the_card() {
+        let panel = rect(10., 20., 438., 290.);
+        for (i, tool) in TOOLS.into_iter().enumerate() {
+            let tile = bounds(panel, i);
+            assert!(panel.shrink(12.).contains_rect(tile));
+            for other in 0..i {
+                assert!(!tile.intersects(bounds(panel, other)));
+            }
+            match tool {
+                Tool::Ask(Confirm::Update) => {
+                    for x in [145., 293.] {
+                        assert!(!tile.contains(panel.min + vec2(x, 178.)));
+                    }
+                }
+                Tool::Ask(_) => assert!(!tile.intersects(Rect::from_center_size(
+                    panel.min + vec2(293., 235.),
+                    vec2(144., 34.)
+                ))),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn returning_from_storage_or_a_confirmation_keeps_the_tools_open() {
+        let mut t = Toolbox::default();
+        t.open_storage();
+        assert!(t.panel && t.storage_page);
+        assert!(t.back_to_tools());
+        assert!(t.panel && !t.storage_page);
+        assert!(!t.back_to_tools());
+        t.confirm = Some(Confirm::Clean);
+        assert!(t.back_to_tools());
+        assert!(t.panel && t.confirm.is_none() && t.overlay.is_none());
+        t.open_storage();
+        t.open_pomodoro();
+        assert!(t.pomodoro_page && !t.storage_page);
+        t.open_storage();
+        t.open_wellness();
+        assert!(t.wellness_page && !t.pomodoro_page && !t.storage_page);
+        t.close_panel();
+        assert!(!t.panel && !t.wellness_page);
     }
 }

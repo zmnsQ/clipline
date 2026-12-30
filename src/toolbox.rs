@@ -25,9 +25,10 @@ pub(crate) struct Toolbox {
     pub(crate) panel: bool,
     hidden: Option<icons::Guard>,
     lid: lid::Session,
-    confirm_lid: bool,
+    confirm: Option<panel::Confirm>,
     pomodoro_page: bool,
     pub(crate) wellness_page: bool,
+    pub(crate) storage_page: bool,
     timer: pomodoro::Timer,
     overlay: Option<Overlay>,
     error: Option<String>,
@@ -58,20 +59,28 @@ impl Toolbox {
         self.panel = true;
         self.wellness_page = true;
     }
+    pub(crate) fn open_storage(&mut self) {
+        self.close_panel();
+        self.panel = true;
+        self.storage_page = true;
+    }
     pub(crate) fn close_panel(&mut self) {
         if self.panel {
             self.error = None;
         }
+        self.back_to_tools();
         self.panel = false;
-        self.wellness_page = false;
-        self.pomodoro_page = false;
-        self.confirm_lid = false;
     }
     pub(crate) fn back_to_tools(&mut self) -> bool {
-        let nested = self.panel && (self.pomodoro_page || self.confirm_lid || self.wellness_page);
+        let nested = self.panel
+            && (self.pomodoro_page
+                || self.confirm.is_some()
+                || self.wellness_page
+                || self.storage_page);
         self.wellness_page = false;
         self.pomodoro_page = false;
-        self.confirm_lid = false;
+        self.storage_page = false;
+        self.confirm = None;
         nested
     }
     // Leaving the desktop restores system utilities. A running or paused
@@ -213,7 +222,7 @@ fn cleaning(root: &Context, work: Rect, elapsed: Duration) -> bool {
             p.rect_filled(r, 20, rgb(0x18283f));
             p.rect_stroke(r, 20, Stroke::new(1.0_f32, white(38)), StrokeKind::Inside);
             let icon = r.left_center() + vec2(39., 0.);
-            panel::symbol(p, icon, 1, 0.);
+            panel::clean_icon(p, icon);
             let left = r.left() + 75.;
             p.text(
                 pos2(left, c.y - 12.),

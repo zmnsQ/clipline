@@ -174,6 +174,10 @@ pub struct Library {
     #[serde(default)]
     pub media_enabled: bool,
     #[serde(default)]
+    pub usb_enabled: bool,
+    #[serde(default)]
+    pub usb_numbers: bool,
+    #[serde(default)]
     pub media_light: bool,
     #[serde(default)]
     pub first_launch: bool,
@@ -267,6 +271,8 @@ impl Default for Library {
             quota_minutes: default_quota_minutes(),
             pet_metrics: [false; 3],
             media_enabled: false,
+            usb_enabled: false,
+            usb_numbers: false,
             media_light: false,
             first_launch: false,
             reminders: Default::default(),
@@ -828,6 +834,8 @@ mod tests {
             "public_resets",
             "pet_metrics",
             "media_enabled",
+            "usb_enabled",
+            "usb_numbers",
             "media_light",
             "reminders",
             "first_launch",
@@ -845,6 +853,7 @@ mod tests {
         let mut db = Store::open(temp.path().to_owned()).unwrap();
         assert!(db.data.auto_perch_play && db.data.auto_perch_sleep);
         assert_eq!(db.data.pet_quotas, [false; 4]);
+        assert!(!db.data.usb_enabled && !db.data.usb_numbers);
         assert_eq!(db.data.quota_minutes, [5; 4]);
         assert_eq!(db.data.pet_metrics, [false; 3]);
         assert!(!db.data.media_enabled && !db.data.media_light && !db.data.first_launch);
@@ -866,6 +875,8 @@ mod tests {
             s.media_style = crate::media::Style::Wave;
             s.metric_opacity = 57;
             s.pomodoro_minutes = [45, 10, 20];
+            s.usb_enabled = true;
+            s.usb_numbers = true;
             s.quota_numbers = true;
             s.quota_visible[1][0] = false;
             s.metric_numbers = [false, true, false, false];
@@ -882,6 +893,7 @@ mod tests {
         assert!(data.media_enabled && data.media_light && data.reminders.enabled[1]);
         assert_eq!(data.media_style, crate::media::Style::Wave);
         assert!(data.quota_numbers);
+        assert!(data.usb_enabled && data.usb_numbers);
         assert_eq!(data.quota_visible[1], [false, true]);
         assert_eq!(data.quota_visible[0], [true, true]);
         assert_eq!(data.metric_numbers, [false, true, false, false]);

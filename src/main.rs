@@ -20,6 +20,7 @@ mod pet;
 mod quota;
 mod reference;
 mod sticky;
+mod storage;
 mod sweep;
 mod toolbox;
 mod web;
@@ -37,6 +38,9 @@ const MOD: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if storage::helper() {
+        return Ok(());
+    }
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clipline-lid-helper"))
     {
@@ -139,6 +143,7 @@ struct App {
     stickies: sticky::Notes,
     sweep: sweep::Sweep,
     quotas: quota::Quotas,
+    storage: storage::Storage,
     tools: Tools,
     tab: Tab,
     query: String,
@@ -175,6 +180,7 @@ impl App {
             windows: Windows::default(),
             pins: reference::Pins::default(),
             quotas: quota::Quotas::default(),
+            storage: Default::default(),
             tools: Tools {
                 dialog: welcome.then_some(Dialog::Welcome),
                 ..Default::default()
@@ -551,6 +557,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.clock = ctx.input(|i| i.time);
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
+        let usb_page = matches!(self.tools.dialog, Some(Dialog::PetSettings(8)));
+        self.storage.sync(
+            ctx,
+            &self.store.data,
+            usb_page || (self.desk.picker && self.toolbox.storage_page),
+        );
+        self.desk.reserve_devices(self.storage.layout);
         self.toolbox.tick_pomodoro(
             ctx,
             self.store.data.immersive || matches!(self.tools.dialog, Some(Dialog::PetSettings(6))),

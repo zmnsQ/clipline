@@ -23,7 +23,12 @@ pub(super) fn apply(image: &mut RgbaImage, mark: &Mark, font: &[u8]) {
 
 pub(super) fn bounds(r: Rect) -> (u32, u32, u32, u32) {
     let (x, y) = (r.min.x.round() as u32, r.min.y.round() as u32);
-    (x, y, r.max.x.round() as u32 - x, r.max.y.round() as u32 - y)
+    (
+        x,
+        y,
+        (r.max.x.round() as u32).saturating_sub(x),
+        (r.max.y.round() as u32).saturating_sub(y),
+    )
 }
 
 pub(super) fn arrow_head(a: Pos2, b: Pos2, width: f32) -> [Pos2; 3] {
@@ -114,7 +119,8 @@ fn rgba(mark: &Mark, alpha: u8) -> Rgba<u8> {
 }
 
 fn mosaic(image: &mut RgbaImage, mark: &Mark) {
-    let (x, y, w, h) = bounds(mark.rect());
+    let size = vec2(image.width() as f32, image.height() as f32);
+    let (x, y, w, h) = bounds(mark.rect().intersect(Rect::from_min_size(Pos2::ZERO, size)));
     let step = mark.weight.round().max(3.) as u32;
     for top in (y..y + h).step_by(step as usize) {
         for left in (x..x + w).step_by(step as usize) {
@@ -139,31 +145,41 @@ fn mosaic(image: &mut RgbaImage, mark: &Mark) {
     }
 }
 
-// ab_glyph supports both OpenType and TrueType, including TTC font collections.
+// Use one source-space advance for hit testing, typing and final rasterization.
+fn line_height(font: &FontRef<'_>, weight: f32) -> f32 {
+    weight * font.height_unscaled() / font.units_per_em().unwrap_or(font.height_unscaled())
+}
+
+pub(super) fn advances(text: &str, weight: f32) -> impl Iterator<Item = f32> + '_ {
+    let font = FontRef::try_from_slice(crate::art::CJK).expect("bundled annotation font");
+    let size = line_height(&font, weight);
+    text.chars()
+        .map(move |ch| font.as_scaled(size).h_advance(font.glyph_id(ch)))
+}
+
+pub(super) fn text_size(text: &str, weight: f32) -> egui::Vec2 {
+    vec2(advances(text, weight).sum(), weight)
+}
+
+// The upper-left source anchor never moves to fit text. The image boundary
+// clips glyphs in exactly the same way as any other kind of annotation.
 fn text(image: &mut RgbaImage, mark: &Mark, bytes: &[u8]) {
     let Ok(font) = FontRef::try_from_slice(bytes) else {
         return;
     };
-    let (w, h) = (image.width() as f32, image.height() as f32);
-    // ab_glyph sizes are line heights, while the toolbar selects pixels per em.
-    let line_ratio = font.height_unscaled() / font.units_per_em().unwrap_or(font.height_unscaled());
-    let mut size = (mark.weight * line_ratio).min(h);
-    let width: f32 = {
-        let scaled = font.as_scaled(size);
-        mark.text
-            .chars()
-            .map(|c| scaled.h_advance(scaled.glyph_id(c)))
-            .sum()
-    };
-    if width > w {
-        size *= w / width;
-    }
+    let size = line_height(&font, mark.weight);
     let f = font.as_scaled(size);
-    let mut x = mark.points[0].x.min((w - width).max(0.));
-    let y = (mark.points[0].y - (size - mark.weight) * 0.5).clamp(0., h - size);
+    let mut x = mark.points[0].x.round();
+    let y = mark.points[0].y.round() - (size - mark.weight) * 0.5;
+    if y + size < 0. || y > image.height() as f32 {
+        return;
+    }
     let contrast = if mark.color.g() < 140 { 255 } else { 0 };
     let offset = (size * 0.035).round().max(1.) as i32;
     for c in mark.text.chars() {
+        if x > image.width() as f32 + size {
+            break;
+        }
         let mut glyph = f.scaled_glyph(c);
         glyph.position = point(x, y + f.ascent());
         x += f.h_advance(glyph.id);

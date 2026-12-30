@@ -15,6 +15,8 @@
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>在你确认安装 NTFS 写入组件后，通过终端启动 Homebrew 安装。</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>显示已连接的 USB 存储卷容量，并在你确认重挂后检查可写状态。</string>
   <key>NSScreenCaptureUsageDescription</key><string>截取选定的屏幕区域，用于标注和保存。</string>
 </dict>
 </plist>

@@ -7,7 +7,7 @@ use art::{area, centered};
 const ROW: f32 = 44.;
 const CELLS: f32 = 16.;
 const TOOLS: [(Option<Tool>, &str, &str); 8] = [
-    (None, "mouse-pointer-2", "移动选区 (V)"),
+    (None, "mouse-pointer-2", "选择标注或移动选区 (V)"),
     (Some(Rectangle), "square", "矩形 (R)"),
     (Some(Ellipse), "circle", "椭圆 (O)"),
     (Some(Arrow), "move-up-right", "箭头 (A)"),
@@ -137,12 +137,12 @@ impl Quick {
             "undo-2",
             "撤销",
             false,
-            self.cursor > 0 || self.draft.is_some(),
+            self.layers.cursor > 0 || self.layers.draft.is_some(),
         ) {
             self.undo();
         }
-        if button(9, "redo-2", "重做", false, self.cursor < self.marks.len()) {
-            self.cursor += 1;
+        if button(9, "redo-2", "重做", false, self.layers.redo()) {
+            self.layers.travel(true);
         }
         for (i, (name, tip, outcome)) in [
             ("square-pen", "进入完整标注", Finish::Edit),
@@ -181,12 +181,33 @@ impl Quick {
                 let res = area(ui, ("quick-width", i), r, "");
                 if res.clicked() {
                     self.width = i;
+                    let weight = widths(self.tool.unwrap_or(Pen), true)[i] / self.scale;
+                    self.layers.style(None, Some(weight));
                 }
                 let selected = i == self.width;
                 if selected || res.hovered() {
                     p.circle_filled(pt, 13., ICE);
                 }
                 p.circle_filled(pt, 2. + i as f32 * 2., if selected { BLUE } else { GRAY });
+            }
+            if self.layers.selected.is_some() {
+                let pt = bar.right_center() + vec2(-25., dir * ROW);
+                let delete = area(
+                    ui,
+                    "quick-delete",
+                    Rect::from_center_size(pt, Vec2::splat(30.)),
+                    "删除选中标注 (Delete)",
+                );
+                if delete.hovered() {
+                    p.rect_filled(delete.rect, 8, art::RED.gamma_multiply(0.08));
+                }
+                icon(&p, "trash-2", pt, 18., art::RED);
+                if delete.clicked() {
+                    self.layers.delete();
+                }
+            }
+            if self.tool == Some(Mosaic) {
+                p.multiply_opacity(0.32);
             }
             for (i, col) in COLORS.into_iter().enumerate() {
                 let pt = center(i as f32 + 4.35);
@@ -196,8 +217,9 @@ impl Quick {
                     Rect::from_center_size(pt, Vec2::splat(28.)),
                     "",
                 );
-                if res.clicked() {
+                if res.clicked() && self.tool != Some(Mosaic) {
                     self.color = col;
+                    self.layers.style(Some(col), None);
                 }
                 let hot = hover(ctx, res.id, res.hovered());
                 p.circle_filled(pt, 9. + hot, col);

@@ -1,6 +1,12 @@
 //! Screenshot and image editor. All drawing uses source-image coordinates.
+mod layers;
+mod lettering;
+mod objects;
 pub(crate) mod quick;
 mod raster;
+use layers::Layers;
+pub(crate) use objects::Gesture;
+use objects::View;
 mod transitions;
 
 use crate::{
@@ -45,8 +51,9 @@ pub enum Action {
     Download(RgbaImage),
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Tool {
+    Pointer,
     Pen,
     Rectangle,
     Ellipse,
@@ -104,6 +111,19 @@ const TOOLS: [(Tool, &str, &str, Key, &str); 7] = [
     ),
 ];
 
+fn widths(tool: Tool, quick: bool) -> [f32; 3] {
+    match (tool, quick) {
+        (Badge, _) => [20., 28., 38.],
+        (Text, true) => [16., 22., 32.],
+        (Mosaic, true) => [7., 12., 21.],
+        (Text, false) => [18., 26., 38.],
+        (Mosaic, false) => [9., 15., 24.],
+        (_, true) => [1.8, 3.5, 6.],
+        (_, false) => [2., 4., 7.],
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Mark {
     tool: Tool,
     color: Color,
@@ -113,6 +133,11 @@ struct Mark {
 }
 
 impl Mark {
+    fn nearest_width(&self, scale: f32, quick: bool) -> usize {
+        let w = widths(self.tool, quick);
+        let d = |i: usize| (w[i] - self.weight * scale).abs();
+        (0..3).min_by(|&a, &b| d(a).total_cmp(&d(b))).unwrap()
+    }
     fn end(&self) -> Pos2 {
         *self.points.last().unwrap()
     }
@@ -168,6 +193,7 @@ enum Request {
     Download,
     Undo,
     Redo,
+    Delete,
     Reset,
     Select(Tool),
     Apply,
@@ -179,14 +205,12 @@ pub struct Editor {
     image: RgbaImage,
     texture: Option<TextureHandle>,
     font: &'static [u8],
-    edits: Vec<Option<Mark>>, // None denotes a reversible "restore original".
-    cursor: usize,
+    layers: Layers,
+    applied: (usize, Option<usize>),
     tool: Tool,
     color: Color,
     width: usize,
-    draft: Option<Mark>,
-    drawing: bool,
-    focus_text: bool,
+
     zoom: Option<f32>,
     pan: Vec2,
     confirm: bool,
@@ -202,14 +226,12 @@ impl Editor {
             image,
             font,
             texture: None,
-            edits: vec![],
-            cursor: 0,
+            layers: Layers::default(),
+            applied: (0, None),
             tool: Pen,
             color: COLORS[0],
             width: 1,
-            draft: None,
-            drawing: false,
-            focus_text: false,
+
             zoom: None,
             pan: Vec2::ZERO,
             confirm: false,
@@ -234,16 +256,11 @@ impl Editor {
     }
 
     fn weight(&self, fit: f32) -> f32 {
-        let widths = match self.tool {
-            Text => [18., 26., 38.],
-            Mosaic => [9., 15., 24.],
-            _ => [2., 4., 7.],
-        };
-        (widths[self.width] / fit).max(1.)
+        (widths(self.tool, false)[self.width] / fit).max(1.)
     }
 
     fn dirty(&self) -> bool {
-        self.cursor > 0 && self.edits[self.cursor - 1].is_some()
+        self.layers.dirty()
     }
 
     fn changed(&mut self, before: Vec2) {
@@ -255,55 +272,43 @@ impl Editor {
         }
     }
 
-    fn push(&mut self, edit: Option<Mark>) {
-        let before = self.size();
-        if let Some(mark) = &edit {
-            if !mark.valid() {
-                return;
-            }
-            raster::apply(&mut self.image, mark, self.font);
-            if mark.tool == Crop {
-                self.tool = Pen;
-            }
-        } else {
-            self.image = self.original.clone();
+    fn sync_image(&mut self) {
+        let version = self.layers.version();
+        if self.applied == version {
+            return;
         }
-        self.edits.truncate(self.cursor);
-        self.edits.push(edit);
-        self.cursor += 1;
+        let before = self.size();
+        if let Some(m) = self.layers.appended_since(self.applied) {
+            raster::apply(&mut self.image, m, self.font);
+        } else {
+            self.image = self.layers.render(&self.original, self.font);
+        }
+        self.applied = version;
         self.changed(before);
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, edit: Option<Mark>) {
+        self.layers.draft = edit;
+        self.finish();
     }
 
     fn finish(&mut self) {
-        self.drawing = false;
-        if let Some(mark) = self.draft.take() {
-            self.push(Some(mark));
+        if self
+            .layers
+            .draft
+            .as_ref()
+            .is_some_and(|m| m.tool == Crop && m.valid())
+        {
+            self.tool = Pen;
         }
+        self.layers.commit();
+        self.sync_image();
     }
 
     fn travel(&mut self, forward: bool) {
-        self.drawing = false;
-        if self.draft.take().is_some() {
-            return;
-        }
-        let before = self.size();
-        if forward && self.cursor < self.edits.len() {
-            self.cursor += 1;
-        } else if !forward && self.cursor > 0 {
-            self.cursor -= 1;
-        } else {
-            return;
-        }
-        self.image = self.original.clone();
-        let history = &self.edits[..self.cursor];
-        let start = history
-            .iter()
-            .rposition(Option::is_none)
-            .map_or(0, |i| i + 1);
-        for edit in history[start..].iter().flatten() {
-            raster::apply(&mut self.image, edit, self.font);
-        }
-        self.changed(before);
+        self.layers.travel(forward);
+        self.sync_image();
     }
 
     fn dispatch(&mut self, request: Request, fit: f32) -> Option<Action> {
@@ -319,12 +324,9 @@ impl Editor {
                     _ => Action::Download(image),
                 });
             }
-            R::Escape if self.draft.is_some() => {
-                self.drawing = false;
-                self.draft = None;
-            }
+            R::Escape if self.layers.escape() => {}
             R::Close | R::Escape => {
-                if self.dirty() || self.draft.as_ref().is_some_and(Mark::valid) {
+                if self.dirty() || self.layers.draft.as_ref().is_some_and(Mark::valid) {
                     self.confirm = true;
                 } else {
                     return Some(Action::Close);
@@ -332,17 +334,13 @@ impl Editor {
             }
             R::Undo => self.travel(false),
             R::Redo => self.travel(true),
-            R::Reset => {
-                self.draft = None;
-                self.drawing = false;
-                self.push(None);
-            }
+            R::Reset => self.layers.reset(),
+            R::Delete => self.layers.delete(),
             R::Select(tool) => {
                 if self.tool == Text {
                     self.finish();
                 }
-                self.draft = None;
-                self.drawing = false;
+                self.layers.escape();
                 self.tool = tool;
             }
             R::Apply => self.finish(),
@@ -355,6 +353,7 @@ impl Editor {
                 self.zoom = Some(next);
             }
         }
+        self.sync_image();
         None
     }
 
@@ -372,8 +371,11 @@ impl Editor {
             if key(Key::Enter) {
                 return if cmd { R::Save } else { R::Apply };
             }
-            if self.tool == Text && self.draft.is_some() {
+            if self.tool == Text && self.layers.draft.is_some() {
                 return R::None;
+            }
+            if key(Key::Delete) || key(Key::Backspace) {
+                return R::Delete;
             }
             if cmd && (key(Key::Y) || (key(Key::Z) && i.modifiers.shift)) {
                 return R::Redo;
@@ -394,6 +396,12 @@ impl Editor {
                 return R::Zoom(-1);
             }
             if !cmd && !i.modifiers.alt {
+                if key(Key::N) {
+                    return R::Select(Badge);
+                }
+                if key(Key::V) {
+                    return R::Select(Pointer);
+                }
                 for (tool, _, _, shortcut, _) in TOOLS {
                     if key(shortcut) {
                         return R::Select(tool);
@@ -473,10 +481,16 @@ impl Editor {
         } else {
             self.keyboard(ctx)
         };
-        let index = TOOLS.iter().position(|tool| tool.0 == self.tool).unwrap();
-        let frame =
-            self.transitions
-                .frame(ctx, self.zoom.unwrap_or(fit), index as f32, self.drawing);
+        let index = TOOLS
+            .iter()
+            .position(|tool| tool.0 == self.tool)
+            .unwrap_or(0);
+        let frame = self.transitions.frame(
+            ctx,
+            self.zoom.unwrap_or(fit),
+            index as f32,
+            self.layers.drawing(),
+        );
         if frame.entrance >= 1. || ctx.input(|i| i.pointer.any_down()) {
             self.opening = None;
         }
@@ -578,13 +592,15 @@ impl Editor {
         let tool_at = |i: f32| pos2(x(28. + i * 42.), y);
         let tool_size = (42. * spacing - 1.).min(36.);
         let active = Rect::from_center_size(tool_at(frame.tool_index), Vec2::splat(tool_size + 1.));
-        p.rect_filled(active, 10., ICE);
-        p.rect_stroke(
-            active,
-            10.,
-            Stroke::new(1_f32, Color::from_rgb(218, 232, 255)),
-            StrokeKind::Inside,
-        );
+        if !matches!(self.tool, Badge | Pointer) {
+            p.rect_filled(active, 10., ICE);
+            p.rect_stroke(
+                active,
+                10.,
+                Stroke::new(1_f32, Color::from_rgb(218, 232, 255)),
+                StrokeKind::Inside,
+            );
+        }
         for (index, (tool, name, tip, _, _)) in TOOLS.iter().enumerate() {
             let hit = Rect::from_center_size(tool_at(index as f32), Vec2::splat(tool_size));
             if icon_button(ui, hit, name, tip, self.tool == *tool, true) {
@@ -599,8 +615,9 @@ impl Editor {
         );
         if self.tool == Crop {
             let y = y + 5. * (1. - crop);
-            let ready = !self.drawing && self.draft.as_ref().is_some_and(Mark::valid);
-            let dimensions = self.draft.as_ref().map_or_else(
+            let ready =
+                !self.layers.drawing() && self.layers.draft.as_ref().is_some_and(Mark::valid);
+            let dimensions = self.layers.draft.as_ref().map_or_else(
                 || "框选裁剪区域".into(),
                 |m| {
                     let (_, _, w, h) = raster::bounds(m.rect());
@@ -636,6 +653,7 @@ impl Editor {
                 let response = ui.interact(hit, egui::Id::new(("editor-color", i)), Sense::click());
                 if enabled && response.clicked() {
                     self.color = color;
+                    self.layers.style(Some(color), None);
                 }
                 let (over, press) = feedback(&response, enabled);
                 let selected = hover(
@@ -668,6 +686,7 @@ impl Editor {
                     .on_hover_text(["细", "中", "粗"][i]);
                 if response.clicked() {
                     self.width = i;
+                    self.layers.style(None, Some(self.weight(fit)));
                 }
                 let (over, press) = feedback(&response, true);
                 let selected = hover(ui.ctx(), response.id.with("chosen"), self.width == i);
@@ -681,17 +700,39 @@ impl Editor {
             }
         }
 
-        let undo = self.cursor > 0 || self.draft.is_some();
-        let redo = self.cursor < self.edits.len();
+        let undo = self.layers.cursor > 0 || self.layers.draft.is_some();
+        let redo = self.layers.redo();
         for (x, name, tip, request, enabled) in [
             (l + 34., "undo-2", "撤销", R::Undo, undo),
             (l + 72., "redo-2", "重做", R::Redo, redo),
             (l + 116., "rotate-ccw", "还原原图", R::Reset, self.dirty()),
+            (
+                l + 158.,
+                "mouse-pointer-2",
+                "选取或移动标注 (V)",
+                R::Select(Pointer),
+                true,
+            ),
+            (l + 196., "number", "连续编号 (N)", R::Select(Badge), true),
+            (
+                l + 234.,
+                "trash-2",
+                "删除选中标注 (Delete)",
+                R::Delete,
+                self.layers.selected.is_some(),
+            ),
             (r - 153., "minus", "缩小 (-)", R::Zoom(-1), true),
             (r - 78., "plus", "放大 (+)", R::Zoom(1), true),
             (r - 34., "maximize", "适应窗口 (0)", R::Zoom(0), true),
         ] {
-            if icon_button(ui, button(pos2(x, bottom)), name, tip, false, enabled) {
+            if icon_button(
+                ui,
+                button(pos2(x, bottom)),
+                name,
+                tip,
+                request == Request::Select(self.tool),
+                enabled,
+            ) {
                 *req = request;
             }
         }
@@ -702,15 +743,25 @@ impl Editor {
         };
         let zoom = format!("{:.0}%", shown_zoom * 100.);
         text(&p, pos2(r - 116., bottom), &zoom, 12., GRAY);
-        if rect.width() >= 672. {
-            let (_, _, _, key, hint) = *TOOLS.iter().find(|t| t.0 == self.tool).unwrap();
-            let (shortcut, hint) = if self.zoom.is_some_and(|s| s > fit) {
+        if rect.width() >= 795. {
+            let (shortcut, hint) = if self.layers.selected.is_some() {
+                ("拖动", "移动标注 · 双击可修改文字")
+            } else if self.tool == Pointer {
+                ("V", "点击选择标注 · 拖动控点缩放")
+            } else if self.tool == Badge {
+                ("N", "点击添加编号 · 拖动可移动")
+            } else if self.zoom.is_some_and(|s| s > fit) {
                 ("空格", "按住并拖动图片")
             } else {
+                let (_, _, _, key, hint) = *TOOLS.iter().find(|t| t.0 == self.tool).unwrap();
                 (key.name(), hint)
             };
             let hint = p.layout_no_wrap(hint.to_owned(), FontId::proportional(12.), GRAY);
-            let w = if shortcut == "空格" { 38. } else { 22. };
+            let w = if shortcut.chars().count() > 1 {
+                38.
+            } else {
+                22.
+            };
             let badge = Rect::from_center_size(
                 pos2(center - hint.size().x / 2. - 4., bottom),
                 vec2(w, 21.),
@@ -750,6 +801,62 @@ impl Editor {
         shadow(&painter, rect, 2, [0, 5], 22, (44. * frame.entrance) as u8);
         painter.rect_stroke(rect, 1., Stroke::new(1_f32, EDGE), StrokeKind::Outside);
         painter.rect_filled(rect, 0., Color::WHITE);
+        let response = ui.interact(
+            clip,
+            egui::Id::new("editor-canvas"),
+            Sense::click_and_drag(),
+        );
+        let (hand, movement, wheel) = ctx.input(|i| {
+            (
+                i.key_down(Key::Space) || i.pointer.middle_down(),
+                i.pointer.delta(),
+                i.smooth_scroll_delta,
+            )
+        });
+        let projection = View { rect, clip, size };
+        if !self.confirm {
+            let editing = self.tool == Text && self.layers.draft.is_some();
+            if response.hovered() {
+                ctx.set_cursor_icon(if hand && !editing {
+                    egui::CursorIcon::Grab
+                } else if self.tool == Text {
+                    egui::CursorIcon::Text
+                } else {
+                    egui::CursorIcon::Crosshair
+                });
+                if wheel != Vec2::ZERO {
+                    self.pan = (self.pan + wheel / scale).clamp(-max_pan, max_pan);
+                    ctx.request_repaint();
+                }
+            }
+            if hand && !editing && !self.layers.drawing() && response.dragged() {
+                self.pan = (self.pan + movement / scale).clamp(-max_pan, max_pan);
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                ctx.request_repaint();
+            } else {
+                let gesture = ctx.input(Gesture::read);
+                let allowed = gesture
+                    .press
+                    .map_or_else(|| response.hovered(), |p| clip.contains(p))
+                    && (!hand || editing);
+                let tool = (self.tool != Pointer).then_some(self.tool);
+                let weight = self.weight(fit);
+                if self.layers.input(
+                    &ctx,
+                    projection,
+                    gesture,
+                    allowed,
+                    tool,
+                    (self.color, weight),
+                ) && let Some(m) = self.layers.current()
+                {
+                    self.tool = m.tool;
+                    self.color = m.color;
+                    self.width = m.nearest_width(fit, false);
+                }
+            }
+        }
+        self.sync_image();
         let texture = self.texture.get_or_insert_with(|| {
             let max = ctx.input(|i| i.max_texture_side as u32);
             let small;
@@ -782,129 +889,14 @@ impl Editor {
             },
         );
 
-        let response = ui.interact(
-            clip,
-            egui::Id::new("editor-canvas"),
-            Sense::click_and_drag(),
-        );
-        let (pressed, down, pointer, shift, hand, movement, wheel) = ctx.input(|i| {
-            (
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-                i.pointer.latest_pos(),
-                i.modifiers.shift,
-                i.key_down(Key::Space) || i.pointer.middle_down(),
-                i.pointer.delta(),
-                i.smooth_scroll_delta,
-            )
-        });
-        if self.confirm {
-            return;
-        }
-        let editing = self.tool == Text && self.draft.is_some();
-        if response.hovered() {
-            ctx.set_cursor_icon(if hand && !editing {
-                egui::CursorIcon::Grab
-            } else if self.tool == Text {
-                egui::CursorIcon::Text
-            } else {
-                egui::CursorIcon::Crosshair
-            });
-            if wheel != Vec2::ZERO {
-                self.pan = (self.pan + wheel / scale).clamp(-max_pan, max_pan);
-                ctx.request_repaint();
-            }
-        }
-        if hand && !editing && !self.drawing && response.dragged() {
-            self.pan = (self.pan + movement / scale).clamp(-max_pan, max_pan);
-            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            ctx.request_repaint();
-            return;
-        }
-        let at = |p: Pos2| ((p - rect.min) / scale).clamp(Vec2::ZERO, size).to_pos2();
-        if pressed && response.hovered() && (!hand || editing) {
-            if editing {
-                self.finish();
-                ctx.request_repaint();
-                return;
-            }
-            if let Some(p) = pointer {
-                self.draft = Some(Mark {
-                    tool: self.tool,
-                    color: self.color,
-                    weight: self.weight(fit),
-                    points: vec![at(p)],
-                    text: String::new(),
-                });
-                self.focus_text = self.tool == Text;
-                self.drawing = !self.focus_text;
-            }
-        }
-        let weight = self.weight(fit);
-        if let Some(mark) = self.draft.as_mut() {
-            if self.drawing
-                && let Some(p) = pointer
-            {
-                mark.drag(at(p), shift, size)
-            }
-            if mark.tool == Text {
-                mark.weight = weight;
-                mark.color = self.color;
-                let font = (weight * scale).clamp(13., 96.);
-                let h = (font * 1.5).min(clip.height());
-                let w = (font * 1.05 * (mark.text.chars().count() + 2) as f32)
-                    .max(120.)
-                    .min(clip.width());
-                let field = Rect::from_min_size(
-                    (rect.min + mark.points[0].to_vec2() * scale)
-                        .clamp(clip.min, (clip.max - vec2(w, h)).max(clip.min)),
-                    vec2(w, h),
-                );
-                let bg = if mark.color == Color::WHITE {
-                    INK
-                } else {
-                    Color::WHITE
-                };
-                painter.rect_filled(field, 3., bg.gamma_multiply(0.82));
-                painter.rect_stroke(field, 3., Stroke::new(1_f32, BLUE), StrokeKind::Outside);
-                let input = egui::TextEdit::singleline(&mut mark.text)
-                    .char_limit(500)
-                    .id_salt("editor-text")
-                    .hint_text("输入文字")
-                    .text_color(mark.color)
-                    .font(FontId::proportional(font))
-                    .frame(false)
-                    .desired_width(w);
-                let response = ui.put(field, input);
-                if self.focus_text
-                    || (!response.has_focus() && !ctx.input(|i| i.key_pressed(Key::Enter)))
-                {
-                    response.request_focus();
-                    self.focus_text = false;
-                    ctx.request_repaint();
-                }
-            } else {
-                preview(
-                    &painter.with_clip_rect(clip),
-                    &self.image,
-                    mark,
-                    rect,
-                    scale,
-                );
-                if self.drawing && !down {
-                    self.drawing = false;
-                    if mark.tool != Crop || !mark.valid() {
-                        self.finish();
-                    }
-                    ctx.request_repaint();
-                }
-            }
-        }
+        self.layers.paint(ui, &self.image, projection, false);
     }
 }
 
-fn preview(p: &Painter, image: &RgbaImage, mark: &Mark, rect: Rect, scale: f32) {
-    let project = |at: Pos2| rect.min + at.to_vec2() * scale;
+fn preview(p: &Painter, image: &RgbaImage, mark: &Mark, view: View) {
+    let scale = view.scale();
+    let rect = view.rect;
+    let project = |at: Pos2| view.point(at);
     let a = project(mark.points[0]);
     let b = project(mark.end());
     let r = Rect::from_two_pos(a, b);
@@ -955,7 +947,10 @@ fn preview(p: &Painter, image: &RgbaImage, mark: &Mark, rect: Rect, scale: f32) 
             );
         }
         Mosaic => {
-            let (x, y, w, h) = raster::bounds(mark.rect());
+            let (x, y, w, h) = raster::bounds(
+                mark.rect()
+                    .intersect(Rect::from_min_size(Pos2::ZERO, view.size)),
+            );
             let step = mark.weight.max(3.).round() as u32;
             for top in (y..y + h).step_by(step as usize) {
                 for left in (x..x + w).step_by(step as usize) {
@@ -987,7 +982,7 @@ fn preview(p: &Painter, image: &RgbaImage, mark: &Mark, rect: Rect, scale: f32) 
                 raster::contrast(mark),
             );
         }
-        Text => {}
+        Text | Pointer => {}
     }
 }
 
@@ -1029,13 +1024,18 @@ fn icon_button(
     p.rect_filled(button, 9., tint);
     let idle = mix(Color::from_gray(190), INK, visible);
     let color = mix(idle, BLUE, chosen.max(over * 0.82));
-    icon(
-        p,
-        name,
-        at + offset,
-        18. + 1.4 * over + chosen - 2.8 * press,
-        color,
-    );
+    if name == "number" {
+        p.circle_stroke(at + offset, 8. + over, Stroke::new(1.5_f32, color));
+        text(p, at + offset, "1", 12., color);
+    } else {
+        icon(
+            p,
+            name,
+            at + offset,
+            18. + 1.4 * over + chosen - 2.8 * press,
+            color,
+        );
+    }
     let clicked = enabled && resp.clicked();
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -2,6 +2,7 @@
 //! https://antigravity.google/docs/cli/commands/usage/
 use super::{Limits, Reading, cli, parse_time, run_cli};
 use serde::Deserialize;
+use serde_json::Value;
 
 pub(super) const INSTALL_URL: &str = "https://antigravity.google/docs/getting-started/";
 const UPGRADE: &str = "请升级 agy 至 1.5.22 以上";
@@ -55,6 +56,8 @@ struct Usage {
     status: String,
     num_turns: u32,
     command: Command,
+    #[serde(flatten)]
+    identity: Value,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +69,8 @@ struct Command {
 #[derive(Deserialize)]
 struct Data {
     groups: Vec<Group>,
+    #[serde(flatten)]
+    identity: Value,
 }
 
 #[derive(Deserialize)]
@@ -132,13 +137,29 @@ fn parse(raw: &[u8], now: u64) -> Result<Limits, &'static str> {
             }
         }
     }
-    Limits::pair(five_hours, weekly).ok_or(NO_WINDOWS)
+    let mut limits = Limits::pair(five_hours, weekly).ok_or(NO_WINDOWS)?;
+    // Only the command and account metadata are eligible, never a bucket's
+    // name or its reset_time. Older CLI versions omit these fields entirely.
+    let data = &result.command.data.identity;
+    let root = &result.identity;
+    let nodes = [data, &data["account"], root, &root["account"]];
+    limits.plan = nodes
+        .into_iter()
+        .find_map(super::account::subscription_plan);
+    limits.expires = nodes
+        .into_iter()
+        .find_map(super::account::subscription_expiry);
+    limits.account_hint = super::account::antigravity(
+        limits.plan,
+        nodes.into_iter().find_map(|v| v["email"].as_str()),
+    );
+    Ok(limits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn report(buckets: Value) -> Value {
         json!({
@@ -203,6 +224,8 @@ mod tests {
         assert_eq!(r.outer.remaining, 12.5);
         assert_eq!(r.inner.unwrap().remaining, 3.);
         assert_eq!(r.outer.reset, Some(1_893_456_000));
+        assert_eq!(r.expires, None);
+        assert_eq!(r.plan, None);
         assert_eq!(r.outer.updated, Some(71));
         assert_eq!(r.outer.label, "5 小时");
     }
@@ -221,6 +244,23 @@ mod tests {
         assert!(reading(report(json!([{"id":"3p-5h"}]))).is_none());
         assert!(reading(report(json!([{"id":"gemini-5h","remaining_amount":42}]))).is_none());
         assert!(reading(report(json!([{"id":"gemini-5h"}]))).is_none());
+    }
+
+    #[test]
+    fn usage_metadata_is_optional_and_masked_before_returning_to_ui() {
+        let mut v = report(json!([{"id":"gemini:weekly","remaining_fraction":1.0}]));
+        v["command"]["data"]["account"] =
+            json!({"plan":"Google AI Ultra","email":"example@example.invalid"});
+        v["command"]["data"]["account"]["subscription_expires_at"] = json!("2030-01-01T00:00:00Z");
+        let pair = reading(v.clone()).unwrap().current(72).unwrap();
+        assert_eq!(pair.plan, Some("Google AI Ultra"));
+        assert_eq!(pair.expires, Some(1_893_456_000));
+        assert_eq!(
+            pair.account_hint.as_deref(),
+            Some("Google AI Ultra · e…@e…")
+        );
+        v["command"]["data"]["account"] = json!({"plan":42,"email":[]});
+        assert!(reading(v).unwrap().account_hint.is_none());
     }
 
     #[test]

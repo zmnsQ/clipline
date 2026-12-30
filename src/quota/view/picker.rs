@@ -5,8 +5,18 @@ use crate::{
     motion::{hover, mix},
 };
 
+mod frequency;
+
+impl Quotas {
+    pub(crate) const SCHEDULE_HEIGHT: f32 = 398.;
+    pub(crate) fn scheduling(ui: &Ui) -> bool {
+        let key = ui.id().with("quota-scheduling");
+        ui.ctx().data(|d| d.get_temp::<bool>(key).unwrap_or(false))
+    }
+}
+
 impl App {
-    fn quota_switches(&mut self, ui: &Ui, p: &Painter, r: Rect) {
+    fn quota_switches(&mut self, ui: &Ui, p: &Painter, r: Rect, panel: Rect, interactive: bool) {
         let ctx = ui.ctx();
         let choices = [
             (
@@ -31,12 +41,16 @@ impl App {
                 ui,
                 ("quota-switch", i),
                 Rect::from_center_size(c, vec2(r.width() / 3. - 7., 34.)),
-                hint,
+                "",
             );
-            let hot = hover(ctx, row.id.with("hot"), row.hovered());
+            let over = interactive && row.hovered();
+            let hot = hover(ctx, row.id.with("hot"), over);
+            if over {
+                frequency::hint(p, panel, row.rect, hint);
+            }
             label(p, c - vec2(54., 0.), name, 13., SUB);
             setting_switch(p, &row, c + vec2(32., 0.), on, hot);
-            if row.clicked() {
+            if interactive && row.clicked() {
                 match i {
                     0 => {
                         self.change(|s| s.quota_numbers = !on);
@@ -59,48 +73,12 @@ impl App {
         }
     }
 
-    fn quota_frequency(&mut self, ui: &Ui, p: &Painter, r: Rect, wide: bool) {
-        let width = if wide { 74. } else { 59. };
-        let step = if wide { 72. } else { 45. };
-        for (i, provider) in ALL.into_iter().enumerate() {
-            let mid = r.left_top() + vec2(0., if wide { 90. } else { 74. } + step * i as f32);
-            provider.glyph(p, mid + vec2(30., 0.), 1.2);
-            label(p, mid + vec2(51., 0.), provider.name(), 14., INK);
-            let rail = center(
-                r.right() - 17. - width * 2.,
-                mid.y,
-                width * 4.,
-                if wide { 40. } else { 33. },
-            );
-            p.rect_filled(rail, 11, rgb(0xeff3f8));
-            for (j, interval) in INTERVALS.into_iter().enumerate() {
-                let at = rail.left_center() + vec2((j as f32 + 0.5) * width, 0.);
-                let rect = Rect::from_center_size(at, vec2(width - 4., rail.height() - 5.));
-                let row = area(ui, ("quota-minutes", i, j), rect, "");
-                let on = minutes(self.store.data.quota_minutes[i]) == interval;
-                if on {
-                    shadow(p, rect, 9);
-                    p.rect_filled(rect, 9, WHITE);
-                }
-                centered(
-                    p,
-                    at,
-                    &format!("{interval} 分钟"),
-                    13.,
-                    if on || row.hovered() { BLUE } else { SUB },
-                );
-                if row.clicked() && !on && self.change(|s| s.quota_minutes[i] = interval) {
-                    ui.ctx().request_repaint_of(ViewportId::ROOT);
-                }
-            }
-        }
-    }
-
     pub(crate) fn quota_picker(&mut self, ui: &Ui, p: &Painter, r: Rect) {
-        let wide = r.height() > 350.;
+        let wide = r.width() > 490.;
         let ctx = ui.ctx();
         let settings_id = ui.id().with("quota-scheduling");
-        let editing = ctx.data(|d| d.get_temp::<bool>(settings_id).unwrap_or(false));
+        let editing = Quotas::scheduling(ui);
+        let menu = frequency::opened(ctx, wide).filter(|_| editing);
         let header = r.left_top() + vec2(if wide { 16. } else { 49. }, 27.);
         p.text(
             header,
@@ -129,7 +107,7 @@ impl App {
         p.rect_filled(
             toggle.rect,
             10,
-            if toggle.hovered() {
+            if menu.is_none() && toggle.hovered() {
                 rgb(0xddeaff)
             } else {
                 FAINT
@@ -149,7 +127,7 @@ impl App {
             13.,
             BLUE,
         );
-        if toggle.clicked() {
+        if menu.is_none() && toggle.clicked() {
             ctx.data_mut(|d| d.insert_temp(settings_id, !editing));
             ctx.request_repaint();
         }
@@ -163,10 +141,9 @@ impl App {
                 options.top() - 3.,
                 Stroke::new(1_f32, EDGE),
             );
-            self.quota_switches(ui, p, options);
         }
         if editing {
-            self.quota_frequency(ui, p, r, wide);
+            self.quota_frequency(ui, p, r, menu, options);
             return;
         }
         let refresh = area(
@@ -383,6 +360,9 @@ impl App {
                 }
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
+        }
+        if wide {
+            self.quota_switches(ui, p, options, r, true);
         }
     }
 }

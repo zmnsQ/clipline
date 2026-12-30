@@ -234,6 +234,7 @@ impl App {
         }
     }
     pub(super) fn system_picker(&mut self, ui: &Ui, p: &Painter, r: Rect, editable: bool) -> bool {
+        // The compact pet menu has no sidebar, so it owns the media shortcut.
         let on = self.store.data.media_enabled;
         let style = self.store.data.media_style;
         let (toggle, open) = crate::media::Playback::header(ui, p, r, on, style);
@@ -244,6 +245,11 @@ impl App {
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
         label(p, r.left_top() + vec2(49., 29.), "系统状态", 17., INK);
+        self.metric_controls(ui, p, r, editable);
+        open && editable
+    }
+
+    pub(super) fn metric_controls(&mut self, ui: &Ui, p: &Painter, r: Rect, editable: bool) {
         let sample = self.desk.usage;
         for (i, (title, desc, value)) in [
             ("CPU 占用", "处理器总使用率", percent(sample.cpu)),
@@ -373,7 +379,6 @@ impl App {
             bold(13.),
             BLUE,
         );
-        open && editable
     }
 }
 

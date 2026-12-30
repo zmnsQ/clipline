@@ -96,6 +96,12 @@ impl App {
             ctx.request_repaint();
         }
         if !self.desk.editing && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.desk.picker
+                && ((self.quotas.panel && self.quotas.dismiss_frequency(ctx))
+                    || (self.toolbox.storage_page && self.storage.cancel()))
+            {
+                return;
+            }
             if self.desk.tug.held()
                 || self.desk.grab.take().is_some()
                 || std::mem::take(&mut self.desk.aim)

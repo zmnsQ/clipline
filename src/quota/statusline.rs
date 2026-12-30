@@ -94,6 +94,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let payload = br#"{"rate_limits":{"five_hour":{"used_percentage":100,"resets_at":110},"seven_day":{"used_percentage":1,"resets_at":200}}}"#;
         let pair = save(tmp.path(), payload.as_slice(), 100).unwrap();
+        // Claude's statusLine windows describe usage only, not a membership.
+        assert_eq!(pair.plan, None);
+        assert_eq!(pair.expires, None);
         assert_eq!(pair.outer.remaining, 0.);
         assert_eq!(pair.inner.unwrap().remaining, 99.);
         let week = read(tmp.path(), 111).unwrap();

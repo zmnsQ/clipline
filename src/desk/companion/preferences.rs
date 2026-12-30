@@ -178,9 +178,8 @@ impl App {
             }
             1 => self.perch_picker(ui, p, panel, true),
             3 => {
-                if self.system_picker(ui, p, panel, true) {
-                    *page = 4;
-                }
+                label(p, panel.min + vec2(49., 29.), "监测项目", 17., INK);
+                self.metric_controls(ui, p, panel, true);
             }
             4 => self.media_picker(ui, p, panel, true),
             5 => self.wellness_settings(ui, p, panel),

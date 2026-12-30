@@ -93,17 +93,34 @@ fn included(config: &Value, now: u64) -> Option<Limits> {
     if !(0.0..=100.0).contains(&used) {
         return None;
     }
-    Some(Limits::single(Reading {
+    let mut limits = Limits::single(Reading {
         remaining: (100. - used) as f32,
         reset,
         updated: Some(now),
         label: label.into(),
-    }))
+    });
+    limits.plan = super::account::subscription_plan(config);
+    limits.expires = super::account::subscription_expiry(config);
+    Some(limits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_metadata_is_distinct_from_billing_period() {
+        let mut config =
+            json!({"creditUsagePercent":15, "billingPeriodEnd":"2030-01-01T00:00:00Z"});
+        let plain = included(&config, 100).unwrap();
+        assert_eq!(plain.expires, None);
+        assert_eq!(plain.plan, None);
+        config["subscription"] = json!({"plan":"SuperGrok", "expiresAt":"2031-01-01T00:00:00Z"});
+        let data = included(&config, 100).unwrap();
+        assert_eq!(data.plan, Some("SuperGrok"));
+        assert_eq!(data.expires, Some(1_924_992_000));
+        assert_ne!(data.expires, data.outer.reset);
+    }
 
     #[test]
     fn only_initializes_and_reads_the_acp_billing_extension() {

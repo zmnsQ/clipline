@@ -415,3 +415,19 @@ pub fn scaled_layer(ui: &mut Ui, name: &'static str, scale: f32) -> Ui {
     child.set_clip_rect(transform.inverse() * ui.clip_rect());
     child
 }
+
+pub fn ring(p: &Painter, c: Pos2, radius: f32, stroke: Stroke, fraction: f32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    p.circle_stroke(c, radius, Stroke::new(stroke.width, EDGE));
+    if fraction >= 1. {
+        p.circle_stroke(c, radius, stroke);
+    } else if fraction > 0. {
+        let steps = (fraction * 56.).ceil() as usize;
+        let point =
+            |i| c + Vec2::angled(TAU * fraction * i as f32 / steps as f32 - FRAC_PI_2) * radius;
+        p.add(Shape::line((0..=steps).map(point).collect(), stroke));
+        for end in [point(0), point(steps)] {
+            p.circle_filled(end, stroke.width * 0.5, stroke.color);
+        }
+    }
+}

@@ -26,6 +26,7 @@ pub(crate) mod tug;
 pub(super) const HEIGHT: f32 = 306.;
 // Time from release at the animal, through the airborne arc, to the peg.
 const THROW: f32 = 0.46;
+const PICKER_SPACE: f32 = crate::quota::Quotas::SCHEDULE_HEIGHT + 26.;
 const LAND: f32 = 1.16;
 const SETTLED: f32 = LAND + 0.85;
 pub(super) const GUTTER: f32 = 202.;
@@ -77,13 +78,14 @@ pub(super) struct Desk {
     summon: summon::Summon,
     #[cfg(any(target_os = "macos", test))]
     revealing_desktop: bool,
-    picker: bool,
+    pub(super) picker: bool,
     perch_options: bool,
     system_options: bool,
     media_options: bool,
     pub(super) playback: crate::media::Playback,
     pub(super) wellness: crate::wellness::Wellness,
     media_space: bool,
+    devices: crate::storage::Layout,
     system_arc: bool,
     number_rows: bool,
     // The desktop and library can both have their system panel open.
@@ -116,6 +118,12 @@ fn set_level(ctx: &Context, level: WindowLevel) {
 }
 
 impl Desk {
+    pub(super) fn reserve_devices(&mut self, layout: crate::storage::Layout) {
+        if self.devices != layout {
+            self.devices = layout;
+            self.check_at = 0.;
+        }
+    }
     fn metric_opacity(&self, data: &Library) -> u8 {
         self.metric_preview
             .map_or(data.metric_opacity, |(_, value)| value)
@@ -157,7 +165,7 @@ impl Desk {
         };
         let top = companion::headroom(self.system_arc);
         let bottom = self.bottom_margin();
-        let margin = side.min(size.x / 2.);
+        let margin = side.max(self.devices.edge).min(size.x / 2.);
         pos2(
             p.x.clamp(margin, size.x - margin),
             p.y.clamp(top.min(size.y - bottom), size.y - bottom),
@@ -165,7 +173,7 @@ impl Desk {
     }
     fn bottom_margin(&self) -> f32 {
         let base = if self.number_rows { 172. } else { 126. };
-        base + if self.media_space { 52. } else { 0. }
+        base + self.devices.extra + if self.media_space { 52. } else { 0. }
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
@@ -175,7 +183,7 @@ impl Desk {
             } else {
                 let home = self.allow_room(work.size(), home_position(work.size(), pet));
                 (self.life.travel_bottom(home) + self.bottom_margin().max(142.))
-                    .max(if self.picker { 316. } else { 0. })
+                    .max(if self.picker { PICKER_SPACE } else { 0. })
                     .ceil()
                     .max(if self.visits.falling() {
                         perch::floor(work.height(), home.y) + 148.
@@ -225,7 +233,9 @@ impl Desk {
                 .any(|(on, rows)| *on && rows.contains(&true));
         // Reserve one row when the user opts into both indicators. The pet
         // stays anchored while tracks change or playback is paused.
-        let media_space = active && data.media_enabled && data.pet_quotas.contains(&true);
+        let media_space = active
+            && data.media_enabled
+            && (data.pet_quotas.contains(&true) || self.devices.count > 0);
         if self.number_rows != numbers || self.media_space != media_space {
             self.number_rows = numbers;
             self.media_space = media_space;
@@ -273,7 +283,7 @@ impl Desk {
             self.check_at = 0.;
             self.unmount_pet();
         }
-        if active && self.picker && self.pet_height < 316. {
+        if active && self.picker && self.pet_height < PICKER_SPACE {
             self.check_at = 0.;
         }
         if active && self.line.scale() != data.rope_scale() {

@@ -1,5 +1,6 @@
 mod crop;
 use super::native;
+use crate::editor::Gesture;
 use crate::editor::quick::{Finish, Quick};
 
 type Outcome = Option<Result<(Finish, RgbaImage), ()>>;
@@ -94,6 +95,10 @@ impl Selection {
         })
     }
 
+    pub fn into_editor(self, image: RgbaImage) -> crate::editor::Editor {
+        self.quick.into_editor(image)
+    }
+
     /// None while selecting. A completed interaction returns the original-size
     /// crop, or Err(()) if cancelled. Never crop the potentially scaled preview.
     pub fn update(&mut self, ctx: &Context) -> Outcome {
@@ -162,14 +167,21 @@ impl Selection {
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
-        let pointer = ctx.input(|i| i.pointer.clone());
+        let mut gesture = ctx.input(Gesture::read);
         let screen = rect.intersect(image_rect);
         if screen.width() < 2. || screen.height() < 2. {
             return None;
         }
-        self.crop.interact(ctx, screen, &self.quick, &pointer);
+        let over_mark = self
+            .crop
+            .area
+            .zip(gesture.target())
+            .is_some_and(|(area, at)| self.quick.claims(image_rect, area, &self.pixels, at));
+        if self.crop.adjusting() || !over_mark {
+            self.crop.interact(ctx, screen, &self.quick, &mut gesture);
+        }
         let Some(area) = self.crop.area else {
-            if let Some(pt) = pointer.hover_pos() {
+            if let Some(pt) = gesture.position {
                 crop::lens(&paint, rect, image_rect, pt, &self.pixels);
             }
             label(
@@ -182,12 +194,13 @@ impl Selection {
         let (x, y, w, h) = pixel_bounds(area, image_rect, self.pixels.dimensions());
         self.crop.paint(&paint, rect, area, w, h);
         if self.crop.adjusting() {
-            if let Some(pt) = pointer.interact_pos() {
+            if let Some(pt) = gesture.position {
                 crop::lens(&paint, rect, image_rect, pt, &self.pixels);
             }
             return None;
         }
-        let keyboard = if capture {
+        let accept_text = enter && self.quick.editing_text();
+        let keyboard = if enter && !accept_text {
             Some(Finish::Save)
         } else {
             self.quick.keyboard(ctx)
@@ -195,7 +208,13 @@ impl Selection {
         let command = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                self.quick.draw(ui, &self.pixels, image_rect, area);
+                self.quick.draw(ui, &self.pixels, image_rect, area, gesture);
+                // Let the text field consume characters (including an IME
+                // commit) arriving in the same frame as Enter.
+                if accept_text {
+                    self.quick.commit();
+                    ctx.request_repaint();
+                }
                 self.quick.bar(ui, area)
             })
             .inner
@@ -206,11 +225,14 @@ impl Selection {
         if w == 0 || h == 0 {
             return None;
         }
-        self.quick.apply(&mut self.pixels);
-        Some(Ok((
-            command,
-            imageops::crop_imm(&self.pixels, x, y, w, h).to_image(),
-        )))
+        // Keep editable objects separate from the captured pixels when
+        // handing the crop to the full editor. Flatten only final outputs.
+        let mut image = imageops::crop_imm(&self.pixels, x, y, w, h).to_image();
+        self.quick.rebase(vec2(x as f32, y as f32));
+        if command != Finish::Edit {
+            self.quick.apply(&mut image);
+        }
+        Some(Ok((command, image)))
     }
 }
 

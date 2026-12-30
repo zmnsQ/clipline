@@ -1,17 +1,18 @@
 //! One persistent navigation surface for both library and desktop settings.
 use super::*;
 
-const LINKS: [(&str, &str, f32); 10] = [
+const LINKS: [(&str, &str, f32); 11] = [
     ("通用", "settings-2", 89.),
     ("晾衣绳", "panel-top", 126.),
     ("快捷键", "keyboard", 163.),
-    ("我的桌宠", "house", 231.),
-    ("自动上绳", "move-up-right", 268.),
-    ("AI 额度", "circle", 305.),
-    ("系统状态", "panels-top-left", 342.),
-    ("媒体播放", "play", 379.),
-    ("生活提醒", "clock-3", 416.),
-    ("番茄钟", "history", 453.),
+    ("我的桌宠", "house", 225.),
+    ("自动上绳", "move-up-right", 258.),
+    ("AI 额度", "circle", 291.),
+    ("系统状态", "panels-top-left", 324.),
+    ("媒体播放", "play", 357.),
+    ("生活提醒", "clock-3", 390.),
+    ("番茄钟", "history", 423.),
+    ("USB 存储", "hard-drive", 456.),
 ];
 
 fn navigation(
@@ -53,7 +54,7 @@ fn navigation(
     let mut result = None;
     for (i, (title, glyph, y)) in LINKS.into_iter().enumerate() {
         let c = at(79., y);
-        let hit = Rect::from_center_size(c, vec2(177., 34.));
+        let hit = Rect::from_center_size(c, vec2(177., 31.));
         let row = area(ui, ("prefs", i), hit, "");
         let hot = hover(ui.ctx(), row.id.with("hot"), row.hovered());
         let selected = fade(ui.ctx(), row.id.with("select"), i == active, 0.13);
@@ -79,7 +80,7 @@ fn navigation(
         Rect::from_center_size(at(79., 501.), vec2(172., 36.)),
         acceleration,
     ) {
-        result = Some(10);
+        result = Some(11);
     }
     result
 }
@@ -91,8 +92,9 @@ impl App {
             Dialog::Settings => 0,
             Dialog::PetSettings(7) => 1,
             Dialog::Shortcuts(_) => 2,
+            Dialog::PetSettings(8) => 10,
             Dialog::PetSettings(i) => 3 + *i,
-            Dialog::Rendering => 10,
+            Dialog::Rendering => 11,
             _ => unreachable!(),
         };
         if let Some(next) = navigation(ui, r, index, &self.art, self.graphics.acceleration) {
@@ -102,7 +104,8 @@ impl App {
                 0 => Dialog::Settings,
                 1 => Dialog::PetSettings(7),
                 2 => Dialog::Shortcuts(BindingsPanel::default()),
-                10 => Dialog::Rendering,
+                10 => Dialog::PetSettings(8),
+                11 => Dialog::Rendering,
                 _ => Dialog::PetSettings(next - 3),
             };
             index = next;
@@ -146,6 +149,11 @@ impl App {
         match dialog {
             Dialog::Settings => self.general_page(ui, body),
             Dialog::PetSettings(7) => self.rail_page(ui, body),
+            Dialog::PetSettings(8) => self.storage_preferences(
+                ui,
+                &p,
+                Rect::from_min_max(body.min + vec2(0., 60.), body.max),
+            ),
             Dialog::PetSettings(page) => self.library_pet_settings(ui, body, page),
             Dialog::Shortcuts(panel) => self.shortcut_settings(ui, body, panel),
             Dialog::Rendering => self.rendering_settings(ui, body),

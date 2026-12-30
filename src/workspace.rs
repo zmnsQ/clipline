@@ -239,7 +239,7 @@ impl App {
         ctx.request_repaint_of(ViewportId::ROOT);
     }
 
-    fn edit_shot(&mut self, img: RgbaImage) {
+    fn edit_shot(&mut self, editor: editor::Editor) {
         let target = if self.windows.shot_on_desktop {
             &mut self.windows.desktop
         } else {
@@ -247,7 +247,7 @@ impl App {
             &mut self.tools
         };
         target.card = None;
-        target.editor = Some(editor::Editor::new(img, CJK));
+        target.editor = Some(editor);
         target.editor_kind = Kind::Shot;
     }
 
@@ -269,12 +269,12 @@ impl App {
             return false;
         };
         if let Some(result) = selection.update(ctx) {
-            self.selection = None;
+            let selection = self.selection.take().unwrap();
             if let Ok((command, img)) = result {
                 use editor::quick::Finish;
                 let desktop = self.windows.shot_on_desktop;
                 match command {
-                    Finish::Edit => self.edit_shot(img),
+                    Finish::Edit => self.edit_shot(selection.into_editor(img)),
                     Finish::Save | Finish::Pin => {
                         if let Some(id) = self.add_image(&img, Kind::Shot, "截图".into()) {
                             if self.store.data.immersive {
@@ -300,7 +300,7 @@ impl App {
                                     .copy_image(img, surface.copy_source(Some(id), None));
                             }
                         } else {
-                            self.edit_shot(img);
+                            self.edit_shot(editor::Editor::new(img, CJK));
                         }
                     }
                     Finish::Copy => {
@@ -364,7 +364,7 @@ impl App {
         if let Some(img) = self.windows.pending_export.take()
             && !self.export_png(&img)
         {
-            self.edit_shot(img);
+            self.edit_shot(editor::Editor::new(img, CJK));
         }
         self.native(ctx, frame);
         self.finish_drops(ctx);

@@ -6,13 +6,15 @@
 
 | 平台 | 选择的 ZIP 文件 | 打开方式 |
 | --- | --- | --- |
-| Windows 10 / 11，x64 | `Clipline-1.12.0-win32-x64.zip` | 完整解压，进入 `Clipline` 文件夹，双击 `Clipline.exe`。 |
-| macOS 11 及以上，Apple 芯片 | `Clipline-1.12.0-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
-| macOS 11 及以上，Intel 芯片 | `Clipline-1.12.0-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| Windows 10 / 11，x64 | `Clipline-1.13.0-win32-x64.zip` | 完整解压，进入 `Clipline` 文件夹，双击 `Clipline.exe`。 |
+| macOS 11 及以上，Apple 芯片 | `Clipline-1.13.0-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| macOS 11 及以上，Intel 芯片 | `Clipline-1.13.0-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
 
 Windows 测试包没有发布者签名，macOS 测试包使用临时签名，未经 Apple Developer ID 签名和公证。系统可能提示无法验证开发者或阻止启动。请先核实来源。如果系统策略不允许打开，可以从源码在本机编译。
 
 Windows 用户搬移应用时请保留整个文件夹，`WebView2Loader.dll` 必须与 `Clipline.exe` 位于同一目录。这个 DLL 负责加载本机的 WebView2 运行时。若系统缺少运行时，可从 [Microsoft 官方页面](https://developer.microsoft.com/microsoft-edge/webview2/#download) 安装 Evergreen Runtime x64。
+
+USB 检测由同一可执行文件以独立子进程运行，不需要另装扫描服务。macOS 的 NTFS 写入助手需要 macOS 12 或更新版本，组件按需另装，发行包不包含驱动。详见 [USB 存储和 NTFS 写入](README.md#usb-存储和-ntfs-写入)。
 
 macOS 首次截图时，请在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许应用录制屏幕，并按系统提示重新打开应用。较早版本的 macOS 将此选项称为「屏幕录制」。
 

@@ -1,5 +1,6 @@
 //! Read the selected Codex workspace only. Identity and authorization never
-//! leave the short-lived worker. The renderer sees a workspace hash and counts.
+//! leave the short-lived worker. The renderer sees a workspace hash, counts,
+//! and at most a plan name and the last four characters of the workspace ID.
 use super::super::{Limits, Reading, parse_time};
 use egui::{Context, ViewportId};
 use serde::Deserialize;
@@ -161,16 +162,29 @@ fn limits(v: &Value, now: u64) -> Option<Limits> {
     )
 }
 
+fn selected_limits(v: &Value, selected: &str, now: u64) -> Option<Limits> {
+    let source = workspace(selected)?;
+    if let Some(id) = v.get("account_id")
+        && id.as_str() != Some(selected)
+    {
+        return None;
+    }
+    let mut pair = limits(v, now)?;
+    pair.source = Some(source);
+    pair.plan = super::super::account::plan(v["plan_type"].as_str());
+    pair.account_hint = super::super::account::codex(pair.plan, Some(selected));
+    Some(pair)
+}
+
 pub(super) fn usage(home: &Path, now: u64) -> Option<(Option<Limits>, Account)> {
     let session = Tokens::current(home)?;
     let profile = Account {
         source: workspace(&session.account_id),
         cards: None,
     };
-    let mut reading = session.fetch(Query::Usage).and_then(|v| limits(&v, now));
-    if let Some(pair) = &mut reading {
-        pair.source = profile.source;
-    }
+    let reading = session
+        .fetch(Query::Usage)
+        .and_then(|v| selected_limits(&v, &session.account_id, now));
     Some((reading, profile))
 }
 
@@ -340,6 +354,18 @@ mod tests {
             ("未提供".into(), "未提供".into())
         );
     }
+    #[test]
+    fn web_usage_requires_a_matching_workspace_and_displays_only_its_suffix() {
+        let v = json!({"account_id":"selected-1234", "plan_type":"plus",
+            "rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":18000}}});
+        assert!(selected_limits(&v, "other-5678", 0).is_none());
+        let pair = selected_limits(&v, "selected-1234", 0).unwrap();
+        assert_eq!(pair.account_hint.as_deref(), Some("Plus · 账号 …1234"));
+        assert_eq!(pair.plan, Some("Plus"));
+        assert_eq!(pair.expires, None);
+        assert_eq!(pair.source, workspace("selected-1234"));
+    }
+
     #[test]
     fn web_usage_accepts_weekly_only_and_does_not_guess_a_missing_value() {
         let usage = json!({"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":604800,"reset_at":202},"secondary_window":{"limit_window_seconds":18000}}});

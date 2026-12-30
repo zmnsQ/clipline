@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod account;
 mod agy;
 mod alerts;
 pub(crate) use alerts::{Alert, AlertKind};
@@ -119,6 +120,10 @@ impl Reading {
 #[derive(Debug)]
 struct Limits {
     source: Option<u64>,
+    // Metadata belongs to this snapshot. A quota reset is not a plan expiry.
+    plan: Option<&'static str>,
+    expires: Option<u64>,
+    account_hint: Option<String>,
     outer: Reading,
     inner: Option<Reading>,
 }
@@ -127,6 +132,9 @@ impl Limits {
     fn single(outer: Reading) -> Self {
         Self {
             source: None,
+            plan: None,
+            expires: None,
+            account_hint: None,
             outer,
             inner: None,
         }
@@ -142,6 +150,9 @@ impl Limits {
                 };
                 Some(Self {
                     source: None,
+                    plan: None,
+                    expires: None,
+                    account_hint: None,
                     outer,
                     inner: Some(inner),
                 })
@@ -156,6 +167,9 @@ impl Limits {
             self.inner.filter(|r| r.usable(stamp)),
         )?;
         limits.source = self.source;
+        limits.plan = self.plan;
+        limits.expires = self.expires;
+        limits.account_hint = self.account_hint;
         Some(limits)
     }
 
@@ -401,11 +415,16 @@ mod tests {
             reset: Some(reset),
             updated: None,
         };
-        let pair = Limits::pair(Some(sample("每周", 200)), Some(sample("5 小时", 100))).unwrap();
+        let mut pair =
+            Limits::pair(Some(sample("每周", 200)), Some(sample("5 小时", 100))).unwrap();
+        pair.plan = Some("Plus");
+        pair.expires = Some(1_900_000_000);
         assert_eq!(pair.outer.label, "5 小时");
         assert_eq!(pair.next_reset(), Some(100));
         let single = pair.current(100).unwrap();
         assert_eq!(single.outer.label, "每周");
+        assert_eq!(single.plan, Some("Plus"));
+        assert_eq!(single.expires, Some(1_900_000_000));
         assert!(single.inner.is_none());
         assert!(single.current(200).is_none());
     }

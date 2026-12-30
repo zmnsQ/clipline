@@ -131,11 +131,10 @@ impl Timer {
 
 impl Toolbox {
     pub(crate) fn open_pomodoro(&mut self) {
+        self.close_panel();
         self.panel = true;
-        self.confirm_lid = false;
         self.error = None;
         self.pomodoro_page = true;
-        self.wellness_page = false;
     }
     pub(crate) fn toggle_library_timer(&mut self, minutes: &[u8; 3]) {
         self.timer.toggle(Instant::now(), minutes);

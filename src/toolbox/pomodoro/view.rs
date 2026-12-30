@@ -34,46 +34,13 @@ impl Phase {
 }
 
 impl Timer {
-    pub(in crate::toolbox) fn entry(
-        &self,
-        ui: &Ui,
-        p: &Painter,
-        c: Pos2,
-        minutes: &[u8; 3],
-    ) -> bool {
-        let r = Rect::from_center_size(c, vec2(136., 32.));
-        let response = area(ui, "pomodoro-entry", r, "");
-        let hot = hover(ui.ctx(), response.id.with("hot"), response.hovered());
-        let ink = self.phase.accent();
-        p.rect_filled(r, 12, mix(WHITE, ink, 0.115 + hot * 0.06));
-        let active = self.active() || self.finished;
-        let name = if active {
-            let mode = if matches!(self.state, State::Paused(_)) {
-                "已暂停"
-            } else {
-                self.phase.name()
-            };
-            format!("{mode}  {}", clock(self.remaining(Instant::now(), minutes)))
+    pub(in crate::toolbox) fn summary(&self, minutes: &[u8; 3]) -> String {
+        let mode = if matches!(self.state, State::Paused(_)) {
+            "已暂停"
         } else {
-            "番茄钟".into()
+            self.phase.name()
         };
-        let x = if active { 16. } else { 27. };
-        tomato(p, r.left_center() + vec2(x, 0.), 0.86 + 0.06 * hot, hot);
-        label(
-            p,
-            r.left_center() + vec2(x + 16., 0.),
-            &name,
-            if active { 13. } else { 14. },
-            ink,
-        );
-        icon(
-            p,
-            "chevron-right",
-            r.right_center() - vec2(14. - hot, 0.),
-            13.,
-            ink,
-        );
-        response.clicked()
+        format!("{mode}  {}", clock(self.remaining(Instant::now(), minutes)))
     }
 
     pub(in crate::toolbox) fn picker(

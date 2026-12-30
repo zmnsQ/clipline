@@ -71,6 +71,16 @@ fn from_result(result: &Value, now: u64) -> (Option<Limits>, Account) {
     );
     if let Some(value) = &mut pair {
         value.source = account.source;
+        let plan = limits["planType"]
+            .as_str()
+            .or_else(|| result["rateLimits"]["planType"].as_str());
+        value.plan = super::account::plan(plan);
+        value.account_hint = super::account::codex(
+            value.plan,
+            result["accountId"]
+                .as_str()
+                .filter(|_| account.source.is_some()),
+        );
     }
     (pair, account)
 }
@@ -131,6 +141,27 @@ mod tests {
         assert_eq!(reading.outer.label, "5 小时");
         assert_eq!(reading.outer.reset, Some(999));
         assert_eq!(reading.outer.updated, Some(100));
+    }
+
+    #[test]
+    fn account_hint_uses_only_current_plan_and_validated_workspace_suffix() {
+        let mut response = json!({
+            "accountId":"selected-1234",
+            "rateLimits":{"planType":"plus"},
+            "rateLimitsByLimitId":{
+                "other":{"planType":"enterprise"},
+                "codex":{"primary":{"usedPercent":3}}
+            }
+        });
+        let hint = |v: &Value| from_result(v, 0).0.unwrap().account_hint;
+        assert_eq!(hint(&response).as_deref(), Some("Plus · 账号 …1234"));
+        let pair = from_result(&response, 0).0.unwrap();
+        assert_eq!(pair.plan, Some("Plus"));
+        assert_eq!(pair.expires, None);
+        response["accountId"] = json!("name@example.invalid");
+        assert_eq!(hint(&response).as_deref(), Some("Plus"));
+        response["rateLimitsByLimitId"]["codex"]["planType"] = json!("team");
+        assert_eq!(hint(&response).as_deref(), Some("Team"));
     }
 
     #[test]

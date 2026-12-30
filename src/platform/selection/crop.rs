@@ -1,6 +1,5 @@
 use super::*;
 use crate::editor::quick::Quick;
-use egui::PointerState;
 
 #[derive(Clone, Copy)]
 enum Drag {
@@ -60,9 +59,10 @@ impl Crop {
         self.drag.is_some()
     }
 
-    pub fn interact(&mut self, ctx: &Context, screen: Rect, quick: &Quick, pointer: &PointerState) {
-        let Some(pt) = pointer.interact_pos().or(pointer.latest_pos()) else {
-            if !pointer.primary_down() {
+    pub fn interact(&mut self, ctx: &Context, screen: Rect, quick: &Quick, gesture: &mut Gesture) {
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let Some(pt) = gesture.target() else {
+            if !down {
                 self.drag = None;
             }
             return;
@@ -82,32 +82,32 @@ impl Crop {
                     } else {
                         CursorIcon::ResizeNeSw
                     });
-                    if pointer.primary_pressed() {
+                    if gesture.press.is_some() {
                         self.drag = Some(Drag::Resize(area, dir));
                     }
                 } else if area.contains(pt) {
                     if quick.moving() {
                         ctx.set_cursor_icon(CursorIcon::Grab);
-                        if pointer.primary_pressed() {
+                        if gesture.press.is_some() {
                             self.drag = Some(Drag::Move(area, pt));
                         }
                     }
-                } else if pointer.primary_pressed() {
+                } else if gesture.press.is_some() {
                     self.drag = Some(Drag::Start(screen.clamp(pt)));
                 }
-            } else if pointer.primary_pressed() {
-                self.drag = Some(Drag::Start(
-                    screen.clamp(pointer.press_origin().unwrap_or(pt)),
-                ));
+            } else if gesture.press.is_some() {
+                self.drag = Some(Drag::Start(screen.clamp(pt)));
             }
         }
         if let Some(drag) = self.drag {
-            let r = drag.update(pt, screen);
+            // A crop completed in one frame mustn't also start a mark.
+            gesture.press = None;
+            let r = drag.update(gesture.position.unwrap_or(pt), screen);
             if matches!(drag, Drag::Move(..)) {
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
             }
             self.area = Some(r);
-            if !pointer.primary_down() {
+            if !down {
                 self.drag = None;
                 if r.width() < 2. || r.height() < 2. {
                     self.area = None;

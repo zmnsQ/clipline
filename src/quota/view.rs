@@ -31,7 +31,7 @@ impl Provider {
             Self::Codex => 0x101010,
             Self::Antigravity => 0x365fde,
             Self::Claude => 0xba4927,
-            Self::Grok => 0x283449,
+            Self::Grok => 0x0A0A0A,
         })
     }
     // A second hue stays legible on the pale track even at low fill levels.
@@ -103,10 +103,34 @@ impl Provider {
                 }
             }
             Self::Grok => {
-                p.circle_stroke(c, 6.4 * scale, Stroke::new(2. * scale, color));
-                p.line_segment(
-                    [c + vec2(-6., 6.) * scale, c + vec2(6., -6.) * scale],
-                    Stroke::new(2.2 * scale, color),
+                // Keep the official mark's cutouts and clear space at every DPI.
+                let key = Id::new("grok-official");
+                let texture = p
+                    .ctx()
+                    .data(|d| d.get_temp::<TextureHandle>(key))
+                    .unwrap_or_else(|| {
+                        let png = image::load_from_memory(include_bytes!("../../assets/grok.png"))
+                            .expect("embedded Grok mark")
+                            .into_rgba8();
+                        let source = ColorImage::from_rgba_unmultiplied(
+                            [png.width() as usize, png.height() as usize],
+                            &png,
+                        );
+                        let tex = p.ctx().load_texture(
+                            "Grok",
+                            source,
+                            TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear)),
+                        );
+                        p.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+                        tex
+                    });
+                image(
+                    p,
+                    &texture,
+                    Rect::from_center_size(
+                        c,
+                        texture.size_vec2() * (30. * scale / texture.size_vec2().x),
+                    ),
                 );
             }
         }
@@ -224,21 +248,6 @@ fn tip_rect(screen: Rect, pet: Pos2, size: Vec2, numbers: bool) -> Rect {
         pos.y = (pet.y + BELOW_PET - BADGE - 6. - size.y / 2.).clamp(lo.y, hi.y);
     }
     Rect::from_center_size(pos, size)
-}
-
-fn ring(p: &Painter, c: Pos2, radius: f32, stroke: Stroke, fraction: f32) {
-    p.circle_stroke(c, radius, Stroke::new(stroke.width, EDGE));
-    if fraction >= 1. {
-        p.circle_stroke(c, radius, stroke);
-    } else if fraction > 0. {
-        let steps = (fraction * 56.).ceil() as usize;
-        let point =
-            |i| c + Vec2::angled(TAU * fraction * i as f32 / steps as f32 - FRAC_PI_2) * radius;
-        p.add(Shape::line((0..=steps).map(point).collect(), stroke));
-        for end in [point(0), point(steps)] {
-            p.circle_filled(end, stroke.width * 0.5, stroke.color);
-        }
-    }
 }
 
 impl Meter {

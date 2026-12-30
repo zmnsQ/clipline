@@ -871,7 +871,7 @@ impl App {
             && !self.desk.aim
             && self.quotas.rings(
                 ui,
-                c,
+                c + vec2(self.storage.layout.quota_shift, 0.),
                 self.store.data.pet_quotas,
                 self.store
                     .data
@@ -885,6 +885,21 @@ impl App {
             self.desk.system_options = false;
             self.toolbox.close_panel();
             self.quotas.panel = true;
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        if enabled
+            && !speaking
+            && !playing
+            && !drag
+            && !over_controls
+            && !self.desk.aim
+            && self.storage.rings(ui, c, self.store.data.usb_numbers, hits)
+        {
+            self.desk.picker = true;
+            self.desk.perch_options = false;
+            self.desk.system_options = false;
+            self.quotas.panel = false;
+            self.toolbox.open_storage();
             ctx.request_repaint_of(ViewportId::ROOT);
         }
         if enabled
@@ -944,6 +959,14 @@ impl App {
             // Keep navigation anchored to the same header on all pages.
             if self.desk.perch_options {
                 panel.set_height(220.);
+            } else if self.quotas.panel && crate::quota::Quotas::scheduling(ui) {
+                panel = schedule_rect(
+                    panel,
+                    ui.clip_rect()
+                        .bottom()
+                        .min(ctx.screen_rect().bottom())
+                        .min(size.y),
+                );
             }
             rounded_hits(hits, panel, 20., ctx.pixels_per_point());
             if self.desk.picker
@@ -1042,7 +1065,9 @@ impl App {
             );
             if back.clicked() {
                 ctx.request_repaint_of(ViewportId::ROOT);
-                if self.toolbox.wellness_page && self.desk.wellness.back() {
+                if (self.toolbox.storage_page && self.storage.cancel())
+                    || (self.toolbox.wellness_page && self.desk.wellness.back())
+                {
                     return;
                 } else if self.desk.system_options && self.desk.media_options {
                     self.desk.media_options = false;
@@ -1062,6 +1087,8 @@ impl App {
                 } else if self.system_picker(ui, &p, r, self.desk.picker) {
                     self.desk.media_options = true;
                 }
+            } else if self.toolbox.storage_page {
+                self.storage_preferences(ui, &p, r);
             } else if self.toolbox.wellness_page {
                 self.wellness_settings(ui, &p, r);
             } else if self.toolbox.panel {
@@ -1282,9 +1309,29 @@ impl App {
     }
 }
 
+// The work area may be taller than this transparent viewport. The menu
+// and its native input mask must both fit the visible part of the window.
+fn schedule_rect(mut panel: Rect, bottom: f32) -> Rect {
+    panel.set_height(crate::quota::Quotas::SCHEDULE_HEIGHT);
+    let lift = (panel.bottom() + 11. - bottom)
+        .max(0.)
+        .min((panel.top() - 11.).max(0.));
+    panel.translate(vec2(0., -lift))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_controls_fit_the_actual_pet_window_even_above_the_dock() {
+        let bounds = Rect::from_min_size(pos2(546., 445.), vec2(438., 290.));
+        for height in [424., 744., 774., 900.] {
+            let r = schedule_rect(bounds, height);
+            assert!(r.top() >= 11. && r.bottom() <= height - 11.);
+            assert_eq!(r.height(), crate::quota::Quotas::SCHEDULE_HEIGHT);
+        }
+    }
 
     #[test]
     fn idle_pet_leaves_the_old_message_area_to_other_windows() {

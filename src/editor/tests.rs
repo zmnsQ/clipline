@@ -37,7 +37,7 @@ fn all_operations_can_be_undone_and_replayed_exactly() {
     editor.travel(false);
     assert_eq!(editor.image.dimensions(), (355, 169));
     editor.push(Some(mark(Text)));
-    assert_eq!(editor.cursor, editor.edits.len());
+    assert!(!editor.layers.redo());
 }
 
 #[test]
@@ -86,18 +86,18 @@ fn real_pointer_edits_text_and_export() {
     let start = pos2(315., 224.);
     let end = pos2(522., 292.);
     drag(&ctx, &mut editor, start, end);
-    assert_eq!(editor.cursor, 1);
+    assert_eq!(editor.layers.cursor, 1);
     let type_button = pos2(372., 667.);
     drag(&ctx, &mut editor, type_button, type_button);
     assert!(editor.tool == Text);
     drag(&ctx, &mut editor, start, start);
     frame(&ctx, &mut editor, vec![Event::Text("晾剪".into())]);
-    assert_eq!(editor.draft.as_ref().unwrap().text, "晾剪");
+    assert_eq!(editor.layers.draft.as_ref().unwrap().text, "晾剪");
     let save = pos2(936., 32.);
     let Some(Action::Save(image)) = drag(&ctx, &mut editor, save, save) else {
         panic!("missing save action")
     };
-    assert_eq!(editor.cursor, 2);
+    assert_eq!(editor.layers.cursor, 2);
     assert!(image == editor.image);
     let crop_button = pos2(456., 667.);
     drag(&ctx, &mut editor, crop_button, crop_button);
@@ -331,7 +331,7 @@ fn check_desktop_sheet(ctx: &Context, bounds: Rect) {
     assert!(editor.tool == Pen);
     let mid = editor.last_rect.center();
     click(&mut editor, mid);
-    assert_eq!(editor.cursor, 1);
+    assert_eq!(editor.layers.cursor, 1);
     let escape = Event::Key {
         key: Key::Escape,
         physical_key: None,
@@ -350,4 +350,201 @@ fn check_desktop_sheet(ctx: &Context, bounds: Rect) {
     };
     assert!(image != source());
     assert_eq!(image.dimensions(), (680, 420));
+}
+
+fn keypress(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn batched_pointer_events_hit_at_press_and_stop_at_release() {
+    let ctx = Context::default();
+    crate::motion::set_enabled(&ctx, false);
+    let mut editor = Editor::new(source(), FONT);
+    frame(&ctx, &mut editor, vec![]);
+    let origin = editor.last_rect.min;
+    let a = origin + vec2(64., 80.);
+    let b = a + vec2(160., 120.);
+    let d = vec2(48., 96.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let hover = Event::PointerMoved(pos2(3., 12.));
+    for tool in [Arrow, Ellipse] {
+        editor.dispatch(Request::Reset, 1.);
+        editor.dispatch(Request::Select(tool), 1.);
+        frame(
+            &ctx,
+            &mut editor,
+            vec![
+                button(a, true),
+                Event::PointerMoved(a.lerp(b, 0.6)),
+                button(b, false),
+                hover.clone(),
+            ],
+        );
+        assert_eq!(
+            editor.layers.marks[0].points,
+            [pos2(64., 80.), pos2(224., 200.)]
+        );
+        let pickup = if tool == Arrow {
+            a.lerp(b, 0.5)
+        } else {
+            a + vec2(80., 120.)
+        };
+        // The frame ends with the mouse already well clear of the line.
+        frame(
+            &ctx,
+            &mut editor,
+            vec![
+                button(pickup, true),
+                Event::PointerMoved(pickup + d * 0.3),
+                Event::PointerMoved(pickup + d * 0.7),
+            ],
+        );
+        frame(
+            &ctx,
+            &mut editor,
+            vec![button(pickup + d, false), hover.clone()],
+        );
+        assert_eq!(editor.layers.marks.len(), 1);
+        assert_eq!(editor.layers.marks[0].points[0], pos2(64., 80.) + d);
+        // The entire return drag can also arrive in one frame.
+        frame(
+            &ctx,
+            &mut editor,
+            vec![
+                button(pickup + d, true),
+                Event::PointerMoved(pickup),
+                button(pickup, false),
+                hover.clone(),
+            ],
+        );
+        assert_eq!(editor.layers.marks.len(), 1);
+        assert_eq!(editor.layers.marks[0].points[0], pos2(64., 80.));
+    }
+    editor.dispatch(Request::Select(Text), 1.);
+    frame(
+        &ctx,
+        &mut editor,
+        vec![button(a, true), button(a, false), hover],
+    );
+    assert_eq!(
+        editor.layers.draft.as_ref().unwrap().points[0],
+        pos2(64., 80.)
+    );
+}
+
+#[test]
+fn pointer_move_restyle_delete_and_undo_are_one_change_per_gesture() {
+    let ctx = Context::default();
+    crate::motion::set_enabled(&ctx, false);
+    let mut editor = Editor::new(source(), FONT);
+    frame(&ctx, &mut editor, vec![]);
+    let origin = editor.last_rect.min;
+    let a = origin + vec2(71., 80.);
+    let b = a + vec2(181., 113.);
+    editor.dispatch(Request::Select(Rectangle), 1.);
+    drag(&ctx, &mut editor, a, b);
+    let first = editor.image.clone();
+    let d = vec2(230., 101.);
+    let center = a.lerp(b, 0.5);
+    drag(&ctx, &mut editor, center, center + d);
+    assert_eq!(editor.layers.cursor, 2);
+    assert_eq!(editor.layers.marks.len(), 1);
+    assert_eq!(editor.layers.selected, Some(0));
+    assert_eq!(editor.layers.marks[0].points[0], (a + d - origin).to_pos2());
+    assert_eq!(editor.image.get_pixel(71, 80), source().get_pixel(71, 80));
+    let after = editor.image.clone();
+    editor.travel(false);
+    assert_eq!(editor.image, first);
+    editor.travel(true);
+    assert_eq!(editor.image, after);
+    drag(&ctx, &mut editor, center + d, center + d);
+    for id in [
+        egui::Id::new(("editor-color", 4usize)),
+        egui::Id::new(("editor-weight", 2usize)),
+    ] {
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        drag(&ctx, &mut editor, pos, pos);
+    }
+    assert_eq!(editor.layers.marks[0].color, COLORS[4]);
+    assert_eq!(editor.layers.marks[0].weight, 7.);
+    assert_eq!(editor.layers.cursor, 4);
+    let changed = editor.image.clone();
+    frame(&ctx, &mut editor, vec![keypress(Key::Delete)]);
+    assert_eq!(editor.image, source());
+    editor.travel(false);
+    assert_eq!(editor.image, changed);
+    editor.travel(true);
+    assert_eq!(editor.image, source());
+}
+
+#[test]
+fn typing_and_double_clicking_use_the_same_anchor_and_restore_the_original() {
+    let ctx = Context::default();
+    crate::motion::set_enabled(&ctx, false);
+    let mut editor = Editor::new(source(), FONT);
+    frame(&ctx, &mut editor, vec![]);
+    editor.dispatch(Request::Select(Text), 1.);
+    let at = editor.last_rect.min + vec2(199., 130.);
+    drag(&ctx, &mut editor, at, at);
+    frame(&ctx, &mut editor, vec![Event::Text("晾剪 文字".into())]);
+    assert!(editor.layers.field.unwrap().min.distance(at) < 1.);
+    frame(&ctx, &mut editor, vec![keypress(Key::Enter)]);
+    let before = editor.image.clone();
+    assert_eq!(editor.layers.marks[0].points[0], pos2(199., 130.));
+    for _ in 0..28 {
+        frame(&ctx, &mut editor, vec![]);
+    }
+    let edit = at + vec2(27., 10.);
+    drag(&ctx, &mut editor, edit, edit);
+    drag(&ctx, &mut editor, edit, edit);
+    assert!(editor.layers.typing());
+    assert_eq!(editor.image, source());
+    assert_eq!(editor.layers.draft.as_ref().unwrap().text, "晾剪 文字");
+    frame(&ctx, &mut editor, vec![Event::Text("修改".into())]);
+    frame(&ctx, &mut editor, vec![keypress(Key::Enter)]);
+    assert_eq!(editor.layers.marks.len(), 1);
+    assert_eq!(editor.layers.cursor, 2);
+    assert_eq!(editor.layers.marks[0].points[0], pos2(199., 130.));
+    assert!(editor.layers.marks[0].text.contains("修改"));
+    let mut expected = source();
+    raster::apply(&mut expected, &editor.layers.marks[0], FONT);
+    assert_eq!(editor.image, expected);
+    editor.travel(false);
+    assert_eq!(editor.image, before);
+}
+
+#[test]
+fn crop_preserves_editable_geometry_and_clips_uncovered_objects() {
+    let mut editor = Editor::new(source(), FONT);
+    editor.push(Some(mark(Mosaic)));
+    let mut arrow = mark(Arrow);
+    arrow.points = vec![pos2(540., 280.), pos2(600., 355.)];
+    editor.push(Some(arrow));
+    let before = editor.image.clone();
+    let mut crop = mark(Crop);
+    crop.points = vec![pos2(90., 62.), pos2(320., 258.)];
+    editor.push(Some(crop));
+    assert_eq!(editor.image.dimensions(), (230, 196));
+    assert_eq!(editor.layers.marks[0].points[0], pos2(-50., -37.));
+    editor.layers.selected = Some(0);
+    editor.dispatch(Request::Delete, 1.);
+    assert_eq!(
+        editor.image,
+        image::imageops::crop_imm(&source(), 90, 62, 230, 196).to_image()
+    );
+    editor.travel(false);
+    editor.travel(false);
+    assert_eq!(editor.image, before);
 }
