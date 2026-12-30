@@ -1,0 +1,709 @@
+use super::*;
+use crate::card::Tile;
+use crate::motion::{Key as SlotKey, Slot, glide, hover, mix};
+use egui::*;
+use std::collections::HashSet;
+
+mod ropes;
+pub(crate) use ropes::Ropes;
+
+const SORT: [&str; 3] = ["最新优先", "最早优先", "收藏优先"];
+impl App {
+    pub fn board(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let screen = ui.max_rect();
+        let w = screen.width();
+        let h = screen.height();
+        let side = ((w - 1500.) / 2.).max(0.044 * w);
+        let short = h < 765.;
+        let nav = if short { 65. } else { 78. };
+        let toolbar = if short { 57. } else { 79. };
+        let footer = if short { 39. } else { 48. };
+        image(ui.painter(), &self.art.sky, screen);
+        self.header(ui, side, nav, frame);
+        self.filters(ui, side, nav + toolbar * 0.52);
+        let q = self.query.trim().to_lowercase();
+        let mut items: Vec<&Item> = self
+            .store
+            .data
+            .items
+            .iter()
+            .filter(|i| match self.tab {
+                Tab::All => true,
+                Tab::Stars => i.star,
+                Tab::Kind(k) => i.kind == k,
+            })
+            .filter(|i| i.matches(&q))
+            .collect();
+        match self.store.data.sort {
+            1 => items.reverse(),
+            2 => items.sort_by_key(|i| !i.star),
+            _ => {}
+        }
+        let ids: Vec<_> = items.iter().map(|i| i.id).collect();
+        let n = ids.len();
+        let top = nav + toolbar;
+        let visible = rect(0., top, w, h - top - footer);
+        let list = self.store.data.list;
+        let columns = if list {
+            1
+        } else if w < 1080. {
+            3
+        } else {
+            4
+        };
+        let mut cmd = self.keyboard(ui, &ids, columns);
+        let mut track = HashSet::new();
+        {
+            let mut body = ui.new_child(UiBuilder::new().max_rect(visible));
+            body.set_clip_rect(visible);
+            let pullable = !list && motion::enabled(ui.ctx());
+            if self.reset_scroll || !pullable {
+                self.ropes = Ropes::default();
+            }
+            let mut scroll = ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_source(self.ropes.scroll_source());
+            if self.reset_scroll {
+                scroll = scroll.vertical_scroll_offset(0.);
+                self.reset_scroll = false;
+            }
+            let scrolled = scroll.show(&mut body, |ui| {
+                let offset = vec2(0., ui.max_rect().min.y);
+                let mut targets = Vec::new();
+                if n == 0 {
+                    targets.push(Slot {
+                        key: SlotKey::Empty,
+                        rect: visible.translate(-offset),
+                        index: 0,
+                    });
+                }
+                let rows = n.div_ceil(columns);
+                let pitch = ((w - 2. * side) / columns as f32).min(415.);
+                let tw = (pitch * 0.854).min(346.);
+                let rope_height = (visible.height() * 0.081).clamp(34., 57.);
+                let row_h = (visible.height() / 2.)
+                    .max(190. + rope_height + 57.)
+                    .min(tw * 0.95 + rope_height + 63.);
+                let th = (row_h - rope_height - 49.).min(tw * 0.902).max(179.);
+                let first_offset = (visible.height() / 2. - row_h).clamp(0., 68.);
+                let mut height: f32 = 0.;
+                for row in 0..rows {
+                    let row_y = first_offset + row as f32 * row_h;
+                    let line = rect(
+                        -4.,
+                        row_y + if short { 19. } else { 25. },
+                        w + 8.,
+                        rope_height,
+                    );
+                    if !list && ui.is_rect_visible(line.translate(offset).expand(28.)) {
+                        targets.push(Slot {
+                            key: SlotKey::Rope(row),
+                            rect: line,
+                            index: row,
+                        });
+                    }
+                    for col in 0..columns {
+                        let idx = row * columns + col;
+                        if idx >= n {
+                            break;
+                        }
+                        let x = w * 0.5 + pitch * (col as f32 - (columns as f32 - 1.) * 0.5);
+                        let factor = (x - line.left()) / line.width();
+                        let anchor =
+                            line.top() + rope_height * (0.07 + 3.31 * factor * (1. - factor));
+                        let r = if list {
+                            rect(side, 7. + idx as f32 * 82., w - side * 2., 72.)
+                        } else {
+                            rect(x - tw / 2., anchor + 7., tw, th)
+                        };
+                        height = height.max(r.bottom() + 16.);
+                        if self.follow_focus && self.focus == Some(idx) {
+                            ui.scroll_to_rect(r.translate(offset).expand(10.), None);
+                        }
+                        if !ui.is_rect_visible(r.translate(offset).expand(42.)) {
+                            continue;
+                        }
+                        let id = ids[idx];
+                        let key = if list {
+                            SlotKey::List(id)
+                        } else {
+                            SlotKey::Card(id, row)
+                        };
+                        targets.push(Slot {
+                            key,
+                            rect: r,
+                            index: idx,
+                        });
+                    }
+                }
+                let mut visuals = self.stage.arrange(
+                    ui.ctx(),
+                    &ids,
+                    list,
+                    visible.size(),
+                    &targets,
+                    rope_height * 3.31,
+                );
+                if pullable {
+                    let available = self.dialog.is_none()
+                        && !Popup::is_any_open(ui.ctx())
+                        && !self.outgoing.active()
+                        && !self.store.data.immersive;
+                    self.ropes.update(ui, &mut visuals, offset, available);
+                }
+                let held = self.ropes.held();
+                for visual in visuals {
+                    let motion::Visual {
+                        pose,
+                        slot,
+                        leaving,
+                    } = visual;
+                    let r = pose.rect.translate(offset);
+                    let mut tile_ui = ui.new_child(UiBuilder::new().id_salt(slot.key).max_rect(r));
+                    if leaving || pose.opacity < 0.3 || held {
+                        tile_ui.disable();
+                    }
+                    tile_ui.set_opacity(pose.opacity);
+                    let id = match slot.key {
+                        SlotKey::Empty => {
+                            self.empty(&tile_ui, r);
+                            continue;
+                        }
+                        SlotKey::Rope(_) => {
+                            self.ropes.paint(tile_ui.painter(), &self.art, slot.key, r);
+                            continue;
+                        }
+                        SlotKey::Card(id, _) | SlotKey::List(id) => id,
+                    };
+                    let Some(entry) = self.store.data.find(id) else {
+                        continue;
+                    };
+                    if let Some(transfer) = &mut self.returning
+                        && transfer.id == id
+                        && !leaving
+                    {
+                        transfer.target = Some(if matches!(slot.key, SlotKey::List(_)) {
+                            center(r.left() + 46., r.center().y, 64., 48.)
+                        } else {
+                            card::image_box(r)
+                        });
+                    }
+                    if entry.kind.image() {
+                        track.insert(id);
+                        if !self.thumbs.contains_key(&id)
+                            && let Ok(img) = self.store.image(id, true)
+                        {
+                            self.thumbs.insert(id, texture(ui.ctx(), "thumbnail", &img));
+                        }
+                    }
+                    let tile = Tile {
+                        entry,
+                        photo: self.thumbs.get(&id),
+                        art: &self.art,
+                        r,
+                        pose,
+                        selected: !leaving && self.focus == Some(slot.index),
+                        pull: self.outgoing.pull(id),
+                        copied_at: self
+                            .copied
+                            .filter(|(key, _)| *key == id)
+                            .map(|(_, time)| time),
+                    };
+                    let op = if matches!(slot.key, SlotKey::List(_)) {
+                        tile.row(&tile_ui)
+                    } else {
+                        tile.hang(&tile_ui, &mut self.ropes.papers)
+                    };
+                    if !leaving && op.is_some() {
+                        cmd = op;
+                    }
+                }
+                ui.set_min_size(vec2(w - 1., height));
+            });
+            let dy = scrolled.state.offset.y;
+            let below = scrolled.content_size.y - visible.height() - dy;
+            if dy > 1. {
+                scroll_fade(
+                    ui.painter(),
+                    &self.art.sky,
+                    screen,
+                    visible.top(),
+                    dy.min(21.),
+                );
+            }
+            if below > 1. {
+                scroll_fade(
+                    ui.painter(),
+                    &self.art.sky,
+                    screen,
+                    visible.bottom(),
+                    -below.min(27.),
+                );
+            }
+        }
+        self.follow_focus = false;
+        // A small warm cache avoids decoding the same photos while typing or
+        // reversing a filter. Evict deleted content immediately.
+        let full = self.thumbs.len() > track.len().max(12);
+        self.thumbs
+            .retain(|id, _| (!full || track.contains(id)) && self.store.data.find(*id).is_some());
+        self.footer(ui, side, screen.bottom() - footer / 2., n);
+        if let Some(action) = cmd {
+            self.operate(action);
+            if let Operation::Mark(_, Some(from)) = action
+                && let Some(editor) = &mut self.editor
+            {
+                editor.open_from_card(ui.ctx(), from);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    fn keyboard(&mut self, ui: &Ui, ids: &[u64], columns: usize) -> Option<Operation> {
+        let ctx = ui.ctx();
+        if self.dialog.is_some() || Popup::is_any_open(ctx) {
+            return None;
+        }
+        let search = Id::new("search");
+        let typing = ctx.memory(|m| m.has_focus(search));
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            ctx.memory_mut(|m| m.request_focus(search));
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
+            self.write(None)
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.query.clear();
+            self.reset();
+            ctx.memory_mut(|m| m.surrender_focus(search));
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        if self.focus.is_some_and(|f| f >= ids.len()) {
+            self.focus = None;
+        }
+        let cur = self.focus.unwrap_or(0);
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            return Some(Operation::Copy(ids[cur]));
+        }
+        if typing {
+            if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                ctx.memory_mut(|m| m.surrender_focus(search));
+                self.focus = Some(0);
+                self.follow_focus = true;
+            }
+            return None;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Space)) {
+            return Some(Operation::Detail(ids[cur]));
+        }
+        if self.focus.is_some() && ctx.input(|i| i.key_pressed(Key::Delete)) {
+            return Some(Operation::Delete(ids[cur]));
+        }
+        for (key, delta) in [
+            (Key::ArrowUp, -(columns as isize)),
+            (Key::ArrowDown, columns as isize),
+            (Key::ArrowLeft, -1),
+            (Key::ArrowRight, 1),
+        ] {
+            if ctx.input(|i| i.key_pressed(key)) {
+                self.focus = Some(if self.focus.is_some() {
+                    cur.saturating_add_signed(delta).min(ids.len() - 1)
+                } else {
+                    0
+                });
+                self.follow_focus = true;
+            }
+        }
+        None
+    }
+    fn header(&mut self, ui: &mut Ui, side: f32, h: f32, frame: &eframe::Frame) {
+        let w = ui.max_rect().width();
+        let end = w - side;
+        let cy = h * 0.5;
+        let p = ui.painter().clone();
+        p.rect_filled(rect(0., 0., w, h), 0, white(237));
+        p.hline(
+            0.0..=w,
+            h,
+            Stroke::new(1_f32, Color32::from_rgba_unmultiplied(65, 100, 139, 23)),
+        );
+        image(&p, &self.art.logo, center(side + 20., cy, 40., 40.));
+        p.text(
+            pos2(side + 50., cy - 1.),
+            Align2::LEFT_CENTER,
+            "Clipline",
+            bold(25.),
+            rgb(0x1a253b),
+        );
+        let search = w * if w < 1000. { 0.43 } else { 0.465 };
+        let sw = (w * 0.327)
+            .min(510.)
+            .min((end - 329. - search) * 2.)
+            .max(167.);
+        let left = side + 161.;
+        let roomy = search - sw * 0.5 - left > 126.;
+        let label_w = if roomy { 116. } else { 38. };
+        let badge = center(left + label_w * 0.5, cy, label_w, 38.);
+        let tap = area(
+            ui,
+            "enter-desktop",
+            badge,
+            &format!("切换桌面模式  {MOD} Shift I"),
+        );
+        let glow = hover(ui.ctx(), tap.id.with("hover"), tap.hovered());
+        p.rect_filled(badge, 12, mix(rgb(0xeaf2ff), rgb(0xd9e8ff), glow));
+        pet::paint(
+            &p,
+            self.store.data.pet,
+            pos2(badge.left() + 19., cy + 1.),
+            31.,
+            pet::Pose {
+                welcome: glow,
+                ..Default::default()
+            },
+        );
+        if roomy {
+            centered(
+                &p,
+                pos2(badge.left() + 73., cy),
+                "桌面模式",
+                14.,
+                rgb(0x2455a9),
+            );
+        }
+        if tap.clicked() {
+            self.switch_mode(ui.ctx(), true);
+        }
+        let focused = ui.memory(|m| m.has_focus(Id::new("search")));
+        let t = hover(ui.ctx(), Id::new("search-focus"), focused);
+        let sr = center(search, cy, sw, 41.);
+        let hit = ui
+            .interact(sr, Id::new("search-outer"), Sense::click())
+            .on_hover_cursor(CursorIcon::Text);
+        let hot = hover(
+            ui.ctx(),
+            hit.id.with("hover"),
+            hit.hovered() || ui.rect_contains_pointer(sr),
+        );
+        if hit.clicked() {
+            ui.memory_mut(|m| m.request_focus(Id::new("search")));
+        }
+        p.rect_filled(sr.expand(t * 3.), 15, BLUE.gamma_multiply(t * 0.1));
+        p.rect_filled(sr, 12, mix(rgb(0xf3f6fa), WHITE, t.max(0.55 * hot)));
+        p.rect_stroke(
+            sr,
+            12,
+            Stroke::new(1_f32, mix(EDGE, BLUE, t.max(0.15 * hot))),
+            StrokeKind::Inside,
+        );
+        icon(
+            &p,
+            "search",
+            sr.left_center() + vec2(21., 0.),
+            18.,
+            mix(DIM, BLUE, t),
+        );
+        let edit = ui.place(
+            rect(sr.left() + 38., cy - 10., sw - 94., 24.),
+            TextEdit::singleline(&mut self.query)
+                .id("search".into())
+                .frame(false)
+                .margin(Margin::ZERO)
+                .font(font(15.))
+                .hint_text(RichText::new("搜索剪贴内容…").color(rgb(0x8795a8)))
+                .desired_width(sw),
+        );
+        if edit.changed() {
+            self.reset();
+        }
+        if !self.query.is_empty() {
+            if tool(
+                ui,
+                center(sr.right() - 21., cy, 28., 28.),
+                "x",
+                "清空搜索",
+                false,
+            ) {
+                self.query.clear();
+                self.reset();
+            }
+        } else if t < 1. && sw > 235. {
+            let mut p = p.clone();
+            p.multiply_opacity(1. - t);
+            let key = center(sr.right() - 31., cy, 45., 23.);
+            p.rect_filled(key, 5, white(216));
+            p.rect_stroke(key, 5, Stroke::new(1_f32, EDGE), StrokeKind::Inside);
+            centered(&p, key.center(), &format!("{MOD} K"), 12., DIM);
+        }
+        if tool(
+            ui,
+            center(end - 15., cy, 36., 36.),
+            "settings",
+            "设置",
+            false,
+        ) {
+            self.dialog = Some(Dialog::Settings);
+        }
+        if tool(
+            ui,
+            center(end - 61., cy, 36., 36.),
+            "pin",
+            "窗口置顶",
+            self.store.data.on_top,
+        ) {
+            self.on_top(ui.ctx());
+        }
+        p.vline(end - 96., cy - 11.0..=cy + 11., Stroke::new(1_f32, EDGE));
+        if button(ui, center(end - 159., cy, 84., 39.), "plus", "添加", WHITE) {
+            self.write(None);
+        }
+        let shot = center(end - 259., cy, 94., 40.);
+        if button(ui, shot, "scan", "截图", BLUE) {
+            self.capture(ui.ctx(), frame);
+        }
+    }
+    fn filters(&mut self, ui: &Ui, side: f32, cy: f32) {
+        use Kind::*;
+        let p = ui.painter();
+        let w = ui.max_rect().width();
+        let compact = w < 1024.;
+        let gap = if compact { 1. } else { 5. };
+        let width = if compact { 74. } else { 87. };
+        let tabs = [
+            (Tab::All, "layout-grid", "全部"),
+            (Tab::Kind(Text), "type", "文本"),
+            (Tab::Kind(Image), "image", "图片"),
+            (Tab::Kind(Shot), "scan", "截图"),
+            (Tab::Kind(Link), "link", "链接"),
+            (Tab::Kind(File), "file-text", "文件"),
+            (Tab::Stars, "star", "收藏"),
+        ];
+        let tab_rect = |i: f32| {
+            rect(
+                side + i * (width + gap) + 12. * (i - 5.).clamp(0., 1.),
+                cy - 18.,
+                width,
+                36.,
+            )
+        };
+        let ctx = ui.ctx();
+        let rule = tab_rect(6.).left() - 6.;
+        p.vline(
+            rule,
+            cy - 10.0..=cy + 10.,
+            Stroke::new(1_f32, rgb(0xadcde3)),
+        );
+        for (idx, (tab, _, _)) in tabs.iter().enumerate() {
+            let r = tab_rect(idx as f32);
+            let res = area(ui, ("tab", idx), r, "");
+            if res.clicked() && self.tab != *tab {
+                self.tab = *tab;
+                self.reset();
+            }
+            let t = hover(ctx, res.id.with("hover"), res.hovered());
+            if t > 0. {
+                p.rect_filled(r, 18, white((t * 138.) as u8));
+            }
+        }
+        let selected = tabs.iter().position(|t| t.0 == self.tab).unwrap_or(0);
+        let cursor = glide(ctx, Id::new("active-filter"), selected as f32, 0.255);
+        let active = tab_rect(cursor);
+        p.add(
+            Shadow {
+                offset: [0, 3],
+                blur: 12,
+                spread: 0,
+                color: BLUE.gamma_multiply(0.22),
+            }
+            .as_shape(active, 18),
+        );
+        p.rect_filled(active, 18, BLUE);
+        p.rect_stroke(
+            active.shrink(0.5),
+            18,
+            Stroke::new(1_f32, white(43)),
+            StrokeKind::Inside,
+        );
+        // Clip the light label at the moving capsule so contrast stays high
+        // even while the indicator passes over the intermediate filters.
+        let on_blue = p.with_clip_rect(active.shrink2(vec2(3., 0.)));
+        for (idx, (_, ic, text)) in tabs.iter().enumerate() {
+            let r = tab_rect(idx as f32);
+            let draw = |p: &Painter, col| {
+                icon(p, ic, r.center() - vec2(19., 0.), 17.5, col);
+                centered(p, r.center() + vec2(12., 0.), text, 15., col);
+            };
+            if !active.contains_rect(r.shrink(5.)) {
+                draw(p, rgb(0x384d63));
+            }
+            if active.intersects(r) {
+                draw(&on_blue, WHITE);
+            }
+        }
+        let group = center(w - side - 41., cy, 82., 38.);
+        p.rect_filled(group, 12, white(155));
+        p.rect_stroke(
+            group,
+            12,
+            Stroke::new(1_f32, white(146)),
+            StrokeKind::Inside,
+        );
+        let list = motion::fade(ctx, Id::new("view-slide"), self.store.data.list, 0.182);
+        let thumb = center(group.left() + 22. + 38. * list, cy, 37., 32.);
+        shadow(p, thumb, 9);
+        p.rect_filled(thumb, 9, WHITE);
+        for (i, (name, tip)) in [("layout-grid", "晾衣绳视图"), ("list", "列表视图")]
+            .into_iter()
+            .enumerate()
+        {
+            let r = center(group.left() + 22. + 38. * i as f32, cy, 37., 32.);
+            let res = area(ui, ("view", i), r, tip);
+            let t = hover(ctx, res.id.with("hot"), res.hovered());
+            let active = if i == 1 { list } else { 1. - list };
+            icon(
+                p,
+                name,
+                r.center(),
+                18.,
+                mix(SUB, BLUE, active.max(t * 0.6)),
+            );
+            if res.clicked() && self.store.data.list != (i == 1) {
+                self.change(|s| s.list = i == 1);
+                self.reset();
+            }
+        }
+        let sort = self.store.data.sort.min(2) as usize;
+        let sr = center(group.left() - 79., cy, 132., 37.);
+        let res = area(ui, "sort", sr, "");
+        let popup = Popup::menu(&res).width(140.).gap(6.);
+        let t = hover(ctx, res.id.with("hot"), res.hovered() || popup.is_open());
+        p.rect_filled(sr, 11, white((173. + t * 75.) as u8));
+        p.rect_stroke(sr, 11, Stroke::new(1_f32, white(147)), StrokeKind::Inside);
+        icon(
+            p,
+            "arrow-down-wide-narrow",
+            sr.left_center() + vec2(20., 0.),
+            18.,
+            SUB,
+        );
+        centered(p, sr.center() + vec2(3., 0.), SORT[sort], 14., INK);
+        let flip = hover(ctx, res.id.with("open"), popup.is_open());
+        let c = sr.right_center() - vec2(18., 0.);
+        let v = 1.9 * (1. - flip * 2.);
+        p.add(Shape::line(
+            vec![c - vec2(4.3, v), c + vec2(0., v), c + vec2(4.3, -v)],
+            Stroke::new(1.6_f32, mix(SUB, BLUE, t)),
+        ));
+        popup.show(|ui| {
+            for (idx, t) in SORT.iter().enumerate() {
+                if ui.selectable_label(idx == sort, *t).clicked() {
+                    self.change(|s| s.sort = idx as u8);
+                    self.reset();
+                    ui.close();
+                }
+            }
+        });
+    }
+    fn empty(&mut self, ui: &Ui, r: Rect) {
+        let p = ui.painter();
+        let c = r.center() - vec2(0., 40.);
+        self.ropes.paint(p, &self.art, SlotKey::Empty, r);
+        let search = !self.query.trim().is_empty();
+        let text = if search {
+            "没有匹配的内容"
+        } else if self.tab == Tab::Stars {
+            "暂时没有收藏"
+        } else {
+            "这里还没有内容"
+        };
+        let hint = if search {
+            "试试更短的关键词"
+        } else if self.tab == Tab::Stars {
+            "点卡片上的星标，把常用内容留在这里"
+        } else {
+            "复制文字或图片，或把图片拖到这里"
+        };
+        p.circle_filled(c, 40., white(195));
+        icon(p, if search { "search" } else { "inbox" }, c, 35., BLUE);
+        centered(p, c + vec2(0., 74.), text, 21., INK);
+        centered(p, c + vec2(0., 108.), hint, 15., SUB);
+        let all = !search && self.tab == Tab::All;
+        if button(
+            ui,
+            center(c.x, c.y + 161., 125., 40.),
+            if all { "plus" } else { "" },
+            if all { "添加内容" } else { "查看全部" },
+            BLUE,
+        ) {
+            if all {
+                self.write(None)
+            } else {
+                self.show_latest()
+            }
+        }
+    }
+    fn footer(&mut self, ui: &Ui, side: f32, y: f32, n: usize) {
+        let p = ui.painter();
+        let on = self.store.data.monitoring;
+        let w = ui.max_rect().width();
+        let r = center(side + 71., y, 146., 31.);
+        let res = area(ui, "monitor", r, if on { "暂停监听" } else { "恢复监听" });
+        let t = hover(ui.ctx(), res.id.with("hot"), res.hovered());
+        let active = motion::fade(ui.ctx(), res.id.with("active"), on, 0.18);
+        p.rect_filled(r, 10, white((t * 190.) as u8));
+        let led = pos2(side + 8., y);
+        let light = mix(GOLD, rgb(0x20b986), active);
+        p.circle_filled(led, 7. + 2. * t, light.gamma_multiply(0.13));
+        p.circle_filled(led, 4.3, light);
+        label(
+            p,
+            pos2(side + 22., y),
+            if on {
+                "剪贴板监听中"
+            } else {
+                "已暂停监听"
+            },
+            13.5,
+            SUB,
+        );
+        icon(
+            p,
+            if on { "pause" } else { "play" },
+            pos2(side + 119., y),
+            14.,
+            SUB,
+        );
+        p.vline(
+            side + 144.,
+            y - 7.0..=y + 7.,
+            Stroke::new(1_f32, rgb(0xb4c6d8)),
+        );
+        label(p, pos2(side + 161., y), &format!("共 {n} 条"), 13.5, SUB);
+        if res.clicked() {
+            self.monitor()
+        }
+        let mut x = w - side;
+        for (key, text) in [
+            (&format!("{MOD} Shift A")[..], "截图"),
+            (&format!("{MOD} Shift V")[..], "唤起"),
+            ("Enter", "复制"),
+            ("Space", "预览"),
+        ] {
+            x -= 28.;
+            label(p, pos2(x, y), text, 13., SUB);
+            let tw = p.layout_no_wrap(key.into(), font(11.8), SUB).size().x + 13.;
+            x -= tw + 7.;
+            let keycap = rect(x, y - 10., tw, 21.);
+            p.rect_filled(keycap, 5, white(180));
+            p.rect_stroke(
+                keycap,
+                5,
+                Stroke::new(1_f32, rgb(0xcbdce9)),
+                StrokeKind::Inside,
+            );
+            centered(p, keycap.center(), key, 11.8, SUB);
+            x -= 20.;
+        }
+    }
+}

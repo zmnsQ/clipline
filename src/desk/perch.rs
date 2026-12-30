@@ -1,0 +1,861 @@
+//! Rope visits are decisions at rest, not a repeating animation track.
+//! Ballistic flight, contact impulses and the hanging load share a clock.
+use super::{string::Line, *};
+use crate::{motion::smooth, pet::Action};
+use fastrand::Rng;
+mod balance;
+mod placement;
+use placement::Placement;
+
+pub(super) fn floor(height: f32, home: f32) -> f32 {
+    home.max((height * 0.72).min(650.)).min(height - 126.)
+}
+
+#[derive(Default)]
+pub(super) struct Visits {
+    rng: Rng,
+    next: f64,
+    last_x: Option<f32>,
+    pub(super) request: Option<Call>,
+    visit: Option<Visit>,
+    picture: Option<Picture>,
+    ringing: bool,
+    pulling: bool,
+    released: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Call {
+    Play,
+    Sleep,
+}
+
+#[derive(Clone, Copy)]
+struct Flight {
+    from: Pos2,
+    to: Pos2,
+    start: f64,
+    duration: f32,
+    gravity: f32,
+}
+
+impl Flight {
+    fn new(from: Pos2, to: Pos2, start: f64, g: f32) -> Self {
+        // Solve the two halves at the apex, leaving headroom under the
+        // top edge. Scale time for unusually long horizontal jumps.
+        let peak = 46_f32.min(from.y.min(to.y) - 9.);
+        let span = (from.y - peak).sqrt() + (to.y - peak).sqrt();
+        let duration = (span * (2. / g).sqrt())
+            .max((to.x - from.x).abs() / 1240.)
+            .max(0.49);
+        Self {
+            from,
+            to,
+            start,
+            duration,
+            gravity: 2. * (span / duration).powi(2),
+        }
+    }
+    fn end(self) -> f64 {
+        self.start + self.duration as f64
+    }
+    fn velocity(self, t: f32) -> f32 {
+        (self.to.y - self.from.y) / self.duration + self.gravity * self.duration * (t - 0.5)
+    }
+    fn sample(self, now: f64) -> Picture {
+        let t = ((now - self.start) as f32 / self.duration).clamp(0., 1.);
+        let mut at = self.from.lerp(self.to, t);
+        at.y -= 0.5 * self.gravity * self.duration.powi(2) * t * (1. - t);
+        let right = self.to.x > self.from.x;
+        let bank = if right { 1. } else { -1. };
+        let dive = smooth((t - 0.50) / 0.055);
+        let size = (110. + 6. * (std::f32::consts::PI * t).sin()).min((at.y - 1.) * 1.94);
+        Picture {
+            at,
+            right,
+            angle: bank * (self.velocity(t) / 5500.).clamp(-0.18, 0.16),
+            width: size * (0.84 + 0.16 * dive),
+            a: Action::Leap,
+            b: Action::Dive,
+            blend: dive,
+            sleep: 0.,
+        }
+    }
+}
+
+// Releasing a carried pet starts in contact. It never goes through the
+// on-ground crouch or flight used for a spontaneous jump.
+#[derive(Clone, Copy)]
+enum Arrival {
+    Jump(Flight),
+    Placed(Placement),
+}
+
+fn weight(kind: u8) -> f32 {
+    [0.94, 0.91, 1.09, 1.025][kind.min(3) as usize]
+}
+
+struct Tap {
+    at: f32,
+    force: f32,
+}
+struct Visit {
+    balance: balance::Balance,
+    start: f64,
+    arrival: Arrival,
+    x: f32,
+    down: Option<Flight>,
+    weight: f32,
+    width: f32,
+    target: Option<u64>,
+    contact: bool,
+    pushed: bool,
+    right: bool,
+    taps: Vec<Tap>,
+    hit: usize,
+    bed: f32,
+    leave: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Picture {
+    at: Pos2,
+    right: bool,
+    angle: f32,
+    width: f32,
+    a: Action,
+    b: Action,
+    blend: f32,
+    sleep: f32,
+}
+
+impl Picture {
+    fn bounds(self, frame: Action) -> Rect {
+        // Match the shoulders in the two batting poses. The paw reaches
+        // out beyond the edge of the torso on the last cel.
+        let (dx, dy, aspect) = match frame {
+            Action::Leap => (0., 0., 1.13),
+            Action::Dive => (0., 0., 0.98),
+            Action::Rest => (0., 0., 0.785),
+            Action::Bat => (0.055, 0.095, 0.96),
+            Action::Crouch => (0., 0., 0.824),
+            Action::Nap => (0., 0., 0.769),
+            Action::Hold => (0., 0., 336. / 270.),
+            Action::Hang => (0., 0., 325. / 270.),
+            Action::Fall => (0., 0., 334. / 296.),
+            Action::Flop => (0., 0., 246. / 308.),
+        };
+        let shift = vec2(if self.right { dx } else { -dx }, dy) * self.width;
+        Rect::from_center_size(self.at + shift, vec2(self.width, self.width * aspect))
+    }
+
+    fn paint(self, p: &Painter, player: &pet::Player, kind: u8) {
+        // During the fast flick the foreleg exchanges on contact, without
+        // superimposing two paws. The torso continues to lean and recover.
+        let blend = if matches!(self.b, Action::Bat) {
+            f32::from(self.blend > 0.43)
+        } else {
+            self.blend
+        };
+        for (frame, alpha) in [(self.a, 1. - blend * blend), (self.b, blend)] {
+            if alpha > 0.001 {
+                let mut painter = p.clone();
+                painter.multiply_opacity(alpha);
+                player.action(
+                    &painter,
+                    kind,
+                    frame,
+                    self.bounds(frame),
+                    self.right,
+                    self.angle,
+                );
+            }
+        }
+        if self.sleep > 0. {
+            let side = if self.right { -1. } else { 1. };
+            for i in 0..3 {
+                let n = i as f32;
+                let alpha = smooth(self.sleep * 1.7 - n * 0.35);
+                let pt = self.at + vec2(side * (47. + 12. * n), -17. - 13. * n + 7. * (1. - alpha));
+                let font = bold(12. + n * 2.5);
+                for (dy, color) in [(1.4, rgb(0x344f74)), (0., WHITE)] {
+                    p.text(
+                        pt + vec2(0., dy),
+                        Align2::CENTER_CENTER,
+                        "Z",
+                        font.clone(),
+                        color.gamma_multiply(alpha),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Visits {
+    // An expired timer must not steal the drop target as soon as the user
+    // closes the picker, finishes a throw or starts reaching for a file.
+    fn idle_due(&mut self, now: f64, interacting: bool) -> bool {
+        if self.next == 0. {
+            self.next = now + 7. + self.rng.f64() * 13.;
+        }
+        if interacting {
+            self.next = self.next.max(now + 12.);
+        }
+        now >= self.next
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.visit.is_some()
+    }
+    pub(super) fn center_angle(&self) -> Option<(Pos2, f32)> {
+        self.picture.map(|p| (p.at, p.angle))
+    }
+
+    pub(super) fn extended(&self) -> bool {
+        self.active() || self.ringing || self.pulling
+    }
+    pub(super) fn falling(&self) -> bool {
+        self.visit
+            .as_ref()
+            .is_some_and(|v| v.balance.fall.is_some())
+    }
+    pub(super) fn hit(&self, at: Pos2) -> Rect {
+        self.picture.map_or_else(
+            || companion::pet_rect(at),
+            |pose| pose.bounds(pose.a).union(pose.bounds(pose.b)).expand(3.),
+        )
+    }
+    pub(super) fn show(
+        &self,
+        p: &Painter,
+        player: &pet::Player,
+        kind: u8,
+        hits: &mut Vec<Rect>,
+    ) -> bool {
+        let Some(pose) = self.picture else {
+            return false;
+        };
+        let mut region = self.hit(pose.at).expand(12.);
+        if pose.sleep > 0. {
+            region = region.union(Rect::from_center_size(pose.at, vec2(166., 119.)))
+        }
+        hits.push(region);
+        pose.paint(p, player, kind);
+        true
+    }
+
+    pub(super) fn interrupt(&mut self, now: f64) {
+        self.request = None;
+        self.released = None;
+        self.pulling = false;
+        if self.active() {
+            self.finish(now);
+        }
+    }
+
+    fn choose(
+        &mut self,
+        now: f64,
+        width: f32,
+        start: Pos2,
+        slots: &[Slot],
+        call: Option<Call>,
+        kind: u8,
+    ) {
+        let rng = &mut self.rng;
+        // A gap is within reach of either neighbouring sheet. On a sparse
+        // line the outer edge of the last card is a valid perch too.
+        let mut choices = Vec::new();
+        for slot in slots {
+            let SlotKey::Card(id, _) = slot.key else {
+                continue;
+            };
+            for dir in [-1., 1.] {
+                let x = slot.rect.center().x + dir * (slot.rect.width() / 2. + 17.);
+                if (0.155 * width..0.844 * width).contains(&x) {
+                    choices.push((x, Some(id), dir < 0.));
+                }
+            }
+        }
+        if choices.is_empty() {
+            choices.push((width * (0.34 + 0.32 * rng.f32()), None, rng.bool()));
+        }
+        // Prefer a reachable nearby gap and avoid the previous perch.
+        let closest = choices
+            .iter()
+            .map(|p| (p.0 - start.x).abs())
+            .fold(f32::INFINITY, f32::min);
+        choices.retain(|p| (p.0 - start.x).abs() <= (closest + 590.).max(1050.));
+        if let Some(last) = self.last_x
+            && choices.iter().any(|p| (p.0 - last).abs() > 100.)
+        {
+            choices.retain(|p| (p.0 - last).abs() > 100.);
+        }
+        let (gap, target, right) = choices[rng.usize(..choices.len())];
+        let x = gap + (rng.f32() - 0.5) * 12.;
+        self.last_x = Some(x);
+        let outcome = rng.f32();
+        let nap = target.is_none()
+            || match call {
+                Some(Call::Sleep) => true,
+                Some(Call::Play) => false,
+                None => outcome < 0.58,
+            };
+        let bat = target.is_some() && (!nap || call.is_none() && outcome > 0.44);
+        let mut taps = Vec::new();
+        let mut end = 0.;
+        if bat {
+            let amount = if rng.bool() { 1 } else { rng.usize(2..=3) };
+            for _ in 0..amount {
+                end += 0.72 + 0.46 * rng.f32();
+                // A leftward push makes a positive angle in screen space.
+                let force = (0.80 + rng.f32() * 0.52) * if right { -1. } else { 1. };
+                taps.push(Tap { at: end, force });
+            }
+        }
+        let bed = if nap {
+            end + 0.72 + rng.f32() * 0.47
+        } else {
+            f32::INFINITY
+        };
+        let leave = if nap {
+            bed + 9. + rng.f32() * 7.
+        } else {
+            (end + 0.98 + rng.f32() * 0.5).max(2.38)
+        };
+        let up = Flight::new(
+            start,
+            pos2(x, (Line::y(width, x) + 6.).max(54.)),
+            now + 0.28 + 0.14 * rng.f64(),
+            2050. + rng.f32() * 430.,
+        );
+        self.visit = Some(Visit {
+            balance: Default::default(),
+            start: now,
+            arrival: Arrival::Jump(up),
+            x,
+            width,
+            target,
+            right,
+            taps,
+            bed,
+            leave,
+            down: None,
+            hit: 0,
+            contact: false,
+            pushed: false,
+            weight: weight(kind),
+        });
+    }
+    fn finish(&mut self, now: f64) {
+        // Even a perfectly still loaded line must wake when the pet is
+        // picked up, or an incoming file interrupts a nap.
+        self.ringing = true;
+        self.visit = None;
+        self.picture = None;
+        self.next = now + 32. + self.rng.f64() * 52.;
+    }
+}
+
+impl Visit {
+    fn contact_time(&self) -> f64 {
+        match self.arrival {
+            Arrival::Jump(up) => up.end(),
+            Arrival::Placed(_) => self.start,
+        }
+    }
+
+    fn age(&self, now: f64) -> f32 {
+        (now - self.contact_time()) as f32
+    }
+
+    fn load(&self, now: f64) -> Option<(f32, f32)> {
+        // First advance any old, unloaded motion up to the actual placement
+        // time. Otherwise an idle line can integrate 100 ms of weight at once.
+        let attached = match self.arrival {
+            Arrival::Jump(_) => self.age(now) >= 0.,
+            Arrival::Placed(_) => self.contact,
+        };
+        (attached && self.down.is_none() && self.balance.fall.is_none())
+            .then_some((self.x, self.weight))
+    }
+
+    fn perched(&self, line: &Line, age: f32) -> Picture {
+        let x = self.x;
+        let surface = |at: f32| Line::y(self.width, at) + line.offset(at);
+        let settle = smooth(age / 0.24);
+        let tilt = ((surface(x + 30.) - surface(x - 30.)) / 60.)
+            .atan()
+            .clamp(-0.21, 0.21);
+        let sleep = smooth((age - self.bed) / 0.30) * smooth((self.leave - age) / 0.52);
+        let mut reach = 0_f32;
+        let mut gather = 0_f32;
+        for tap in &self.taps {
+            let t = age - tap.at;
+            gather = gather.max(smooth((t + 0.35) / 0.16) * smooth(-t / 0.19));
+            reach = reach.max(smooth((t + 0.16) / 0.125) * smooth((0.26 - t) / 0.20));
+        }
+        let dir = if self.right { 1. } else { -1. };
+        let lean = reach * 0.12 - gather * 0.095;
+        let nudge = 7. * reach - 4. * gather;
+        let width = 108. + 5. * settle;
+        let launch = smooth((age - self.leave + 0.26) / 0.16) * smooth((self.leave - age) / 0.10);
+        let y = surface(x) + 6. - settle * (25. + 15. * sleep) + nudge + 6. * launch;
+        let mut pose = Picture {
+            at: pos2(x + line.shift(x).x + dir * nudge, y.max(46.)),
+            right: self.right,
+            angle: tilt * 0.64 + dir * lean + self.balance.lean(),
+            width,
+            a: Action::Rest,
+            b: if sleep > 0. { Action::Nap } else { Action::Bat },
+            blend: sleep.max(reach),
+            sleep: smooth((age - self.bed - 0.10) / 0.56) * sleep,
+        };
+        match self.arrival {
+            Arrival::Jump(up) if age < 0.10 => {
+                pose.at.y += (up.to.y - Line::y(self.width, x) - 6.) * (1. - settle);
+                pose.a = Action::Dive;
+                pose.b = Action::Rest;
+                pose.blend = smooth(age / 0.10);
+                if pose.blend < 0.5 {
+                    pose.right = up.from.x < x;
+                }
+            }
+            Arrival::Placed(placement) if age < 0.45 => {
+                let anchor = pos2(x + line.shift(x).x, surface(x));
+                return placement.settle(pose, anchor, age);
+            }
+            _ => {}
+        }
+        pose
+    }
+
+    fn frame(&mut self, line: &mut Line, home: Pos2, now: f64, recall: bool) -> (Picture, f32) {
+        if let Some(flight) = self.down {
+            let mut pic = flight.sample(now);
+            let landed = (now - flight.end()) as f32;
+            if landed >= 0. {
+                let compression = smooth(landed / 0.09) * smooth((0.23 - landed) / 0.14);
+                pic.at.y += 7. + 8. * compression;
+                pic.a = Action::Dive;
+                pic.b = Action::Crouch;
+                pic.blend = smooth(landed / 0.08);
+                pic.width = 116. + 6. * compression;
+                pic.angle *= 1. - pic.blend;
+            }
+            return (pic, 0.);
+        }
+        let age = self.age(now);
+        if let Arrival::Jump(up) = self.arrival
+            && age < 0.
+        {
+            if now >= up.start {
+                return (up.sample(now), 0.);
+            }
+            let t = smooth(1. - (up.start - now) as f32 / 0.27);
+            let right = up.to.x > up.from.x;
+            return (
+                Picture {
+                    at: up.from + vec2(0., 14. * t),
+                    width: 123.,
+                    angle: 0.,
+                    right,
+                    a: Action::Crouch,
+                    b: Action::Crouch,
+                    blend: 0.,
+                    sleep: 0.,
+                },
+                0.,
+            );
+        }
+        if !self.contact {
+            self.contact = true;
+            let impact = match self.arrival {
+                Arrival::Jump(up) => up.velocity(1.),
+                Arrival::Placed(p) => p.impact(line.velocity(self.x)),
+            };
+            line.land(self.x, impact * self.weight);
+        }
+        if recall {
+            self.leave = self.leave.min(age.max(0.25) + 0.48);
+            self.taps.truncate(self.hit);
+        }
+        while let Some(tap) = self.taps.get(self.hit)
+            && age >= tap.at
+        {
+            // Never replay an old swat after OS sleep or during a page change.
+            if age - tap.at < 0.22
+                && let Some(id) = self.target
+            {
+                line.tap(id, tap.force);
+            }
+            self.hit += 1;
+        }
+        let pose = self.perched(line, age);
+        if !self.pushed && age >= self.leave - 0.13 {
+            self.pushed = true;
+            line.land(self.x, 185. * self.weight);
+        }
+        if age >= self.leave {
+            self.down = Some(Flight::new(
+                pose.at,
+                home,
+                now,
+                match self.arrival {
+                    Arrival::Jump(up) => up.gravity.clamp(1800., 2550.),
+                    Arrival::Placed(_) => 2220.,
+                },
+            ));
+        }
+        let wait = if pose.sleep >= 1. {
+            (self.leave - age - 0.55).max(0.)
+        } else {
+            0.
+        };
+        (pose, wait)
+    }
+}
+
+impl App {
+    pub(super) fn rope_pet(
+        &mut self,
+        ctx: &Context,
+        frame: &eframe::Frame,
+        home: Pos2,
+        hover: bool,
+        slots: &[Slot],
+        width: f32,
+    ) -> Pos2 {
+        let now = self.clock;
+        let before = self.desk.visits.extended();
+        let was_falling = self.desk.visits.falling();
+        let pulling = self.desk.tug.held();
+        let released = self.desk.visits.pulling && !pulling;
+        if released {
+            self.desk.visits.released = Some(now);
+        }
+        self.desk.visits.pulling = pulling;
+        let recent = pulling || self.desk.visits.released.is_some_and(|t| now - t < 1.4);
+        let enabled = motion::enabled(ctx) && !self.store.data.pet_still;
+        let request = self.desk.visits.request.take().or_else(|| {
+            ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    Event::Key {
+                        key: Key::J,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt && !modifiers.command && !modifiers.ctrl => {
+                        Some(if modifiers.shift {
+                            Call::Sleep
+                        } else {
+                            Call::Play
+                        })
+                    }
+                    _ => None,
+                })
+            })
+        });
+        let locked = self.desk.grab.is_some()
+            || self.desk.aim
+            || self.desk.parcel.is_some()
+            || self
+                .desk
+                .play
+                .is_some_and(|t| now - t < play::DURATION as f64)
+            || self.desk.pat.is_some_and(|t| now - t < 1.32)
+            || self.outgoing.active();
+        let area = self.desk.area.unwrap_or_else(|| ctx.screen_rect());
+        let mut ground = home;
+        let mut recall = false;
+        if let Some(visit) = &mut self.desk.visits.visit {
+            let at = self.desk.visits.picture.map_or(home, |p| p.at);
+            let pointer = self.desk.life.on_rope(ctx, area, at);
+            let drag_near =
+                !pulling && pointer.is_some_and(|s| s.drag && s.down && s.pos.distance(at) < 216.);
+            if locked || !enabled || hover || drag_near || self.desk.folded {
+                self.desk.visits.finish(now);
+                self.desk.life.resume(home, at, now);
+                self.desk.check_at = 0.;
+            } else {
+                recall = request.is_some()
+                    || (!recent
+                        && pointer.is_some_and(|s| {
+                            visit.can_recall(now, s.pos)
+                                && s.pos.distance(at) < 108.
+                                && !s.down
+                                && tug::nearest(rect(0., 21., width, 38.), &self.desk.line, s.pos).1
+                                    > 45.
+                        }));
+            }
+        }
+        if !self.desk.visits.active() {
+            ground = self.animate_pet(ctx, frame, home, hover);
+            if enabled && !self.desk.folded && width >= 550. {
+                let visits = &mut self.desk.visits;
+                let interacting = locked
+                    || recent
+                    || hover
+                    || self.desk.picker
+                    || self.desk.life.pose.expecting
+                    || ctx.input(|i| {
+                        i.pointer.any_down()
+                            || i.pointer
+                                .hover_pos()
+                                .is_some_and(|p| p.y < HEIGHT || p.distance(ground) < 170.)
+                    });
+                let automatic = visits.idle_due(now, interacting) && self.desk.life.may_visit();
+                if !locked
+                    && !hover
+                    && (request.is_some() || automatic)
+                    && !ctx.input(|i| i.pointer.any_down())
+                {
+                    self.desk.picker = false;
+                    self.desk.pat = None;
+                    visits.choose(now, width, ground, slots, request, self.store.data.pet);
+                } else if visits.next > now {
+                    ctx.request_repaint_after(Duration::from_secs_f64(visits.next - now));
+                }
+            }
+        }
+        let visits = &mut self.desk.visits;
+        let line = &mut self.desk.line;
+        if visits.extended() || released {
+            let pegs: Vec<_> = slots
+                .iter()
+                .filter_map(|s| match s.key {
+                    SlotKey::Card(id, _) => Some((id, s.rect.center().x)),
+                    _ => None,
+                })
+                .collect();
+            let load = visits.visit.as_ref().and_then(|v| v.load(now));
+            visits.ringing = line.update_tracking(now, width, &pegs, load, |t, velocity| {
+                if let Some(v) = &mut visits.visit
+                    && v.age(t) > 0.24
+                {
+                    v.balance.sample(t, velocity, recent);
+                }
+            });
+            if visits.ringing {
+                ctx.request_repaint_after(Duration::from_secs_f32(1. / 45.));
+            }
+            if let Some(visit) = &mut visits.visit {
+                let finished = visit.down.is_some_and(|f| now >= f.end() + 0.23)
+                    || visit.balance.fall.as_ref().is_some_and(|f| f.done(now))
+                    || (width - visit.width).abs() > 1.;
+                if finished {
+                    let landing = visit.balance.fall.as_ref().map(|f| f.landing);
+                    visits.finish(now);
+                    if let Some(at) = landing {
+                        self.desk.life.land(home, at, now);
+                        self.desk.check_at = 0.;
+                        ground = at;
+                    } else {
+                        self.desk.life.rest(home, now);
+                    }
+                    ctx.request_repaint();
+                } else {
+                    if let Some(id) = visit.target
+                        && !pegs
+                            .iter()
+                            .any(|&(key, x)| key == id && (x - visit.x).abs() < 170.)
+                    {
+                        recall = true;
+                    }
+                    let age = visit.age(now);
+                    let reaction = if age > 0.24 && visit.down.is_none() {
+                        let x = visit.x;
+                        let anchor = pos2(x, Line::y(width, x)) + line.shift(x);
+                        let reaction = visit.balance.respond(now, anchor, area.size(), home);
+                        if pulling || visit.balance.holding() {
+                            visit.leave = visit.leave.max(age + 1.6);
+                        }
+                        if reaction.is_some() {
+                            visit.taps.truncate(visit.hit);
+                            if visit.bed.is_finite() {
+                                visit.bed = age + 1.05;
+                            }
+                        }
+                        reaction
+                    } else {
+                        None
+                    };
+                    let (pic, delay) = if let Some(pose) = reaction {
+                        (pose, 0.)
+                    } else {
+                        visit.frame(line, home, now, recall)
+                    };
+                    // Let the usual pet controls fade out during the crouch
+                    // and back in only once the feet have settled at home.
+                    if let Arrival::Jump(up) = visit.arrival
+                        && now - visit.start < 0.185
+                    {
+                        ground = up.from;
+                        visits.picture = None;
+                    } else {
+                        ground = pic.at;
+                        visits.picture = Some(pic);
+                    }
+                    self.desk.life.pose = life::Acting {
+                        frame: pet::Frame::Drowsy,
+                        quiet: true,
+                        ..Default::default()
+                    };
+                    ctx.request_repaint_after(Duration::from_secs_f32(delay.max(1. / 45.)));
+                }
+            }
+        }
+        if before != visits.extended() || was_falling != visits.falling() {
+            self.desk.check_at = 0.;
+            ctx.request_repaint();
+        }
+        ground
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn slots(width: f32) -> Vec<Slot> {
+        let layout = Layout::new(width);
+        (0..layout.count)
+            .map(|i| layout.slot(i, i as u64 + 1))
+            .collect()
+    }
+    #[test]
+    fn interaction_defers_an_overdue_visit_without_shortening_a_long_rest() {
+        let mut planner = Visits {
+            next: 7.,
+            ..Default::default()
+        };
+        assert!(!planner.idle_due(9., true));
+        assert!(!planner.idle_due(11., false));
+        assert!(!planner.idle_due(19., true));
+        assert!(!planner.idle_due(30., false));
+        assert!(planner.idle_due(31., false));
+        planner.finish(32.);
+        let scheduled = planner.next;
+        assert!(!planner.idle_due(33., true));
+        assert_eq!(planner.next, scheduled);
+    }
+
+    #[test]
+    fn ballistic_arc_matches_both_endpoints_and_lands_falling() {
+        for h in [122., 550., 1250.] {
+            let home = pos2(108., h);
+            let peg = pos2(1260., 56.);
+            for (from, to) in [(home, peg), (peg, home)] {
+                let jump = Flight::new(from, to, 3.5, 2140.);
+                assert_eq!(jump.sample(jump.start).at, from);
+                assert!(jump.sample(jump.end()).at.distance(to) < 0.001);
+                assert!(jump.velocity(0.) < 0. && jump.velocity(1.) > 0.);
+                let s = jump.duration as f64 / 64.;
+                let pts: Vec<_> = (0..=64)
+                    .map(|i| jump.sample(jump.start + i as f64 * s).at)
+                    .collect();
+                assert!(pts.iter().all(|p| p.y >= 45.99));
+                for chunk in pts.windows(3) {
+                    let accel = chunk[2] - chunk[1] - (chunk[1] - chunk[0]);
+                    assert!(accel.x.abs() < 0.001);
+                    assert!((accel.y - jump.gravity * s.powi(2) as f32).abs() < 0.001);
+                }
+            }
+        }
+    }
+    #[test]
+    fn visits_vary_and_never_swat_an_empty_line() {
+        for w in [850., 1440., 3840.] {
+            let mut planner = Visits {
+                rng: Rng::with_seed(45),
+                ..Default::default()
+            };
+            let cards = slots(w);
+            let mut outcomes = [false; 3];
+            let mut prev: Option<f32> = None;
+            for round in 0..120 {
+                planner.choose(
+                    100. * round as f64,
+                    w,
+                    pos2(w - 108., 122.),
+                    &cards,
+                    None,
+                    2,
+                );
+                let visit = planner.visit.as_ref().unwrap();
+                let x = visit.x;
+                if let Some(previous) = prev {
+                    assert!((x - previous).abs() > 90.);
+                }
+                prev = Some(x);
+                let id = visit.target.unwrap();
+                let r = cards[id as usize - 1].rect;
+                let edge = if visit.right { r.left() } else { r.right() };
+                assert!((10.0..24.0).contains(&(edge - x).abs()));
+                assert!(
+                    visit
+                        .taps
+                        .iter()
+                        .all(|t| t.at < visit.leave && t.force.abs() <= 1.32)
+                );
+                outcomes[if visit.taps.is_empty() {
+                    0
+                } else if visit.bed.is_finite() {
+                    1
+                } else {
+                    2
+                }] = true;
+            }
+            assert!(outcomes.into_iter().all(|v| v));
+            planner.choose(0., w, pos2(108., 122.), &[], Some(Call::Play), 0);
+            let v = planner.visit.unwrap();
+            assert!(v.target.is_none() && v.taps.is_empty() && v.bed.is_finite());
+        }
+    }
+    #[test]
+    fn a_swat_is_one_impulse_at_contact_even_with_uneven_frames() {
+        let mut visits = Visits::default();
+        let home = pos2(1120., 620.);
+        visits.choose(0., 1440., home, &slots(1440.), Some(Call::Play), 1);
+        let mut v = visits.visit.unwrap();
+        let mut line = Line::default();
+        let id = v.target.unwrap();
+        let t = v.contact_time() + v.taps[0].at as f64;
+        let pegs = [(id, 400.)];
+        line.update(t - 0.03, 1440., &pegs, None);
+        v.frame(&mut line, home, t - 0.03, false);
+        assert_eq!(v.hit, 0);
+        for _ in 0..4 {
+            v.frame(&mut line, home, t + 0.01, false);
+            assert_eq!(v.hit, 1);
+        }
+        line.update(t + 0.08, 1440., &pegs, None);
+        assert_eq!(line.angle(id).signum(), v.taps[0].force.signum());
+    }
+    #[test]
+    fn sleeping_has_one_deadline_and_an_interruption_releases_the_load() {
+        let mut visits = Visits::default();
+        let home = pos2(1120., 620.);
+        visits.choose(0., 1440., home, &slots(1440.), Some(Call::Sleep), 1);
+        let v = visits.visit.as_mut().unwrap();
+        let t = v.contact_time() + v.bed as f64 + 3.;
+        let x = v.x;
+        let mut line = Line::default();
+        for n in 0..=180 {
+            line.update(t - 3. + n as f64 / 60., 1440., &[], Some((x, v.weight)));
+        }
+        assert!(line.offset(x) > 36.);
+        let (pic, wait) = v.frame(&mut line, home, t, false);
+        assert_eq!(pic.sleep, 1.);
+        assert!(wait >= 5.);
+        assert_eq!(v.frame(&mut line, home, t + 0.2, true).1, 0.);
+        visits.finish(t + 0.24);
+        assert!(!visits.active() && visits.extended());
+        for n in 0..=240 {
+            visits.ringing = line.update(t + 0.24 + n as f64 / 60., 1440., &[], None);
+        }
+        assert!(!visits.extended());
+        assert_eq!(line.offset(x), 0.);
+    }
+}

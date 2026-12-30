@@ -1,0 +1,614 @@
+//! The desktop strip reuses the main GL surface and its existing textures.
+//! Temporarily restore the normal window for dialogs and the image editor.
+use super::*;
+use crate::{
+    card::Tile,
+    motion::{self, Key as SlotKey, Slot},
+    platform::desktop::{self, HitTest},
+};
+use egui::*;
+use std::path::PathBuf;
+mod carry;
+mod companion;
+mod life;
+mod lift;
+mod perch;
+mod play;
+pub(crate) mod string;
+pub(crate) mod tug;
+
+pub(super) const HEIGHT: f32 = 306.;
+// Time from release at the animal, through the airborne arc, to the peg.
+const THROW: f32 = 0.46;
+const LAND: f32 = 1.16;
+const SETTLED: f32 = LAND + 0.85;
+pub(super) const GUTTER: f32 = 202.;
+struct Window {
+    origin: Pos2,
+    size: Vec2,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+pub(super) struct Parcel {
+    pub ids: Vec<u64>,
+    pub start: f64,
+    pub origin: Pos2,
+    pub skipped: usize,
+}
+impl Parcel {
+    fn age(&self, clock: f64) -> f32 {
+        (clock - self.start) as f32
+    }
+}
+#[derive(Default)]
+pub(super) struct Desk {
+    saved: Option<Window>,
+    life: life::Life,
+    visits: perch::Visits,
+    line: string::Line,
+    tug: tug::Tug,
+    paper: Vec<card::Paper>,
+    player: pet::Player,
+    hit: HitTest,
+    stage: motion::Stage,
+    page: usize,
+    folded: bool,
+    picker: bool,
+    last_scroll: f64,
+    parcel: Option<Parcel>,
+    greeting: Option<f64>,
+    pat: Option<f64>,
+    play: Option<f64>,
+    aim: bool,
+    destination: Option<Pos2>,
+    grab: Option<lift::Lift>,
+    surface_height: f32,
+    area: Option<Rect>,
+    check_at: f64,
+}
+
+impl Desk {
+    pub(super) fn reveal_latest(&mut self) {
+        self.page = 0;
+        self.folded = false;
+        self.picker = false;
+    }
+
+    fn pet_center(&self, normalized: Option<[f32; 2]>) -> Pos2 {
+        let size = self.area.map_or(vec2(1340., HEIGHT), |r| r.size());
+        position(size, normalized.unwrap_or([1., 0.]))
+    }
+    fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
+        let work = desktop::work_area(frame, ctx);
+        let height = if self.grab.is_some() || self.aim || self.destination.is_some() {
+            work.height() - 1.
+        } else {
+            let home = position(work.size(), pet.unwrap_or([1., 0.]));
+            (self.life.travel_bottom(home) + 142.)
+                .ceil()
+                .max(if self.visits.falling() {
+                    perch::floor(work.height(), home.y) + 148.
+                } else if self.visits.extended() {
+                    475.
+                } else {
+                    HEIGHT
+                })
+                .min(work.height() - 1.)
+        };
+        if self.area != Some(work) || self.surface_height != height {
+            ctx.send_viewport_cmd(View::InnerSize(vec2(work.width(), height)));
+            ctx.send_viewport_cmd(View::OuterPosition(work.min));
+            self.area = Some(work);
+            self.surface_height = height;
+            ctx.request_repaint();
+        }
+        self.check_at = ctx.input(|i| i.time) + 4.;
+    }
+    pub(super) fn sync(
+        &mut self,
+        ctx: &Context,
+        frame: &eframe::Frame,
+        active: bool,
+        on_top: bool,
+        pet: Option<[f32; 2]>,
+    ) {
+        if active && self.saved.is_none() {
+            let prev = ctx.input(|i| {
+                let v = i.viewport();
+                Window {
+                    origin: v
+                        .outer_rect
+                        .or(v.inner_rect)
+                        .map(|r| r.min)
+                        .unwrap_or(pos2(24., 60.)),
+                    size: v
+                        .inner_rect
+                        .map(|r| r.size())
+                        .unwrap_or(i.screen_rect().size()),
+                    maximized: v.maximized.unwrap_or(false),
+                    fullscreen: v.fullscreen.unwrap_or(false),
+                }
+            });
+            if prev.fullscreen {
+                ctx.send_viewport_cmd(View::Fullscreen(false));
+            }
+            if prev.maximized {
+                ctx.send_viewport_cmd(View::Maximized(false));
+            }
+            self.saved = Some(prev);
+            ctx.send_viewport_cmd(View::MinInnerSize(Vec2::ZERO));
+            ctx.send_viewport_cmd(View::Decorations(false));
+            ctx.send_viewport_cmd(View::Resizable(false));
+            ctx.send_viewport_cmd(View::WindowLevel(WindowLevel::AlwaysOnTop));
+            self.fit(ctx, frame, pet);
+            self.stage = motion::Stage::default();
+            self.greeting = Some(ctx.input(|i| i.time));
+            ctx.request_repaint();
+        } else if !active && let Some(prev) = self.saved.take() {
+            self.hit.reset(frame, ctx);
+            self.picker = false;
+            self.parcel = None;
+            self.area = None;
+            self.life = life::Life::default();
+            self.visits = perch::Visits::default();
+            self.line = string::Line::default();
+            self.tug = tug::Tug::default();
+            self.paper.clear();
+            self.player = pet::Player::default();
+            self.grab = None;
+            self.aim = false;
+            self.destination = None;
+            self.pat = None;
+            self.play = None;
+            ctx.send_viewport_cmd(View::WindowLevel(if on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            }));
+            ctx.send_viewport_cmd(View::Resizable(true));
+            ctx.send_viewport_cmd(View::Decorations(true));
+            ctx.send_viewport_cmd(View::MinInnerSize(vec2(850., 600.)));
+            ctx.send_viewport_cmd(View::InnerSize(prev.size));
+            ctx.send_viewport_cmd(View::OuterPosition(prev.origin));
+            if prev.maximized {
+                ctx.send_viewport_cmd(View::Maximized(true));
+            }
+            if prev.fullscreen {
+                ctx.send_viewport_cmd(View::Fullscreen(true));
+            }
+            ctx.request_repaint();
+        } else if active && ctx.input(|i| i.time) >= self.check_at {
+            self.fit(ctx, frame, pet);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn switch_mode(&mut self, ctx: &Context, active: bool) {
+        if self.store.data.immersive != active && self.change(|s| s.immersive = active) {
+            self.desk.reveal_latest();
+            self.toast = None;
+            ctx.memory_mut(|m| m.surrender_focus(Id::new("search")));
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn collect_files(&mut self, paths: &[PathBuf]) -> Option<Parcel> {
+        let mut ids = Vec::new();
+        if !self.change(|s| {
+            for path in paths.iter().take(200).rev() {
+                if let Some(path) = path.to_str() {
+                    let id = s.add_file(path);
+                    if id != 0 && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }) {
+            return None;
+        }
+        if ids.is_empty() {
+            self.error("请拖入可访问的本地文件，暂不支持文件夹");
+            return None;
+        }
+        ids.reverse();
+        Some(Parcel {
+            skipped: paths.len() - ids.len(),
+            ids,
+            start: self.clock,
+            origin: Pos2::ZERO,
+        })
+    }
+
+    pub(super) fn desktop(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let w = ui.max_rect().width();
+        let pet_pos = self.desk.pet_center(self.store.data.pet_position);
+        let (hovering, dropped) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        let pointer = if !dropped.is_empty() {
+            desktop::pointer(frame, &ctx).or_else(|| ctx.input(|i| i.pointer.hover_pos()))
+        } else {
+            ctx.input(|i| i.pointer.hover_pos())
+        };
+        if !dropped.is_empty() {
+            let paths: Vec<_> = dropped.into_iter().filter_map(|f| f.path).collect();
+            if let Some(mut parcel) = self.collect_files(&paths) {
+                parcel.origin = pointer
+                    .filter(|v| ui.max_rect().contains(*v))
+                    .unwrap_or(pet_pos);
+                self.desk.reveal_latest();
+                self.desk.parcel = Some(parcel);
+                self.desk.play = None;
+                self.desk.pat = None;
+                self.toast = None;
+            }
+        }
+        if self.desk.grab.is_some()
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+            })
+        {
+            self.desk.grab = None;
+            self.desk.check_at = 0.;
+            ctx.stop_dragging();
+            ctx.request_repaint();
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.desk.tug.held()
+                || self.desk.grab.take().is_some()
+                || std::mem::take(&mut self.desk.aim)
+            {
+                self.desk.destination = None;
+                ctx.stop_dragging();
+                self.desk.check_at = 0.;
+            } else if self.desk.picker {
+                self.desk.picker = false;
+            } else {
+                self.switch_mode(&ctx, false);
+            }
+        }
+        let mut hits = vec![];
+        let mut op = None;
+        let mut target = None;
+        let fold = motion::fade(&ctx, Id::new("fold-strip"), self.desk.folded, 0.29);
+        let animate = motion::enabled(&ctx);
+        let age = self
+            .desk
+            .parcel
+            .as_ref()
+            .filter(|_| animate)
+            .map(|v| v.age(self.clock))
+            .unwrap_or(f32::INFINITY);
+        let layout = Layout::new(w);
+        let total = self.store.data.items.len();
+        let pages = total.div_ceil(layout.count).max(1);
+        if !self.desk.picker
+            && !self.desk.folded
+            && !self.desk.tug.held()
+            && self.desk.grab.is_none()
+            && pages > 1
+            && age >= LAND
+        {
+            let (delta, right, left) = ctx.input(|i| {
+                (
+                    i.raw_scroll_delta.y + i.raw_scroll_delta.x,
+                    i.key_pressed(Key::ArrowRight),
+                    i.key_pressed(Key::ArrowLeft),
+                )
+            });
+            if right || left || delta.abs() > 1. && self.clock - self.desk.last_scroll > 0.27 {
+                self.desk.last_scroll = self.clock;
+                if right || !left && delta < 0. {
+                    self.desk.page += 1;
+                } else {
+                    self.desk.page = self.desk.page.saturating_sub(1);
+                }
+            }
+        }
+        self.desk.page = self.desk.page.min(pages - 1);
+        let items = &self.store.data.items;
+        // Give the pet time to hug its parcel before the previous row
+        // slides aside. No file bytes are needed to hold this pose.
+        let waiting = self
+            .desk
+            .parcel
+            .as_ref()
+            .filter(|_| animate && age < THROW - 0.04);
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|item| waiting.is_none_or(|parcel| !parcel.ids.contains(&item.id)))
+            .skip(self.desk.page * layout.count)
+            .take(layout.count)
+            .map(|e| e.id)
+            .collect();
+        let slots: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| layout.slot(idx, id))
+            .collect();
+
+        let entering = waiting.is_some();
+        let line = rect(0., 21. - fold * 265., w, 38.);
+        let desk = &mut self.desk;
+        let pet = desk.visits.hit(desk.life.center(pet_pos));
+        let available = !desk.picker
+            && !desk.folded
+            && fold == 0.
+            && !desk.aim
+            && desk.grab.is_none()
+            && !self.outgoing.active()
+            && !hovering
+            && age >= LAND;
+        if desk.tug.held() {
+            desk.tug.native_cursor(desktop::pointer(frame, &ctx));
+        }
+        desk.tug
+            .input(ui, line, &mut desk.line, available, 145., |pt| {
+                pet.contains(pt) || desk.paper.iter().any(|face| face.covers(pt))
+            });
+        desk.paper.clear();
+        if available && !desk.tug.held() {
+            desk.catch(&ctx, self.clock);
+        }
+        let pet_pos = self.rope_pet(&ctx, frame, pet_pos, hovering, &slots, w);
+        if fold < 1. {
+            let lift = -fold * 265.;
+            let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
+            let over_pet = pointer.is_some_and(|pt| {
+                self.desk.visits.hit(pet_pos).contains(pt)
+                    || (!self.desk.visits.active()
+                        && center(pet_pos.x, pet_pos.y + 91., 190., 40.).contains(pt))
+            });
+            if self.desk.picker
+                || self.desk.tug.held()
+                || self.desk.folded
+                || self.desk.grab.is_some()
+                || self.desk.aim
+                || over_pet
+            {
+                rail.disable();
+            }
+            rail.set_opacity(1. - fold);
+            self.desk
+                .line
+                .paint(rail.painter(), &self.art.rope, line, &mut hits);
+            hits.extend(self.desk.tug.paint(rail.painter(), line, &self.desk.line));
+            if entering {
+                target = Some(layout.slot(0, 0).rect);
+            }
+            let visuals =
+                self.desk
+                    .stage
+                    .arrange(&ctx, &ids, false, vec2(w, HEIGHT), &slots, 38. * 3.31);
+            for v in visuals {
+                let SlotKey::Card(id, _) = v.slot.key else {
+                    continue;
+                };
+                let Some(item) = self.store.data.find(id) else {
+                    continue;
+                };
+                let mut pose = v.pose;
+                if animate
+                    && !v.leaving
+                    && let Some(parcel) = &self.desk.parcel
+                    && let Some(index) = parcel.ids.iter().position(|&key| key == id)
+                {
+                    if index == 0 {
+                        target = Some(v.slot.rect);
+                    }
+                    let local_age = age - (LAND - 0.085) - 0.055 * index.min(6) as f32;
+                    if local_age < 0.51 {
+                        pose = v.slot.landing(local_age);
+                    }
+                }
+                let x = pose.rect.center().x;
+                let theta = self.desk.line.angle(id);
+                pose.angle += theta;
+                pose.peg_angle += theta * 0.45;
+                let r = pose
+                    .rect
+                    .translate(vec2(0., lift) + self.desk.line.shift(x));
+                let opacity = pose.opacity;
+                if opacity <= 0.001 {
+                    continue;
+                }
+                let mut tile = rail.new_child(UiBuilder::new().id_salt(v.slot.key).max_rect(r));
+                if v.leaving || opacity < 0.3 {
+                    tile.disable();
+                }
+                tile.set_opacity(opacity * (1. - fold));
+                // Include the bottom corners of the rotated paper, also on
+                // Windows where the input region doubles as a clipping mask.
+                let swing = -pose.angle.sin() * r.height();
+                let dy = 0.5 * r.width() * theta.sin().abs();
+                hits.push(Rect::from_min_max(
+                    r.min - vec2(14. + (-swing).max(0.), 35.),
+                    r.max
+                        + vec2(
+                            14. + swing.max(0.),
+                            18. + dy + 50. * self.outgoing.pull(id).max(0.),
+                        ),
+                ));
+                if item.kind.image()
+                    && !self.thumbs.contains_key(&id)
+                    && let Ok(img) = self.store.image(id, true)
+                {
+                    self.thumbs.insert(id, texture(&ctx, "desktop-thumb", &img));
+                }
+                let t = Tile {
+                    entry: item,
+                    photo: self.thumbs.get(&id),
+                    art: &self.art,
+                    r,
+                    pose,
+                    selected: false,
+                    pull: self.outgoing.pull(id),
+                    copied_at: self
+                        .copied
+                        .filter(|(key, _)| *key == id)
+                        .map(|(_, time)| time),
+                };
+                if let Some(action) = t.hang(&tile, &mut self.desk.paper)
+                    && !v.leaving
+                    && !self.desk.picker
+                    && !self.desk.tug.held()
+                    && self.desk.grab.is_none()
+                {
+                    op = Some(action);
+                }
+            }
+            if self.thumbs.len() > 12 {
+                self.thumbs.retain(|id, _| ids.contains(id));
+            }
+            self.thumbs
+                .retain(|id, _| self.store.data.find(*id).is_some());
+            if ids.is_empty() && (total == 0 || entering) {
+                let x = (w - GUTTER) * 0.5;
+                let hint = center(x, 103. + lift, 286., 60.).translate(self.desk.line.shift(x));
+                let p = rail.painter();
+                shadow(p, hint, 13);
+                p.rect_filled(hint, 13, WHITE);
+                centered(p, hint.center(), "复制内容，或把文件拖给桌宠", 14., SUB);
+                image(
+                    p,
+                    &self.art.peg,
+                    center(hint.center().x, hint.top() - 10., 17., 44.),
+                );
+                hits.push(hint.expand2(vec2(6., 32.)));
+            }
+            if pages > 1 && self.toast.is_none() {
+                let bx = (w - GUTTER) * 0.5;
+                let bar = center(
+                    bx + self.desk.line.shift(bx).x,
+                    272. + lift + self.desk.line.offset(bx).max(0.),
+                    134.,
+                    32.,
+                );
+                hits.push(bar.expand(8.));
+                let p = rail.painter();
+                shadow(p, bar, 16);
+                p.rect_filled(bar, 16, white(241));
+                centered(
+                    p,
+                    bar.center(),
+                    &format!("{}  /  {}", self.desk.page + 1, pages),
+                    13.,
+                    INK,
+                );
+                for (n, sign) in [("chevron-left", -1.), ("chevron-right", 1.)] {
+                    let c = bar.center() + vec2(sign * 48., 0.);
+                    let res = area(
+                        &rail,
+                        ("page", n),
+                        Rect::from_center_size(c, vec2(34., 30.)),
+                        "",
+                    );
+                    let hot = motion::hover(&ctx, res.id.with("hot"), res.hovered());
+                    p.circle_filled(c, 13., FAINT.gamma_multiply(hot));
+                    icon(p, n, c, 16., motion::mix(SUB, BLUE, hot));
+                    if res.clicked() && age >= LAND {
+                        self.desk.page =
+                            (self.desk.page + if sign < 0. { pages - 1 } else { 1 }) % pages;
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        } else {
+            self.desk.stage = motion::Stage::default();
+        }
+        if let Some(op) = op {
+            self.operate(op);
+            ctx.request_repaint();
+        }
+        self.companion(ui, frame, pet_pos, hovering, target, &mut hits);
+        if self.desk.tug.held() {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        }
+        if self.toast.is_some() {
+            hits.push(center((w - GUTTER) * 0.5, HEIGHT - 34., 490., 66.));
+        }
+        self.desk.hit.update(frame, &ctx, &hits);
+    }
+}
+
+// Store a point inside the available travel range. Switching displays or
+// changing DPI keeps the pet and every control within reach.
+fn travel(size: Vec2) -> Vec2 {
+    (size - vec2(216., 248.)).max(Vec2::splat(1.))
+}
+fn position(size: Vec2, normalized: [f32; 2]) -> Pos2 {
+    pos2(108., 122.) + Vec2::from(normalized).clamp(Vec2::ZERO, Vec2::splat(1.)) * travel(size)
+}
+fn normalize(size: Vec2, at: Pos2) -> [f32; 2] {
+    ((at - pos2(108., 122.)) / travel(size))
+        .clamp(Vec2::ZERO, Vec2::splat(1.))
+        .into()
+}
+struct Layout {
+    width: f32,
+    count: usize,
+    pitch: f32,
+}
+impl Layout {
+    fn new(width: f32) -> Self {
+        let available = (width - GUTTER - 18.).max(100.);
+        let count = ((available / 238.).round() as usize).clamp(1, 12);
+        Self {
+            width,
+            count,
+            pitch: available / count as f32,
+        }
+    }
+    fn slot(&self, index: usize, id: u64) -> Slot {
+        let x = 18. + self.pitch * (0.5 + index as f32);
+        let y = 7. + string::Line::y(self.width, x);
+        let w = (self.pitch - 34.).clamp(165., 241.);
+        Slot {
+            key: SlotKey::Card(id, 0),
+            index,
+            rect: rect(x - w / 2., y, w, 184.),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn drag_anchors_remain_visible_across_resolutions() {
+        for size in [vec2(1440., 900.), vec2(850., 600.), vec2(3840., 2160.)] {
+            for point in [pos2(-500., -200.), pos2(9999., 9999.), pos2(520., 335.)] {
+                let p = position(size, normalize(size, point));
+                assert!(p.x >= 108. && p.x <= size.x - 108.);
+                assert!(p.y >= 122. && p.y <= size.y - 126.);
+                assert!(p.distance(position(size, normalize(size, p))) < 0.01);
+            }
+            assert_eq!(position(size, [1., 1.]), size.to_pos2() - vec2(108., 126.));
+        }
+    }
+    #[test]
+    fn cards_clear_paging_controls_and_the_pet_at_desktop_sizes() {
+        for width in [
+            800., 850., 1024., 1280., 1340., 1440., 1536., 1920., 3440., 5120.,
+        ] {
+            let layout = Layout::new(width);
+            let mut previous = 0.;
+            for i in 0..layout.count {
+                let slot = layout.slot(i, i as u64);
+                let r = slot.rect;
+                assert!(r.left() > previous && r.right() < width - 200.);
+                assert!(r.top() > 32. && r.bottom() < 249.);
+                assert_eq!(slot.landing(-0.2).opacity, 0.);
+                let landed = slot.landing(0.55);
+                assert_eq!(landed.rect, r);
+                assert_eq!(landed.peg_lift, 0.);
+                assert_eq!(landed.opacity, 1.);
+                previous = r.right();
+            }
+        }
+    }
+}

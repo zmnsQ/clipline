@@ -1,0 +1,236 @@
+use super::*;
+use egui::{Event, Modifiers, PointerButton, RawInput};
+use image::Rgba;
+
+const FONT: &[u8] = include_bytes!("../../assets/clipline-sc.otf");
+
+fn source() -> RgbaImage {
+    RgbaImage::from_fn(680, 420, |x, y| Rgba([x as u8, y as u8, 180, 255]))
+}
+
+fn mark(tool: Tool) -> Mark {
+    Mark {
+        tool,
+        color: COLORS[0],
+        weight: if tool == Text { 30. } else { 5. },
+        points: vec![pos2(40., 25.), pos2(395., 194.)],
+        text: "试一下编辑图片".into(),
+    }
+}
+
+#[test]
+fn all_operations_can_be_undone_and_replayed_exactly() {
+    let mut editor = Editor::new(source(), FONT);
+    for (tool, ..) in TOOLS {
+        let before = editor.image.clone();
+        editor.push(Some(mark(tool)));
+        let after = editor.image.clone();
+        assert!(before != after);
+        editor.travel(false);
+        assert!(editor.image == before);
+        editor.travel(true);
+        assert!(editor.image == after);
+    }
+    assert_eq!(editor.image.dimensions(), (355, 169));
+    editor.dispatch(Request::Reset, 1.);
+    assert!(editor.image == source());
+    editor.travel(false);
+    assert_eq!(editor.image.dimensions(), (355, 169));
+    editor.push(Some(mark(Text)));
+    assert_eq!(editor.cursor, editor.edits.len());
+}
+
+#[test]
+fn draw_on_transparency_and_crop_at_edges() {
+    let mut editor = Editor::new(RgbaImage::new(10, 10), FONT);
+    let mut dot = mark(Pen);
+    dot.points = vec![pos2(2., 2.)];
+    editor.push(Some(dot));
+    assert!(editor.image.get_pixel(1, 1)[3] > 0);
+    assert_eq!(editor.image.get_pixel(9, 9)[3], 0);
+    let mut crop = mark(Crop);
+    crop.points = vec![pos2(10., 10.), pos2(9., 9.)];
+    editor.push(Some(crop));
+    assert_eq!(editor.image.dimensions(), (1, 1));
+}
+
+fn frame(ctx: &Context, editor: &mut Editor, events: Vec<Event>) -> Option<Action> {
+    let mut output = None;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 760.))),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| output = editor.show(ctx));
+    output
+}
+
+fn drag(ctx: &Context, editor: &mut Editor, a: Pos2, b: Pos2) -> Option<Action> {
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(ctx, editor, vec![Event::PointerMoved(a)]);
+    frame(ctx, editor, vec![press(a, true)]);
+    frame(ctx, editor, vec![Event::PointerMoved(b)]);
+    frame(ctx, editor, vec![press(b, false)])
+}
+
+#[test]
+fn real_pointer_edits_text_and_export() {
+    let ctx = Context::default();
+    let mut editor = Editor::new(source(), FONT);
+    frame(&ctx, &mut editor, vec![]);
+    let start = pos2(315., 224.);
+    let end = pos2(522., 292.);
+    drag(&ctx, &mut editor, start, end);
+    assert_eq!(editor.cursor, 1);
+    let type_button = pos2(372., 667.);
+    drag(&ctx, &mut editor, type_button, type_button);
+    assert!(editor.tool == Text);
+    drag(&ctx, &mut editor, start, start);
+    frame(&ctx, &mut editor, vec![Event::Text("晾剪".into())]);
+    assert_eq!(editor.draft.as_ref().unwrap().text, "晾剪");
+    let save = pos2(936., 32.);
+    let Some(Action::Save(image)) = drag(&ctx, &mut editor, save, save) else {
+        panic!("missing save action")
+    };
+    assert_eq!(editor.cursor, 2);
+    assert!(image == editor.image);
+    let crop_button = pos2(456., 667.);
+    drag(&ctx, &mut editor, crop_button, crop_button);
+    assert!(editor.tool == Crop);
+    drag(&ctx, &mut editor, start, end);
+    let apply = pos2(759., 667.);
+    drag(&ctx, &mut editor, apply, apply);
+    assert_eq!(editor.image.dimensions(), (207, 68));
+}
+
+#[test]
+fn animated_zoom_uses_the_displayed_scale_while_drawing() {
+    let ctx = Context::default();
+    let mut transitions = Transitions::default();
+    let mut sample = |time, zoom, tool, drawing| {
+        let mut result = None;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| result = Some(transitions.frame(ctx, zoom, tool, drawing)),
+        );
+        result.unwrap()
+    };
+    let start = sample(0., 1., 0., false);
+    assert!(start.scale < 1.);
+    let settled = sample(0.3, 1., 0., false);
+    assert_eq!(settled.scale, 1.);
+    sample(0.4, 1.25, 3., false);
+    let moving = sample(0.47, 1.25, 3., false);
+    assert!((1. ..1.25).contains(&moving.scale));
+    assert!((0. ..3.).contains(&moving.tool_index));
+    let held = sample(1., 1.25, 3., true);
+    assert_eq!(held.scale, moving.scale);
+    assert_eq!(held.tool_index, 3.);
+    let released = sample(1.3, 1.25, 3., false);
+    assert_eq!(released.scale, 1.25);
+    crate::motion::set_enabled(&ctx, false);
+    let reduced = sample(1.31, 2., 5., false);
+    assert_eq!(reduced.scale, 2.);
+    assert_eq!(reduced.tool_index, 5.);
+}
+
+#[test]
+fn editor_stops_requesting_frames_after_transitions() {
+    let ctx = Context::default();
+    let mut editor = Editor::new(source(), FONT);
+    let mut delay = std::time::Duration::ZERO;
+    for i in 0..40 {
+        let output = ctx.run(
+            RawInput {
+                time: Some(i as f64 / 60.),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 760.))),
+                ..Default::default()
+            },
+            |ctx| {
+                editor.show(ctx);
+            },
+        );
+        delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    }
+    assert_eq!(delay, std::time::Duration::MAX);
+}
+
+#[test]
+fn dismissing_the_discard_prompt_preserves_the_annotation() {
+    let ctx = Context::default();
+    let mut editor = Editor::new(source(), FONT);
+    editor.push(Some(mark(Arrow)));
+    let before = editor.image.clone();
+    editor.dispatch(Request::Close, 1.);
+    for _ in 0..15 {
+        frame(&ctx, &mut editor, vec![]);
+    }
+    let stay = pos2(592., 422.);
+    assert!(drag(&ctx, &mut editor, stay, stay).is_none());
+    assert!(!editor.confirm);
+    assert!(editor.image == before);
+    editor.dispatch(Request::Close, 1.);
+    for _ in 0..15 {
+        frame(&ctx, &mut editor, vec![]);
+    }
+    let close = pos2(472., 422.);
+    assert!(matches!(
+        drag(&ctx, &mut editor, close, close),
+        Some(Action::Close)
+    ));
+}
+
+#[test]
+fn photo_opens_from_its_card_and_releases_the_transfer_after_save() {
+    let ctx = Context::default();
+    let mut editor = Editor::new(source(), FONT);
+    let card = Rect::from_min_size(pos2(80., 210.), vec2(170., 105.));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 760.));
+    let input = |t| RawInput {
+        time: Some(t),
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(input(0.), |ctx| {
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(card, 0, Color::WHITE);
+        editor.open_from_card(ctx, card);
+    });
+    let _ = ctx.run(input(0.1), |ctx| {
+        editor.show(ctx);
+    });
+    assert_eq!(editor.last_rect, card);
+    let _ = ctx.run(input(0.2), |ctx| {
+        editor.show(ctx);
+    });
+    assert!((card.width()..680.).contains(&editor.last_rect.width()));
+    let _ = ctx.run(input(0.5), |ctx| {
+        editor.show(ctx);
+    });
+    assert_eq!(editor.last_rect.size(), vec2(680., 420.));
+    assert!(editor.opening.is_none());
+    let mut flight = editor.saved(42).unwrap();
+    drop(editor);
+    for (time, active) in [(0.6, true), (0.72, true), (1., false)] {
+        let _ = ctx.run(input(time), |ctx| {
+            flight.target = Some(card);
+            assert_eq!(flight.paint(ctx), active);
+        });
+    }
+    crate::motion::set_enabled(&ctx, false);
+    let _ = ctx.run(input(1.2), |ctx| {
+        let mut ed = Editor::new(source(), FONT);
+        ed.open_from_card(ctx, card);
+        assert!(ed.opening.is_none());
+        ed.show(ctx);
+        assert_eq!(ed.last_rect.size(), vec2(680., 420.));
+    });
+}

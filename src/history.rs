@@ -1,0 +1,674 @@
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Link,
+    Image,
+    Shot,
+    File,
+}
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "文本",
+            Self::Link => "链接",
+            Self::Image => "图片",
+            Self::Shot => "截图",
+            Self::File => "文件",
+        }
+    }
+    pub fn image(self) -> bool {
+        matches!(self, Self::Image | Self::Shot)
+    }
+    pub fn of(text: &str) -> Self {
+        let s = text.trim();
+        if !s.contains(char::is_whitespace)
+            && url::Url::parse(s).is_ok_and(|u| {
+                matches!(u.scheme(), "https" | "http")
+                    && u.has_host()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+        {
+            Self::Link
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// A file record points to a local file. Never treat a URL, UNC share or
+/// device path as a document, even when reading a hand-edited history.
+pub fn local_file(path: &str) -> Option<&Path> {
+    let file = Path::new(path);
+    if !file.is_absolute() || path.starts_with("//") || file.file_name().is_none() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = file.components().next() else {
+            return None;
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
+            return None;
+        }
+    }
+    file.is_file().then_some(file)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub id: u64,
+    pub kind: Kind,
+    pub created: u64,
+    pub text: String,
+    pub name: String,
+    pub star: bool,
+    pub sample: bool,
+    pub color: u8,
+}
+impl Item {
+    pub fn title(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else {
+            self.text.lines().next().unwrap_or(self.kind.label())
+        }
+    }
+    pub fn is_code(&self) -> bool {
+        [
+            "const ",
+            "let ",
+            "function ",
+            "async ",
+            "fn ",
+            "pub fn ",
+            "import ",
+            "def ",
+            "class ",
+            "#include ",
+            "<html",
+        ]
+        .iter()
+        .any(|prefix| self.text.trim_start().starts_with(prefix))
+    }
+    pub fn age(&self) -> String {
+        match now().saturating_sub(self.created) / 60 {
+            0 => "刚刚".into(),
+            m @ 1..=59 => format!("{m} 分钟前"),
+            m @ 60..=1439 => format!("{} 小时前", m / 60),
+            m => format!("{} 天前", m / 1440),
+        }
+    }
+    pub fn matches(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let haystack = format!(
+            "{} {} {} {}",
+            self.kind.label(),
+            self.name,
+            self.text,
+            if self.star { "收藏" } else { "" }
+        )
+        .to_lowercase();
+        q.split_whitespace().all(|term| haystack.contains(term))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Library {
+    pub items: Vec<Item>,
+    pub monitoring: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
+    pub pet: u8,
+    #[serde(default)]
+    pub pet_position: Option<[f32; 2]>,
+    #[serde(default)]
+    pub pet_still: bool,
+    #[serde(default)]
+    pub immersive: bool,
+    pub list: bool,
+    pub on_top: bool,
+    pub sort: u8,
+    next_id: u64,
+}
+impl Default for Library {
+    fn default() -> Self {
+        use Kind::*;
+        let samples = [
+            (Shot, 2, "山间湖泊", "", 0, true),
+            (
+                Text,
+                9,
+                "",
+                "周末出游计划\n☑ 预订周六的车票\n☐ 带上相机和充电宝\n☐ 准备野餐和水果",
+                1,
+                false,
+            ),
+            (
+                Link,
+                18,
+                "Figma – Collaborative Design",
+                "https://www.figma.com/",
+                0,
+                false,
+            ),
+            (Image, 32, "午后的小猫", "", 0, false),
+            (
+                Text,
+                45,
+                "",
+                "fn main() {\n    let city = \"Kyoto\";\n    println!(\"{city}\");\n}",
+                3,
+                false,
+            ),
+            (Image, 60, "落日海岸", "", 0, false),
+            (
+                Text,
+                120,
+                "",
+                "山水一程，三生有幸。\n日子滚烫，人间可爱。",
+                2,
+                true,
+            ),
+            (Shot, 180, "访问量趋势", "", 0, false),
+        ];
+        let items = samples
+            .into_iter()
+            .enumerate()
+            .map(|(i, (kind, minutes, name, text, color, star))| Item {
+                id: i as u64 + 1,
+                kind,
+                created: now() - minutes * 60,
+                name: name.into(),
+                text: text.into(),
+                color,
+                star,
+                sample: true,
+            })
+            .collect();
+        Self {
+            items,
+            list: false,
+            monitoring: true,
+            reduce_motion: false,
+            pet: 0,
+            pet_position: None,
+            pet_still: false,
+            immersive: false,
+            on_top: false,
+            sort: 0,
+            next_id: 9,
+        }
+    }
+}
+
+impl Library {
+    pub fn find(&self, id: u64) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut Item> {
+        self.items.iter_mut().find(|i| i.id == id)
+    }
+    pub fn push(&mut self, kind: Kind, name: String, text: String, color: u8) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.insert(
+            0,
+            Item {
+                id,
+                kind,
+                created: now(),
+                text,
+                name,
+                color,
+                sample: false,
+                star: false,
+            },
+        );
+        id
+    }
+    pub fn add_text(&mut self, text: String, color: u8) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(idx) = self
+            .items
+            .iter()
+            .position(|i| !i.sample && matches!(i.kind, Kind::Text | Kind::Link) && i.text == text)
+        {
+            let mut entry = self.items.remove(idx);
+            entry.created = now();
+            self.items.insert(0, entry);
+        } else {
+            self.push(Kind::of(&text), String::new(), text, color);
+        }
+    }
+    /// Keep references distinct from plain text containing the same path.
+    /// The ID zero signals that the dropped file is no longer available.
+    pub fn add_file(&mut self, path: &str) -> u64 {
+        let Some(name) = local_file(path)
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+        else {
+            return 0;
+        };
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|i| i.kind == Kind::File && i.text == path)
+        {
+            let mut item = self.items.remove(index);
+            item.created = now();
+            let id = item.id;
+            self.items.insert(0, item);
+            id
+        } else {
+            self.push(Kind::File, name.to_owned(), path.to_owned(), 0)
+        }
+    }
+    fn prune(&mut self) {
+        let mut count = 0;
+        self.items.retain(|i| {
+            if i.star || i.sample {
+                return true;
+            }
+            count += 1;
+            count <= 200
+        })
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+    pub data: Library,
+    // Keep the lock for the entire session, including while minimized.
+    _lock: fs::File,
+}
+impl Store {
+    pub fn open(root: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&root)?;
+        let lock = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".lock"))?;
+        lock.try_lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "晾剪已在运行"))?;
+        let index = root.join("history.json");
+        let data = match fs::read(&index) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Library::default(),
+            Err(e) => return Err(e),
+        };
+        let store = Self {
+            root,
+            data,
+            _lock: lock,
+        };
+        if !index.exists() {
+            store.write_index(&store.data)?;
+        }
+        Ok(store)
+    }
+    fn write_index(&self, data: &Library) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        {
+            let mut index = io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut index, data)?;
+            index.flush()?;
+        }
+        file.persist(self.root.join("history.json"))?;
+        Ok(())
+    }
+    pub fn change(&mut self, edit: impl FnOnce(&mut Library)) -> io::Result<()> {
+        let mut next = self.data.clone();
+        edit(&mut next);
+        next.prune();
+        self.write_index(&next)?;
+        let prev = std::mem::replace(&mut self.data, next);
+        for i in prev
+            .items
+            .iter()
+            .filter(|i| i.kind.image() && !i.sample && self.data.find(i.id).is_none())
+        {
+            for path in self.paths(i.id) {
+                if let Err(err) = fs::remove_file(path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+    // Keep successful drops readable for recipients which import after
+    // the native drag has ended. Only touch our own generated staging files.
+    pub fn clean_exports(&self) -> f64 {
+        let Ok(files) = fs::read_dir(self.root.join("outgoing")) else {
+            return f64::INFINITY;
+        };
+        let mut next = f64::INFINITY;
+        for file in files.flatten() {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("Clipline-")
+                || !name.ends_with(".png")
+                || !file.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
+            let Ok(modified) = file.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            let age = modified.elapsed().unwrap_or_default().as_secs_f64();
+            if age < 3600. {
+                next = next.min(3602. - age);
+            } else if fs::remove_file(file.path()).is_err() {
+                next = next.min(300.);
+            }
+        }
+        next
+    }
+    pub fn export(&self, id: u64) -> Result<Export, String> {
+        let item = self.data.find(id).ok_or("这条记录已被移除")?;
+        if item.kind == Kind::File {
+            return local_file(&item.text)
+                .map(|p| Export::Original(p.into()))
+                .ok_or_else(|| "原文件已移动或无法访问".into());
+        }
+        if !item.kind.image() {
+            return Err("仅图片、截图和文件支持拖出".into());
+        }
+        self.export_png(item)
+            .map(Export::Staged)
+            .map_err(|e| format!("无法准备图片 · {e}"))
+    }
+    fn export_png(&self, item: &Item) -> io::Result<tempfile::TempPath> {
+        let dir = self.root.join("outgoing");
+        fs::create_dir_all(&dir)?;
+        let mut out = tempfile::Builder::new()
+            .prefix(&format!("Clipline-{}-{}-", item.created, item.id))
+            .suffix(".png")
+            .tempfile_in(dir)?;
+        if item.sample {
+            write_png(
+                &self.image(item.id, false).map_err(io::Error::other)?,
+                &mut out,
+            )?;
+        } else {
+            io::copy(&mut fs::File::open(&self.paths(item.id)[0])?, &mut out)?;
+        }
+        out.flush()?;
+        Ok(out.into_temp_path())
+    }
+    fn paths(&self, id: u64) -> [PathBuf; 2] {
+        [
+            self.root.join(format!("{id}.png")),
+            self.root.join(format!("{id}-thumb.png")),
+        ]
+    }
+    pub fn add_image(&mut self, img: &RgbaImage, kind: Kind, name: String) -> io::Result<u64> {
+        let id = self.data.next_id;
+        let [orig, thumb] = self.paths(id);
+        let result = (|| {
+            save_png(img, &orig)?;
+            let small = if img.width().max(img.height()) > 560 {
+                let scale = 560. / f64::from(img.width().max(img.height()));
+                let fit = |pixels: u32| (scale * f64::from(pixels)).round().max(1.) as u32;
+                image::imageops::thumbnail(img, fit(img.width()), fit(img.height()))
+            } else {
+                img.clone()
+            };
+            save_png(&small, &thumb)?;
+            self.change(move |data| {
+                data.push(kind, name, String::new(), 0);
+            })
+        })();
+        if result.is_err() && self.data.find(id).is_none() {
+            let _ = fs::remove_file(orig);
+            let _ = fs::remove_file(thumb);
+        }
+        result.map(|()| id)
+    }
+    pub fn image(&self, id: u64, thumb: bool) -> image::ImageResult<RgbaImage> {
+        let bytes: &[u8] = match id {
+            1 => include_bytes!("../assets/samples/alps.jpg"),
+            4 => include_bytes!("../assets/samples/cat.jpg"),
+            6 => include_bytes!("../assets/samples/coast.jpg"),
+            8 => include_bytes!("../assets/samples/chart.png"),
+            _ => return image::open(&self.paths(id)[usize::from(thumb)]).map(|i| i.into_rgba8()),
+        };
+        let img = image::load_from_memory(bytes)?;
+        Ok(if thumb { img.thumbnail(560, 560) } else { img }.into_rgba8())
+    }
+}
+
+pub enum Export {
+    Original(PathBuf),
+    Staged(tempfile::TempPath),
+}
+impl Export {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Original(p) => p,
+            Self::Staged(p) => p,
+        }
+    }
+    pub fn accepted(self) -> io::Result<()> {
+        if let Self::Staged(p) = self {
+            p.keep()?;
+        }
+        Ok(())
+    }
+}
+pub fn save_png(img: &RgbaImage, path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    write_png(img, &mut file)?;
+    file.flush()?;
+    file.persist(path)?;
+    Ok(())
+}
+fn write_png(img: &RgbaImage, file: &mut impl Write) -> io::Result<()> {
+    let enc = image::codecs::png::PngEncoder::new_with_quality(
+        file,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    image::ImageEncoder::write_image(
+        enc,
+        img,
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn export_is_full_size_and_cancel_only_removes_our_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("data")).unwrap();
+        let img = RgbaImage::new(921, 612);
+        let id = store.add_image(&img, Kind::Shot, String::new()).unwrap();
+        let staged = store.export(id).unwrap();
+        let path = staged.path().to_owned();
+        assert_eq!(image::image_dimensions(&path).unwrap(), (921, 612));
+        drop(staged);
+        assert!(!path.exists());
+        assert_eq!(store.image(id, false).unwrap(), img);
+        let ok = store.export(id).unwrap();
+        let path = ok.path().to_owned();
+        ok.accepted().unwrap();
+        assert!(store.clean_exports().is_finite());
+        assert!(path.exists());
+        let other = path.with_file_name("unrelated.png");
+        fs::write(&other, b"untouched").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        assert!(store.clean_exports().is_infinite());
+        assert!(!path.exists() && other.exists());
+        let original = root.path().join("旅行 笔记.pdf");
+        fs::write(&original, b"original").unwrap();
+        let id = store.data.add_file(original.to_str().unwrap());
+        assert_eq!(store.export(id).unwrap().path(), original);
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        fs::remove_file(original).unwrap();
+        assert!(store.export(id).is_err());
+    }
+    #[test]
+    fn duplicates_and_retention() {
+        let mut data = Library::default();
+        data.add_text("hello".into(), 1);
+        data.items[0].star = true;
+        for n in 0..250 {
+            data.add_text(format!("line {n}"), 0)
+        }
+        data.add_text("line 10".into(), 1);
+        data.prune();
+        assert_eq!(data.items.len(), 209);
+        assert_eq!(data.items[0].text, "line 10");
+        assert!(data.items.last().unwrap().sample);
+        assert!(data.items.iter().any(|i| i.text == "hello" && i.star))
+    }
+    #[test]
+    fn links() {
+        assert_eq!(Kind::of("https://example.org"), Kind::Link);
+        for s in [
+            "abc",
+            "file:///x",
+            "javascript:foo",
+            "https://a/. a",
+            "https://name:pass@example.org",
+        ] {
+            assert_eq!(Kind::of(s), Kind::Text)
+        }
+    }
+    #[test]
+    fn file_references_do_not_merge_with_copied_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("季度报告 2.pdf");
+        fs::write(&path, b"example").unwrap();
+        let path = path.to_str().unwrap();
+        let mut data = Library::default();
+        let id = data.add_file(path);
+        assert!(id > 0);
+        data.items[0].star = true;
+        data.add_text(path.into(), 0);
+        assert_eq!(data.items[0].kind, Kind::Text);
+        assert_eq!(data.add_file(path), id);
+        assert!(data.items[0].star);
+        assert_eq!(data.items[0].name, "季度报告 2.pdf");
+        assert_eq!(data.items[0].kind, Kind::File);
+        assert!(data.items[0].matches("文件 报告 pdf"));
+        assert_eq!(data.items.iter().filter(|i| i.text == path).count(), 2);
+    }
+    #[test]
+    fn file_references_survive_restart_and_never_delete_originals() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let file = temp.path().join("report.pdf");
+        fs::write(&file, b"original").unwrap();
+        let mut db = Store::open(root.clone()).unwrap();
+        db.change(|s| {
+            s.pet = 2;
+            s.immersive = true;
+            s.add_file(file.to_str().unwrap());
+        })
+        .unwrap();
+        drop(db);
+        let mut db = Store::open(root).unwrap();
+        assert!(db.data.immersive);
+        assert_eq!(db.data.pet, 2);
+        assert_eq!(db.data.items[0].kind, Kind::File);
+        db.change(|s| s.items.clear()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+        fs::remove_file(&file).unwrap();
+        for invalid in [
+            file.to_str().unwrap(),
+            "relative",
+            "https://example.org/a",
+            temp.path().to_str().unwrap(),
+        ] {
+            assert_eq!(db.data.add_file(invalid), 0);
+        }
+        assert!(db.data.items.is_empty());
+    }
+    #[test]
+    fn thumbnail_preserves_portrait_aspect() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(temp.path().to_owned()).unwrap();
+        let image = RgbaImage::new(100, 2000);
+        let id = db.add_image(&image, Kind::Shot, String::new()).unwrap();
+        assert_eq!(db.image(id, true).unwrap().dimensions(), (28, 560));
+        assert_eq!(db.image(id, false).unwrap().dimensions(), (100, 2000));
+    }
+    #[test]
+    fn motion_setting_is_backward_compatible() {
+        let mut old = serde_json::to_value(Library::default()).unwrap();
+        old.as_object_mut().unwrap().remove("reduce_motion");
+        old.as_object_mut().unwrap().remove("pet");
+        old.as_object_mut().unwrap().remove("pet_position");
+        old.as_object_mut().unwrap().remove("pet_still");
+        old.as_object_mut().unwrap().remove("immersive");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        fs::write(root.join("history.json"), old.to_string()).unwrap();
+        let mut db = Store::open(root.clone()).unwrap();
+        assert!(!db.data.reduce_motion);
+        assert!(!db.data.immersive);
+        assert_eq!(db.data.pet, 0);
+        assert_eq!(db.data.pet_position, None);
+        assert!(!db.data.pet_still);
+        db.change(|data| data.reduce_motion = true).unwrap();
+        drop(db);
+        let db = Store::open(root).unwrap();
+        assert!(db.data.reduce_motion);
+        assert_eq!(db.data.items.len(), 8);
+    }
+    #[test]
+    fn persists() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let mut db = Store::open(root.clone()).unwrap();
+        assert!(Store::open(root.clone()).is_err());
+        db.change(|s| s.items.clear()).unwrap();
+        let img = RgbaImage::new(5, 11);
+        let id = db.add_image(&img, Kind::Shot, "test".into()).unwrap();
+        drop(db);
+        let mut db = Store::open(root.clone()).unwrap();
+        assert_eq!(db.data.items.len(), 1);
+        assert_eq!(img, db.image(id, false).unwrap());
+        db.change(|s| s.items.clear()).unwrap();
+        assert!(db.paths(id).iter().all(|p| !p.exists()));
+        drop(db);
+        assert!(Store::open(root).unwrap().data.items.is_empty())
+    }
+}

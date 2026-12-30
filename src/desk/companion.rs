@@ -1,0 +1,700 @@
+use super::*;
+use crate::motion::{ease_out, hover, mix, smooth};
+
+fn glass(p: &Painter, r: Rect, radius: u8) {
+    p.add(
+        Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 1,
+            color: rgb(0x142950).gamma_multiply(0.2),
+        }
+        .as_shape(r, radius),
+    );
+    p.rect_filled(r, radius, white(247));
+    p.rect_stroke(r, radius, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
+}
+
+fn spark(p: &Painter, c: Pos2, r: f32, color: Color32) {
+    if r < 0.35 {
+        return;
+    }
+    for d in [Vec2::X, Vec2::Y] {
+        p.line_segment([c - d * r, c + d * r], Stroke::new(r * 0.42, color));
+    }
+    p.circle_filled(c, r * 0.38, color);
+}
+
+fn pulse(t: f32, start: f32, duration: f32) -> f32 {
+    let f = (t - start) / duration;
+    if !(0.0..1.).contains(&f) {
+        0.
+    } else {
+        (f * std::f32::consts::PI).sin()
+    }
+}
+fn trajectory(start: Pos2, paws: Pos2, dest: Pos2, age: f32) -> Pos2 {
+    if age < THROW {
+        return start.lerp(paws, ease_out(age / 0.24));
+    }
+    let t = smooth((age - THROW) / (LAND - THROW));
+    let mut pos = paws.lerp(dest, t);
+    pos.y -= t * (1. - t) * 246.;
+    pos
+}
+
+pub(super) fn pet_rect(at: Pos2) -> Rect {
+    Rect::from_center_size(at - vec2(0., 19.), vec2(158., 180.))
+}
+
+// The cursor may already have travelled again when the release frame is
+// painted. Preserve the position of the actual mouse-up for a pet or ball.
+fn release_point(events: &[Event]) -> Option<Pos2> {
+    events.iter().rev().find_map(|event| match event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            ..
+        } => Some(*pos),
+        _ => None,
+    })
+}
+
+fn drag_position(ctx: &Context, frame: &eframe::Frame) -> Option<Pos2> {
+    ctx.input(|i| release_point(&i.events))
+        .or_else(|| desktop::pointer(frame, ctx))
+        .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+}
+
+impl App {
+    pub(super) fn companion(
+        &mut self,
+        ui: &mut Ui,
+        frame: &eframe::Frame,
+        c: Pos2,
+        drag: bool,
+        target: Option<Rect>,
+        hits: &mut Vec<Rect>,
+    ) {
+        let p = &ui.painter().clone();
+        let ctx = &ui.ctx().clone();
+        let kind = self.store.data.pet.min(3);
+        let behavior = self.desk.life.pose;
+        let over_target = drag;
+        let drag = over_target || behavior.expecting;
+        let active = motion::enabled(ctx) && !self.store.data.pet_still;
+        if active {
+            self.desk.player.prepare(ctx, kind)
+        }
+        let animated = motion::enabled(ctx);
+        let now = self.clock;
+        let size = self.desk.area.map_or(ui.max_rect().size(), |r| r.size());
+        let elapsed = |time: Option<f64>| time.map_or(f32::INFINITY, |then| (now - then) as f32);
+        let visible = c + if animated && !drag {
+            play::fetch(c, size.x, elapsed(self.desk.play), self.desk.destination).run
+        } else {
+            Vec2::ZERO
+        };
+        let res = ui
+            .interact(
+                self.desk.visits.hit(visible),
+                ui.id().with("pet"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::Grab);
+        if self.desk.grab.is_none()
+            && !self.desk.tug.held()
+            && res.drag_started_by(PointerButton::Primary)
+        {
+            let (center, angle) = self.desk.visits.center_angle().unwrap_or((visible, 0.));
+            let press = ctx.input(|i| i.pointer.press_origin()).unwrap_or(center);
+            self.desk
+                .lift(now, lift::Lift::pick(now, press, center, angle), ctx);
+        }
+        let mut c = c;
+        if self.desk.grab.is_some() {
+            let mouse = drag_position(ctx, frame);
+            if let Some(placed) = self.hold_pet(p, size, mouse, hits) {
+                c = placed;
+            } else {
+                return;
+            }
+        } else if res.secondary_clicked() {
+            self.desk.picker = !self.desk.picker;
+            self.desk.play = None;
+            self.desk.visits.request = self.desk.visits.active().then_some(perch::Call::Play);
+            ctx.request_repaint();
+        } else if res.clicked() {
+            if self.desk.visits.active() {
+                self.desk.visits.request = Some(perch::Call::Play);
+            } else {
+                self.desk.pat = Some(now);
+            }
+            self.desk.play = None;
+            self.desk.picker = false;
+            ctx.request_repaint();
+        }
+        if self.desk.visits.show(p, &self.desk.player, kind, hits) {
+            return;
+        }
+
+        let pat = elapsed(self.desk.pat);
+        let game = elapsed(self.desk.play);
+        let playing = game < play::DURATION;
+        if self.desk.aim {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            if let Some(cursor) = drag_position(ctx, frame) {
+                self.desk.destination = Some(cursor.clamp(
+                    pos2(85., 149.),
+                    (size - vec2(85., 52.)).max(vec2(85., 149.)).to_pos2(),
+                ));
+            }
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                self.desk.aim = false;
+                self.desk.play = Some(now);
+                ctx.request_repaint();
+            }
+        } else if !playing && self.desk.destination.take().is_some() {
+            self.desk.check_at = 0.;
+            ctx.request_repaint();
+        }
+        let petted = pat < 1.32;
+        let fetch = play::fetch(
+            c,
+            size.x,
+            if animated && !drag {
+                game
+            } else {
+                f32::INFINITY
+            },
+            self.desk.destination,
+        );
+        let friend = c + fetch.run;
+        // Hidden controls and speech bubbles must let desktop clicks through.
+        let body = if behavior.quiet && !drag {
+            Rect::from_center_size(friend, vec2(184., 158.))
+        } else {
+            pet_rect(friend).expand2(vec2(16., 10.))
+        };
+        hits.push(body);
+        if petted || playing {
+            if animated {
+                ctx.request_repaint()
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f32(if petted {
+                    1.34 - pat
+                } else {
+                    play::DURATION + 0.01 - game
+                }));
+            }
+        }
+
+        let age = self
+            .desk
+            .parcel
+            .as_ref()
+            .map(|p| p.age(now))
+            .unwrap_or(f32::INFINITY);
+        let entry = self
+            .desk
+            .greeting
+            .map(|t| (now - t) as f32)
+            .unwrap_or(f32::INFINITY);
+        let pose_time = if animated { age } else { f32::INFINITY };
+        let greet = if animated { pulse(entry, 0., 0.6) } else { 0. };
+        let wave = hover(
+            ctx,
+            res.id.with("greet"),
+            res.hovered() || drag || self.desk.picker,
+        );
+        let expect = motion::fade(ctx, res.id.with("expect"), drag, 0.2);
+        let hug = smooth(pose_time / 0.20) * (1. - smooth((pose_time - 0.38) / 0.18));
+        let cheer = pulse(pose_time, 0.4, 0.54) + pulse(pose_time, LAND - 0.06, 0.39) * 0.63;
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let look = if let Some(ball) = fetch.ball.or(self.desk.destination) {
+            ((ball - friend) / 90.).clamp(Vec2::splat(-1.), Vec2::splat(1.))
+        } else if (THROW..LAND + 0.2).contains(&pose_time) {
+            let glance = smooth((age - THROW) / 0.23) * (1. - smooth((age - LAND) / 0.2));
+            vec2(-glance, -glance * 0.6)
+        } else if active {
+            behavior.look
+        } else if animated {
+            pointer
+                .map(|v| ((v - c) / 85.).clamp(Vec2::splat(-1.), Vec2::splat(1.)))
+                .unwrap_or_default()
+        } else {
+            Vec2::ZERO
+        };
+        let energy = greet.max(hug).max(cheer).max(expect);
+        let welcome = (0.69 * wave + 0.46 * expect + greet).clamp(0., 1.) * (1. - hug);
+        let wag = if animated {
+            energy * (now as f32 * 18.).sin()
+        } else {
+            0.
+        };
+        if animated && (entry < 0.6 || age < SETTLED) {
+            ctx.request_repaint();
+        }
+        let happy = age < 2.24;
+        if happy {
+            ctx.request_repaint_after(Duration::from_secs_f32((2.27 - age).max(0.01)));
+        } else {
+            self.desk.parcel = None;
+        }
+        let joy = if animated {
+            pulse(pat, 0., 0.96) + 0.52 * pulse(pat, 0.91, 0.36)
+        } else {
+            0.
+        };
+        let pos = friend
+            - vec2(
+                0.,
+                if animated {
+                    behavior.raised + wave * 3. + 3.5 * greet + joy * 5.
+                } else {
+                    0.
+                },
+            );
+        let glow = motion::fade(ctx, res.id.with("glow"), drag || age < 0.65, 0.205);
+        if glow > 0. {
+            p.circle_filled(c, 79., white((glow * 103.) as u8));
+            p.circle_stroke(c, 76., Stroke::new(2_f32, BLUE.gamma_multiply(glow)));
+        }
+        let foot = center(friend.x, c.y + fetch.floor + 63., 99., 12.);
+        p.add(
+            Shadow {
+                offset: [0, 1],
+                blur: 10,
+                spread: 0,
+                color: rgb(0x102249).gamma_multiply(0.20),
+            }
+            .as_shape(foot, 7),
+        );
+        let pose = pet::Pose {
+            welcome: welcome.max(if playing || self.desk.aim { 1. } else { 0. }),
+            hug,
+            cheer,
+            wag: wag + fetch.tilt * 2.2 + joy * (pat.min(1.4) * 13.).sin(),
+            blink: if petted || (1.91..2.24).contains(&game) {
+                1.
+            } else {
+                pulse(pose_time, 0.115, 0.21)
+            },
+            look,
+        };
+        let action = if petted
+            || playing
+            || self.desk.aim
+            || self.desk.picker
+            || happy
+            || greet > 0.05
+            || (drag && !behavior.moving)
+        {
+            pet::Frame::Sit
+        } else {
+            behavior.frame
+        };
+        self.desk.player.draw(p, kind, pos, pose, action);
+        if behavior.sleep > 0. && action == pet::Frame::Nap {
+            let t = behavior.sleep;
+            for (i, (x, y, size)) in [(44., -26., 12.), (57., -40., 15.), (71., -56., 19.)]
+                .into_iter()
+                .enumerate()
+            {
+                let alpha = smooth(t * 1.7 - i as f32 * 0.35);
+                let pt = pos + vec2(x, y + 9. * (1. - alpha));
+                let shade = rgb(0x214170).gamma_multiply(0.46 * alpha);
+                p.text(
+                    pt + vec2(0., 1.4),
+                    Align2::CENTER_CENTER,
+                    "Z",
+                    bold(size),
+                    shade,
+                );
+                p.text(
+                    pt,
+                    Align2::CENTER_CENTER,
+                    "Z",
+                    bold(size),
+                    WHITE.gamma_multiply(alpha),
+                );
+            }
+        }
+        if animated && petted {
+            play::hearts(p, c, pat);
+        }
+        if let Some(ball) = fetch.ball {
+            hits.push(Rect::from_center_size(ball, Vec2::splat(38.)));
+            play::toy(p, ball, fetch.size, game * 8.);
+        } else if playing && !animated {
+            play::toy(p, c + vec2(0., 34.), 15., 0.54);
+        }
+        if energy > 0. && !playing {
+            for (x, y, r) in [
+                (-67., -29., 6.),
+                (-58., -45., 3.),
+                (60., -26., 5.),
+                (58., -53., 3.5),
+            ] {
+                spark(p, c + vec2(x, y - greet * 4.), r * energy, rgb(0xffc02f));
+            }
+        }
+        let text = if over_target {
+            "松手交给我".to_owned()
+        } else if drag {
+            "我来啦！".to_owned()
+        } else if let Some(parcel) = &self.desk.parcel {
+            if parcel.skipped > 0 {
+                format!("收到 {} 份 · 跳过 {}", parcel.ids.len(), parcel.skipped)
+            } else if age < LAND && animated {
+                "接住啦！".to_owned()
+            } else {
+                format!("已挂好 {} 个文件", parcel.ids.len())
+            }
+        } else if self.desk.aim {
+            "松手，我去捡！".into()
+        } else if petted {
+            ["呼噜噜～", "再摸摸我吧", "汪！好喜欢", "蹭蹭你的手"][kind as usize].into()
+        } else if playing {
+            if game < 1.1 {
+                "去追球啦！"
+            } else {
+                "捡回来啦！"
+            }
+            .into()
+        } else if res.hovered() {
+            "点我摸摸 · 拖动搬家".into()
+        } else if matches!(action, pet::Frame::Look(_)) {
+            ["喵？", "在看我吗？", "汪！", "我在这里呀"][kind as usize].into()
+        } else {
+            "把文件拖给我".to_owned()
+        };
+        let hide = behavior.quiet && !drag && !happy && !petted && !playing && !self.desk.picker;
+        let opacity = 1. - motion::fade(ctx, Id::new("quiet-pet"), hide, 0.22);
+        if opacity > 0.001 {
+            let mut overlay = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("companion-tools")
+                    .max_rect(ui.max_rect()),
+            );
+            overlay.set_opacity(opacity);
+            let ui = &overlay;
+            let p = ui.painter();
+            let bubble = center(
+                friend.x,
+                (friend.y - 93. - joy * 7.).max(24.),
+                (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
+                32.,
+            );
+            hits.push(bubble.expand(10.));
+            let accent = drag || happy;
+            let color = if accent { BLUE } else { WHITE };
+            shadow(p, bubble, 16);
+            p.rect_filled(bubble, 16, color);
+            let tip = bubble.center_bottom();
+            p.add(Shape::convex_polygon(
+                vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
+                color,
+                Stroke::NONE,
+            ));
+            centered(
+                p,
+                bubble.center(),
+                &text,
+                13.,
+                if accent { WHITE } else { INK },
+            );
+            let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
+            hits.push(controls.expand(13.));
+            glass(p, controls, 20);
+            for (i, (name, tip)) in [
+                ("panels-top-left", "返回主窗口 (Esc)"),
+                ("scan", "截图"),
+                ("paw", "更换伙伴"),
+                ("ball", "抛球"),
+                (
+                    if self.desk.folded {
+                        "chevron-down"
+                    } else {
+                        "minus"
+                    },
+                    if self.desk.folded {
+                        "展开绳子"
+                    } else {
+                        "收起绳子"
+                    },
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = center(c.x + (i as f32 - 2.) * 36., controls.center().y, 33., 32.);
+                let clicked = match i {
+                    2 => play::control(ui, r, false, self.desk.picker).clicked(),
+                    3 => {
+                        let ball = play::control(ui, r, true, playing || self.desk.aim);
+                        if ball.drag_started_by(PointerButton::Primary) {
+                            self.desk.picker = false;
+                            self.desk.pat = None;
+                            self.desk.play = None;
+                            self.desk.aim = true;
+                            self.desk.check_at = 0.;
+                            ctx.request_repaint();
+                        }
+                        ball.clicked()
+                    }
+                    _ => tool(ui, r, name, tip, false),
+                };
+                if clicked {
+                    match i {
+                        0 => self.switch_mode(ctx, false),
+                        1 => {
+                            self.desk.picker = false;
+                            self.capture(ctx, frame);
+                        }
+                        2 => {
+                            self.desk.play = None;
+                            self.desk.picker = !self.desk.picker;
+                        }
+                        3 => {
+                            self.desk.picker = false;
+                            self.desk.pat = None;
+                            self.desk.play = Some(now);
+                            self.desk.destination = None;
+                            self.desk.check_at = 0.;
+                        }
+                        _ => {
+                            self.desk.picker = false;
+                            self.desk.folded = !self.desk.folded;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if self.desk.aim
+            && let Some(at) = self.desk.destination
+        {
+            hits.push(Rect::from_center_size(at, Vec2::splat(50.)));
+            p.circle_filled(at, 21., white(86));
+            play::toy(p, at, 15., at.x * 0.027);
+        }
+        if animated
+            && let (Some(parcel), Some(dest)) = (&self.desk.parcel, target)
+            && let Some(file) = self.store.data.find(parcel.ids[0])
+        {
+            let flight = parcel.age(now);
+            if flight < LAND + 0.34 {
+                let end = dest.center_top() + vec2(0., 46.);
+                let paws = c + vec2(0., 35.);
+                let point = trajectory(parcel.origin, paws, end, flight);
+                let alpha = 1. - smooth((flight - LAND + 0.02) / 0.12);
+                for i in (1..=6).rev() {
+                    let trace = flight - 0.022 * i as f32;
+                    if (THROW..LAND).contains(&trace) {
+                        let v = trajectory(parcel.origin, paws, end, trace);
+                        p.circle_filled(v, (7 - i) as f32 * 0.85, white((alpha * 173.) as u8));
+                        hits.push(Rect::from_center_size(v, Vec2::splat(13.)));
+                    }
+                }
+                let mut flying = p.clone();
+                flying.set_opacity(alpha);
+                let size = 36. + 24. * smooth((flight - 0.43) / 0.27);
+                hits.push(Rect::from_center_size(point, Vec2::splat(size + 15.)));
+                let bound = Rect::from_center_size(point, vec2(0.81 * size, size));
+                shadow(&flying, bound, 9);
+                card::file_icon(&flying, point, size, &file.name);
+                let burst = pulse(flight, LAND - 0.02, 0.36);
+                for i in 0..8 {
+                    let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
+                    let star = end + dir * (35. + (flight - LAND) * 80.);
+                    if burst > 0. {
+                        hits.push(Rect::from_center_size(star, Vec2::splat(14.)));
+                    }
+                    spark(p, star, burst * 5.5, rgb(0xffb324));
+                }
+            }
+        }
+        let controls = center(c.x, c.y + 91., 190., 40.);
+        let reveal = motion::fade(ctx, Id::new("pet-picker"), self.desk.picker, 0.19);
+        if reveal > 0. {
+            let sign = if c.x > size.x * 0.5 { -1. } else { 1. };
+            let panel = center(
+                (c.x + sign * (319. - (1. - reveal) * 8.)).clamp(219., (size.x - 219.).max(219.)),
+                (c.y + 9.).clamp(113., (size.y - 119.).max(113.)),
+                414.,
+                206.,
+            );
+            hits.push(panel.expand(20.));
+            if self.desk.picker
+                && ctx.input(|i| i.pointer.any_pressed())
+                && pointer.is_some_and(|pos| {
+                    !panel.contains(pos)
+                        && !pet_rect(friend).contains(pos)
+                        && !controls.contains(pos)
+                })
+            {
+                self.desk.picker = false;
+            }
+            self.pet_picker(ui, panel, reveal);
+        }
+    }
+
+    fn pet_picker(&mut self, ui: &Ui, r: Rect, t: f32) {
+        let mut p = ui.painter().clone();
+        p.set_opacity(t);
+        glass(&p, r, 20);
+        let ctx = ui.ctx();
+        let header = pos2(r.left() + 21., r.top() + 28.);
+        p.text(header, Align2::LEFT_CENTER, "我的桌宠", bold(17.), INK);
+        let can_jump = motion::enabled(ctx) && !self.store.data.pet_still && !self.desk.folded;
+        if can_jump {
+            for (index, (title, tip, glyph, call)) in [
+                (
+                    "跳上绳子",
+                    "跳上绳子玩耍 (J)",
+                    "move-up-right",
+                    perch::Call::Play,
+                ),
+                (
+                    "绳上打盹",
+                    "趴在绳子上打盹 (Shift + J)",
+                    "cloud",
+                    perch::Call::Sleep,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bounds = center(r.right() - 229. + 120. * index as f32, header.y, 111., 29.);
+                let button = area(ui, ("jump-to-rope", index), bounds, tip);
+                let over = hover(ctx, button.id.with("active"), button.hovered());
+                p.rect_filled(bounds, 14, mix(FAINT, rgb(0xd7e6ff), over));
+                icon(&p, glyph, bounds.center() - vec2(32., 0.), 15., BLUE);
+                centered(&p, bounds.center() + vec2(9., 0.), title, 13., BLUE);
+                if button.clicked() && self.desk.picker {
+                    self.desk.visits.request = Some(call);
+                    self.desk.picker = false;
+                    self.desk.pat = None;
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            label(
+                &p,
+                header + vec2(84., 1.),
+                "点击切换伙伴   ·   按住桌宠可移动",
+                12.,
+                DIM,
+            );
+        }
+        let close = center(r.right() - 26., header.y, 28., 28.);
+        let exit = area(ui, "close-pet", close, "");
+        icon(
+            &p,
+            "x",
+            close.center(),
+            16.,
+            if exit.hovered() { BLUE } else { SUB },
+        );
+        if exit.clicked() {
+            self.desk.picker = false;
+        }
+        for i in 0..4 {
+            let bounds = rect(r.left() + 14. + i as f32 * 98., r.top() + 53., 91., 138.);
+            let pick = area(ui, ("pet-option", i), bounds, "");
+            let on = self.store.data.pet == i as u8;
+            let hot = hover(ctx, pick.id.with("hot"), pick.hovered());
+            let active = hover(ctx, pick.id.with("active"), on);
+            let fill = [0xfff3df, 0xf3f1fa, 0xffeee8, 0xedf7ee][i];
+            p.rect_filled(bounds, 14, mix(rgb(fill), FAINT, active));
+            p.rect_stroke(
+                bounds,
+                14,
+                Stroke::new(1.65_f32, BLUE.gamma_multiply(active.max(0.32 * hot))),
+                StrokeKind::Inside,
+            );
+            let b = bounds.center_top();
+            pet::paint(
+                &p,
+                i as u8,
+                b + vec2(0., 49.),
+                87.,
+                pet::Pose {
+                    welcome: hot,
+                    ..Default::default()
+                },
+            );
+            centered(
+                &p,
+                b + vec2(0., 102.),
+                pet::NAMES[i],
+                14.,
+                mix(INK, BLUE, active),
+            );
+            centered(&p, b + vec2(0., 121.), pet::TYPES[i], 11.5, SUB);
+            if active > 0. {
+                let mark = bounds.right_top() + vec2(-11., 11.);
+                p.circle_filled(mark, 8. * active, BLUE);
+                icon(&p, "check", mark, 12., WHITE.gamma_multiply(active));
+            }
+            if pick.clicked() && self.desk.picker {
+                if self.change(|s| s.pet = i as u8) {
+                    self.desk.greeting = Some(self.clock);
+                }
+                self.desk.picker = false;
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepted_file_pauses_in_paws_then_lands_under_peg() {
+        let start = pos2(1338., 110.);
+        let paws = pos2(1328., 157.);
+        let end = Layout::new(1440.).slot(0, 23).rect.center_top() + vec2(0., 46.);
+        assert_eq!(trajectory(start, paws, end, 0.), start);
+        for t in [0.24, 0.32, THROW] {
+            assert_eq!(trajectory(start, paws, end, t), paws);
+        }
+        let mid = trajectory(start, paws, end, (THROW + LAND) / 2.);
+        assert!(mid.x > end.x && mid.x < paws.x);
+        assert!(mid.y < end.y);
+        assert!(trajectory(start, paws, end, LAND).distance(end) < 0.001);
+        let mut x = paws.x;
+        for n in 0..=120 {
+            let pos = trajectory(start, paws, end, THROW + (LAND - THROW) * n as f32 / 120.);
+            assert!(pos.y >= 30. && pos.x <= x + 0.001);
+            x = pos.x;
+        }
+    }
+
+    #[test]
+    fn later_motion_does_not_move_a_released_pet() {
+        let end = pos2(1160., 620.);
+        assert_eq!(
+            release_point(&[
+                Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE
+                },
+                Event::PointerMoved(pos2(312., 455.)),
+            ]),
+            Some(end)
+        );
+    }
+
+    #[test]
+    fn no_idle_bounce_or_scale_nan() {
+        assert_eq!(pulse(f32::INFINITY, 0., 0.6), 0.);
+        assert_eq!(pulse(0.9, 0., 0.6), 0.);
+        assert_eq!(pulse(0.3, 0., 0.6), 1.);
+    }
+}
