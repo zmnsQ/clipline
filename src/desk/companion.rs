@@ -91,16 +91,6 @@ fn pulse(t: f32, start: f32, duration: f32) -> f32 {
         (f * std::f32::consts::PI).sin()
     }
 }
-fn trajectory(start: Pos2, paws: Pos2, dest: Pos2, age: f32) -> Pos2 {
-    if age < THROW {
-        return start.lerp(paws, ease_out(age / 0.24));
-    }
-    let t = smooth((age - THROW) / (LAND - THROW));
-    let mut pos = paws.lerp(dest, t);
-    pos.y -= t * (1. - t) * 246.;
-    pos
-}
-
 // Do not leave a rectangular hit area in the corners of the glass pills.
 pub(crate) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: f32) {
     let rows = (radius * density).ceil() as i32;
@@ -208,16 +198,17 @@ impl Desk {
         if self.life.pose.expecting {
             return Some(("我来啦！".into(), 1.));
         }
-        if self.incoming.busy() {
-            return Some(("正在接收…".into(), 1.));
+        if let Some(offer) = self.incoming.offer() {
+            return (now - offer.start > 0.7).then(|| ("正在接收…".into(), 1.));
         }
         if let Some(parcel) = &self.parcel
             && parcel.age(now) < DELIVERY_TIME
         {
+            if animated && parcel.age(now) < parcel.last_landing() {
+                return None;
+            }
             let text = if parcel.skipped > 0 {
                 format!("收到 {} 份 · 跳过 {}", parcel.ids.len(), parcel.skipped)
-            } else if parcel.age(now) < LAND && animated {
-                "接住啦！".into()
             } else if parcel.ids.len() == 1
                 && data
                     .find(parcel.ids[0])
@@ -227,7 +218,12 @@ impl Desk {
             } else {
                 format!("已挂好 {} 份内容", parcel.ids.len())
             };
-            return Some((text, fade(DELIVERY_TIME - parcel.age(now))));
+            let appear = if animated {
+                smooth((parcel.age(now) - parcel.last_landing()) / 0.12)
+            } else {
+                1.
+            };
+            return Some((text, appear * fade(DELIVERY_TIME - parcel.age(now))));
         }
         if self.aim {
             return Some(("松手，我去捡！".into(), 1.));
@@ -278,7 +274,7 @@ impl App {
         frame: &eframe::Frame,
         c: Pos2,
         drag: bool,
-        target: Option<Rect>,
+        targets: &[delivery::Target],
         hits: &mut Vec<Rect>,
     ) {
         let p = &ui.painter().clone();
@@ -287,6 +283,7 @@ impl App {
         let behavior = self.desk.life.pose;
         let over_target = drag;
         let drag = over_target || behavior.expecting;
+        let pending = self.desk.incoming.offer().is_some();
         let active = motion::enabled(ctx) && !self.store.data.pet_still;
         if active {
             self.desk.player.prepare(ctx, kind)
@@ -304,7 +301,7 @@ impl App {
         let local = ctx.input(|i| i.pointer.hover_pos());
         // There is no egui cursor while crossing click-through pixels. Use
         // the actual pet surface, including when the root is a short strip.
-        let pointer = if cfg!(target_os = "macos") || self.desk.toolbar.visible.is_some() {
+        let pointer = if drag || cfg!(target_os = "macos") || self.desk.toolbar.visible.is_some() {
             self.desk
                 .pet_window
                 .as_ref()
@@ -427,17 +424,22 @@ impl App {
             .greeting
             .map(|t| (now - t) as f32)
             .unwrap_or(f32::INFINITY);
-        let pose_time = if animated { age } else { f32::INFINITY };
+        let delivering = drag || pending || age < DELIVERY_TIME;
+        let handling = animated && (drag || pending || age < SETTLED);
+        let reach = motion::fade(
+            ctx,
+            id.with("outstretched"),
+            drag || pending || age < GRASP,
+            0.19,
+        );
         let greet = if animated { pulse(entry, 0., 0.6) } else { 0. };
-        let wave = hover(ctx, id.with("greet"), hovered || drag || self.desk.picker);
-        let expect = motion::fade(ctx, id.with("expect"), drag, 0.2);
-        let hug = smooth(pose_time / 0.20) * (1. - smooth((pose_time - 0.38) / 0.18));
-        let cheer = pulse(pose_time, 0.4, 0.54) + pulse(pose_time, LAND - 0.06, 0.39) * 0.63;
+        let wave = hover(
+            ctx,
+            id.with("greet"),
+            !delivering && (hovered || self.desk.picker),
+        );
         let look = if let Some(ball) = fetch.ball.or(self.desk.destination) {
             ((ball - friend) / 90.).clamp(Vec2::splat(-1.), Vec2::splat(1.))
-        } else if (THROW..LAND + 0.2).contains(&pose_time) {
-            let glance = smooth((age - THROW) / 0.23) * (1. - smooth((age - LAND) / 0.2));
-            vec2(-glance, -glance * 0.6)
         } else if active {
             behavior.look
         } else if animated {
@@ -447,8 +449,8 @@ impl App {
         } else {
             Vec2::ZERO
         };
-        let energy = greet.max(hug).max(cheer).max(expect);
-        let welcome = (0.69 * wave + 0.46 * expect + greet).clamp(0., 1.) * (1. - hug);
+        let energy = if delivering { 0. } else { greet };
+        let welcome = (0.69 * wave + energy).clamp(0., 1.);
         let wag = if animated {
             energy * (now as f32 * 18.).sin()
         } else {
@@ -487,29 +489,6 @@ impl App {
                     0.
                 },
             );
-        let glow = motion::fade(ctx, id.with("glow"), drag || age < 0.65, 0.205);
-        if glow > 0. {
-            if desktop::clips_drawing() {
-                rounded_hits(
-                    hits,
-                    Rect::from_center_size(c, Vec2::splat(158.)),
-                    79.,
-                    ctx.pixels_per_point(),
-                );
-            }
-            p.circle_filled(c, 79., white((glow * 103.) as u8));
-            p.circle_stroke(c, 76., Stroke::new(2_f32, BLUE.gamma_multiply(glow)));
-        }
-        let foot = center(friend.x, c.y + fetch.floor + 63., 99., 12.);
-        p.add(
-            Shadow {
-                offset: [0, 1],
-                blur: 10,
-                spread: 0,
-                color: rgb(0x102249).gamma_multiply(0.20),
-            }
-            .as_shape(foot, 7),
-        );
         let reminder_busy = !enabled
             || drag
             || hovered
@@ -529,15 +508,68 @@ impl App {
             )
             || pointer.is_some_and(|pt| center(friend.x, friend.y + 94., 190., 48.).contains(pt));
         self.update_reminder(ui, friend, reminder_busy);
+        // Keep the paws closed while an image is decoded. A slow decoder
+        // must never send the animal back to idle or replay the catch.
+        let offer = self.desk.incoming.offer().filter(|_| {
+            self.desk
+                .parcel
+                .as_ref()
+                .is_none_or(|p| now >= p.ready_at())
+        });
+        let parcel = self.desk.parcel.as_ref().filter(|_| offer.is_none());
+        let first = targets.iter().find(|t| t.index == 0);
+        let dest = first.map_or(pos2(140., 130.), |t| t.rect.center());
+        let (origin, t, count) = if let Some(offer) = offer {
+            let age = (now - offer.start) as f32;
+            if animated && age < 0.57 {
+                ctx.request_repaint();
+            } else if age <= 0.70 {
+                ctx.request_repaint_after(Duration::from_secs_f32(0.71 - age));
+            }
+            (offer.origin, age.clamp(0., GRASP), offer.count)
+        } else if let Some(parcel) = parcel {
+            (parcel.origin, age, parcel.ids.len())
+        } else {
+            (pointer.unwrap_or(c), 0., 0)
+        };
+        let catch = delivery::Catch {
+            center: friend,
+            origin,
+            dest,
+            age: t,
+            kind,
+            reach,
+            count,
+        };
+        let gesturing = active && (handling || reach > 0.01) && !behavior.moving;
+        let rig = gesturing.then(|| catch.pose());
+        let lift = rig.map_or(0., |pose| (friend.y - pose.at.y).max(0.));
+        let foot = center(
+            friend.x,
+            c.y + fetch.floor + 63.,
+            99. - lift * 1.5,
+            12. - lift * 0.35,
+        );
+        // A shallow blurred rounded rectangle folds over itself when its
+        // diameter shrinks below the blur radius at takeoff.
+        for j in 0..6 {
+            let k = j as f32 / 6.;
+            let alpha = (1. - lift * 0.041) * (0.017 + k * 0.044);
+            p.add(Shape::ellipse_filled(
+                foot.center(),
+                foot.size() * (0.56 - 0.32 * k),
+                rgb(0x102249).gamma_multiply(alpha),
+            ));
+        }
         let mut pose = pet::Pose {
             welcome: welcome.max(if playing || self.desk.aim { 1. } else { 0. }),
-            hug,
-            cheer,
+            hug: 0.,
+            cheer: 0.,
             wag: wag + fetch.tilt * 2.2 + joy * (pat.min(1.4) * 13.).sin(),
             blink: if petted || (1.91..2.24).contains(&game) {
                 1.
             } else {
-                pulse(pose_time, 0.115, 0.21)
+                0.
             },
             look,
         };
@@ -548,6 +580,7 @@ impl App {
             || playing
             || self.desk.aim
             || self.desk.picker
+            || pending
             || happy
             || greet > 0.05
             || (drag && !behavior.moving)
@@ -558,7 +591,60 @@ impl App {
         };
         let bed = motion::fade(ctx, id.with("bed"), action == pet::Frame::Nap, 0.20);
         cushion(p, foot.center(), kind, bed, hits);
-        self.desk.player.draw(p, kind, pos, pose, action, active);
+        let draw_papers = |hits: &mut Vec<Rect>| {
+            if !handling {
+                return;
+            }
+            if let Some(offer) = offer {
+                delivery::Paper {
+                    target: delivery::Target {
+                        rect: Rect::from_center_size(dest, vec2(210., 184.)),
+                        angle: 0.,
+                        id: 0,
+                        cover: false,
+                        index: 0,
+                    },
+                    name: &offer.name,
+                    photo: None,
+                    shot: false,
+                    developing: offer.image,
+                    art: &self.art,
+                }
+                .draw(p, hits, catch);
+            } else if parcel.is_some() {
+                for &target in targets.iter().rev() {
+                    if let Some(file) = self.store.data.find(target.id) {
+                        delivery::Paper {
+                            target,
+                            name: &file.name,
+                            photo: self.thumbs.get(&target.id),
+                            shot: file.kind == Kind::Shot,
+                            developing: false,
+                            art: &self.art,
+                        }
+                        .draw(p, hits, catch);
+                    }
+                }
+            }
+        };
+        if let Some(rig) = rig {
+            self.desk.player.receive(p, kind, rig, || {
+                if t < THROW {
+                    draw_papers(hits);
+                }
+            });
+            let accent = offer.map_or(catch, |o| delivery::Catch {
+                age: (now - o.start) as f32,
+                ..catch
+            });
+            delivery::accents(p, hits, accent, rig);
+        } else {
+            self.desk.player.draw(p, kind, pos, pose, action, active);
+        }
+        if !gesturing || t >= THROW {
+            draw_papers(hits);
+        }
+
         hits.extend(self.desk.player.body.regions());
         if behavior.sleep > 0. && action == pet::Frame::Nap {
             let t = behavior.sleep;
@@ -623,15 +709,15 @@ impl App {
         let speech = self
             .desk
             .speech(over_target, &self.store.data, now, animated);
-        let speaking = speech.as_ref().is_some_and(|(_, alpha)| *alpha > 0.001);
+        let speaking = delivering || speech.as_ref().is_some_and(|(_, alpha)| *alpha > 0.001);
         if let Some((text, alpha)) = speech
-            && speaking
+            && alpha > 0.001
         {
             let mut p = p.clone();
             p.multiply_opacity(alpha);
             let bubble = center(
                 friend.x,
-                if self.desk.toolbar.visible.is_some() || hovered {
+                if !delivering && (self.desk.toolbar.visible.is_some() || hovered) {
                     friend.y + 91.
                 } else {
                     (friend.y - 93. - joy * 7.).max(24.)
@@ -649,8 +735,7 @@ impl App {
                 rounded_hits(hits, bubble, 16., ctx.pixels_per_point());
                 hits.push(center(tip.x, tip.y + dir * 3., 12., 6.));
             }
-            let accent = drag || happy;
-            let color = if accent { BLUE } else { WHITE };
+            let color = WHITE;
             shadow(&p, bubble, 16);
             p.rect_filled(bubble, 16, color);
             p.add(Shape::convex_polygon(
@@ -662,13 +747,7 @@ impl App {
                 color,
                 Stroke::NONE,
             ));
-            centered(
-                &p,
-                bubble.center(),
-                &text,
-                13.,
-                if accent { WHITE } else { INK },
-            );
+            centered(&p, bubble.center(), &text, 13., INK);
         }
         if self.desk.system_arc && !drag && !playing && !self.desk.aim && !speaking {
             system::arc(
@@ -687,7 +766,7 @@ impl App {
         // A visible fan has its own hover lifetime. Do not depend on a
         // fresh mouse event, the pet's outline or a pending close timer.
         let over_controls = pointer.is_some_and(|pt| menu.contains(pt));
-        let show = if enabled && (!drag || over_controls) && !self.desk.visits.active() {
+        let show = if enabled && !delivering && !self.desk.visits.active() {
             menu.reveal(now, over_body, pointer)
         } else {
             menu.parked = None;
@@ -813,55 +892,6 @@ impl App {
             }
             p.circle_filled(at, 21., white(86));
             play::toy(p, at, 15., at.x * 0.027);
-        }
-        if animated
-            && let (Some(parcel), Some(dest)) = (&self.desk.parcel, target)
-            && let Some(file) = self.store.data.find(parcel.ids[0])
-        {
-            let flight = parcel.age(now);
-            if flight < LAND + 0.34 {
-                let end = dest.center_top() + vec2(0., 46.);
-                let paws = c + vec2(0., 35.);
-                let point = trajectory(parcel.origin, paws, end, flight);
-                let alpha = 1. - smooth((flight - LAND + 0.02) / 0.12);
-                for i in (1..=6).rev() {
-                    let trace = flight - 0.022 * i as f32;
-                    if (THROW..LAND).contains(&trace) {
-                        let v = trajectory(parcel.origin, paws, end, trace);
-                        p.circle_filled(v, (7 - i) as f32 * 0.85, white((alpha * 173.) as u8));
-                        if desktop::clips_drawing() && alpha > 0.01 {
-                            hits.push(Rect::from_center_size(v, Vec2::splat((7 - i) as f32 * 1.7)));
-                        }
-                    }
-                }
-                let mut flying = p.clone();
-                flying.set_opacity(alpha);
-                let size = 36. + 24. * smooth((flight - 0.43) / 0.27);
-
-                let bound = Rect::from_center_size(point, vec2(0.81 * size, size));
-                if let Some(photo) = self.thumbs.get(&file.id) {
-                    let pic = contain(photo, Rect::from_center_size(point, Vec2::splat(size)));
-                    let paper = pic.expand(3.);
-                    if desktop::clips_drawing() && alpha > 0.01 {
-                        rounded_hits(hits, paper, 5., ctx.pixels_per_point());
-                    }
-                    shadow(&flying, paper, 5);
-                    flying.rect_filled(paper, 5, WHITE);
-                    image(&flying, photo, pic);
-                } else {
-                    if desktop::clips_drawing() && alpha > 0.01 {
-                        hits.push(bound);
-                    }
-                    shadow(&flying, bound, 9);
-                    card::file_icon(&flying, point, size, &file.name);
-                }
-                let burst = pulse(flight, LAND - 0.02, 0.36);
-                for i in 0..8 {
-                    let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
-                    let star = end + dir * (35. + (flight - LAND) * 80.);
-                    spark(p, star, burst * 5.5, rgb(0xffb324), hits);
-                }
-            }
         }
         if enabled
             && !speaking
@@ -1413,7 +1443,11 @@ mod tests {
             skipped: 0,
         });
         for animated in [true, false] {
-            assert!(desk.speech(false, &data, 7.1, animated).is_some());
+            assert_eq!(
+                desk.speech(false, &data, 7.1, animated).is_some(),
+                !animated
+            );
+            assert!(desk.speech(false, &data, 8.65, animated).is_some());
             assert!(desk.speech(false, &data, 9.3, animated).is_none());
         }
     }
@@ -1466,27 +1500,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn accepted_file_pauses_in_paws_then_lands_under_peg() {
-        let start = pos2(1338., 110.);
-        let paws = pos2(1328., 157.);
-        let end = Layout::new(1440.).slot(0, 23).rect.center_top() + vec2(0., 46.);
-        assert_eq!(trajectory(start, paws, end, 0.), start);
-        for t in [0.24, 0.32, THROW] {
-            assert_eq!(trajectory(start, paws, end, t), paws);
-        }
-        let mid = trajectory(start, paws, end, (THROW + LAND) / 2.);
-        assert!(mid.x > end.x && mid.x < paws.x);
-        assert!(mid.y < end.y);
-        assert!(trajectory(start, paws, end, LAND).distance(end) < 0.001);
-        let mut x = paws.x;
-        for n in 0..=120 {
-            let pos = trajectory(start, paws, end, THROW + (LAND - THROW) * n as f32 / 120.);
-            assert!(pos.y >= 30. && pos.x <= x + 0.001);
-            x = pos.x;
-        }
-    }
-
     #[test]
     fn later_motion_does_not_move_a_released_pet() {
         let end = pos2(1160., 620.);

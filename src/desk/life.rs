@@ -396,6 +396,7 @@ impl App {
             || self.desk.picker
             || self.desk.reminder.is_some()
             || self.desk.parcel.is_some()
+            || self.desk.incoming.busy()
             || self
                 .desk
                 .play

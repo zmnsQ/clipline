@@ -9,6 +9,7 @@ use crate::{
 use egui::*;
 mod carry;
 mod companion;
+mod delivery;
 pub(crate) use companion::rounded_hits;
 pub(crate) use companion::welcome_icon;
 mod idle;
@@ -25,9 +26,13 @@ pub(crate) mod tug;
 
 pub(super) const HEIGHT: f32 = 306.;
 // Time from release at the animal, through the airborne arc, to the peg.
-const THROW: f32 = 0.46;
+const GRASP: f32 = 0.33;
+const THROW: f32 = 0.66;
 const PICKER_SPACE: f32 = crate::quota::Quotas::SCHEDULE_HEIGHT + 26.;
-const LAND: f32 = 1.16;
+const LAND: f32 = 1.40;
+fn landing_delay(index: usize) -> f32 {
+    index.min(6) as f32 * 0.08
+}
 const SETTLED: f32 = LAND + 0.85;
 pub(super) const GUTTER: f32 = 202.;
 struct Window {
@@ -44,6 +49,12 @@ pub(super) struct Parcel {
     pub skipped: usize,
 }
 impl Parcel {
+    fn last_landing(&self) -> f32 {
+        LAND + landing_delay(self.ids.len().saturating_sub(1))
+    }
+    fn ready_at(&self) -> f64 {
+        self.start + f64::from(self.last_landing()) + 0.10
+    }
     fn age(&self, clock: f64) -> f32 {
         (clock - self.start) as f32
     }
@@ -95,6 +106,7 @@ pub(super) struct Desk {
     usage: metrics::Sample,
     last_scroll: f64,
     parcel: Option<Parcel>,
+    handoff: delivery::Handoff,
     incoming: incoming::Queue,
     picker_active: summon::Summon,
     greeting: Option<f64>,
@@ -372,6 +384,13 @@ impl Desk {
             let now = ctx.input(|i| i.time);
             if now >= at {
                 self.realign_at = None;
+                // Xfwm may create its frame after the first XShape update.
+                // Reapply once after mapping, even if reduced motion kept
+                // the silhouette unchanged. Keep the existing mask in place.
+                #[cfg(target_os = "linux")]
+                {
+                    self.hit = HitTest::default();
+                }
                 if let Some(work) = self.area
                     && ctx
                         .input(|i| i.viewport().inner_rect)
@@ -542,7 +561,7 @@ impl App {
         let hovering = hovering || self.desk.pet_hover;
         let mut hits = vec![];
         let mut op = None;
-        let mut target = None;
+        let mut targets = Vec::new();
         let fold = motion::fade(&ctx, Id::new("fold-strip"), self.desk.folded, 0.29);
         let animate = motion::enabled(&ctx);
         let age = self
@@ -673,8 +692,33 @@ impl App {
                 .line
                 .paint(rail.painter(), &self.art.rope, line, &mut hits);
             hits.extend(self.desk.tug.paint(rail.painter(), line, &self.desk.line));
-            if entering {
-                target = Some(layout.slot(0, 0).rect);
+            if animate
+                && age < SETTLED
+                && let Some(parcel) = &self.desk.parcel
+            {
+                for (index, &id) in parcel
+                    .ids
+                    .iter()
+                    .take(delivery::PREVIEWS.min(layout.count))
+                    .enumerate()
+                {
+                    let slot = if entering {
+                        layout.slot(index, id)
+                    } else if let Some(slot) = slots.iter().find(|v| v.key == SlotKey::Card(id, 0))
+                    {
+                        *slot
+                    } else {
+                        continue;
+                    };
+                    let shift = self.desk.line.shift(slot.rect.center().x) + vec2(0., lift);
+                    targets.push(delivery::Target {
+                        index,
+                        id,
+                        rect: slot.rect.translate(shift),
+                        angle: slot.landing(0.51).angle + self.desk.line.angle(id),
+                        cover: false,
+                    });
+                }
             }
             let visuals = self.desk.stage.arrange(
                 &ctx,
@@ -704,12 +748,36 @@ impl App {
                     && let Some(parcel) = &self.desk.parcel
                     && let Some(index) = parcel.ids.iter().position(|&key| key == id)
                 {
-                    if index == 0 {
-                        target = Some(v.slot.rect);
-                    }
-                    let local_age = age - (LAND - 0.085) - 0.055 * index.min(6) as f32;
-                    if local_age < 0.51 {
-                        pose = v.slot.landing(local_age);
+                    let elapsed = age - LAND - landing_delay(index);
+                    if index < delivery::PREVIEWS {
+                        // A separate companion swaps before the root. Put
+                        // matching paper under its final frame, so the peg
+                        // never closes on an empty slot between presents.
+                        let overlap = if self.desk.separate {
+                            delivery::HANDOFF
+                        } else {
+                            0.
+                        };
+                        if elapsed < -overlap {
+                            continue;
+                        }
+                        if self.desk.separate
+                            && let Some(target) = targets.iter_mut().find(|t| t.id == id)
+                        {
+                            target.cover = self.desk.handoff.cover(
+                                index,
+                                parcel.start,
+                                ctx.cumulative_frame_nr(),
+                            );
+                        }
+                        if elapsed < 0.20 {
+                            pose = v.slot.landing(0.51);
+                            let open = 1. - motion::ease_out(elapsed / 0.145);
+                            pose.peg_lift = 10. * open;
+                            pose.peg_angle -= 0.24 * open;
+                        }
+                    } else if elapsed < 0.51 {
+                        pose = v.slot.landing(elapsed);
                     }
                 }
                 let x = pose.rect.center().x;
@@ -793,8 +861,11 @@ impl App {
                 }
             }
             if self.thumbs.len() > 12 {
-                self.thumbs
-                    .retain(|id, _| ids.contains(id) || self.store.swept_item(*id).is_some());
+                self.thumbs.retain(|id, _| {
+                    ids.contains(id)
+                        || targets.iter().any(|t| t.id == *id)
+                        || self.store.swept_item(*id).is_some()
+                });
             }
             self.thumbs.retain(|id, _| {
                 self.store.data.find(*id).is_some() || self.store.swept_item(*id).is_some()
@@ -869,7 +940,7 @@ impl App {
             ctx.request_repaint();
         }
         if let Some(level) = self.desk.companion_level(&self.store.data) {
-            self.pet_surface(&ctx, frame, level, pet_pos, hovering, target);
+            self.pet_surface(&ctx, frame, level, pet_pos, hovering, &targets);
             if level == WindowLevel::AlwaysOnBottom && !self.desk.editing {
                 self.desk.toolbar.yield_buttons(&mut hits, &ctx);
             }
@@ -884,7 +955,7 @@ impl App {
                 frame,
                 pet_pos,
                 hovering,
-                target,
+                &targets,
                 &mut hits,
             );
         }

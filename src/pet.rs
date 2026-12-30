@@ -3,6 +3,7 @@
 use crate::art::{Rotation, WHITE};
 use egui::*;
 mod idle;
+pub(crate) use idle::CatchPose;
 mod scale;
 mod silhouette;
 mod transition;
@@ -326,6 +327,7 @@ impl Player {
                 &images[RESTING],
                 kind.min(3) as usize,
                 idle::Stance {
+                    raised_paws: false,
                     at,
                     pose,
                     sink,

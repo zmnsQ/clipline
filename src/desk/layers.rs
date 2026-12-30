@@ -127,7 +127,7 @@ impl App {
         level: WindowLevel,
         pet: Pos2,
         hovering: bool,
-        target: Option<Rect>,
+        target: &[delivery::Target],
     ) {
         let work = self.desk.work_rect(root);
         // Window managers can keep an inset even on an undecorated window.

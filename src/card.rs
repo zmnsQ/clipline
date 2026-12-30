@@ -8,6 +8,7 @@ mod file;
 mod gesture;
 mod sticky;
 pub use file::file_icon;
+pub(crate) use file::{color as file_color, document};
 pub(crate) use sticky::{accent as sticky_accent, preview as sticky_preview, sticky_color};
 
 #[derive(Clone, Copy)]

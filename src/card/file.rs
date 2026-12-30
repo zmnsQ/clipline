@@ -12,7 +12,7 @@ fn extension(name: &str) -> &str {
         .unwrap_or("FILE")
 }
 
-pub(super) fn color(name: &str) -> Color32 {
+pub(crate) fn color(name: &str) -> Color32 {
     match extension(name).to_ascii_uppercase().as_str() {
         "PDF" => rgb(0xe45653),
         "PPT" | "PPTX" | "KEY" | "ODP" => rgb(0xe98135),
@@ -39,7 +39,7 @@ pub fn file_icon(p: &Painter, center: Pos2, height: f32, name: &str) {
     );
 }
 
-fn document(p: &Painter, rot: Rotation, c: Pos2, h: f32, name: &str) {
+pub(crate) fn document(p: &Painter, rot: Rotation, c: Pos2, h: f32, name: &str) {
     if h < 1. {
         return;
     }

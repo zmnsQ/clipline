@@ -5,6 +5,8 @@ use crate::motion::smooth;
 use egui::{emath::Rot2, *};
 use std::{f32::consts::TAU, time::Duration};
 
+mod receive;
+pub(crate) use receive::CatchPose;
 mod rhythm;
 use rhythm::Beat;
 pub(super) use rhythm::Rhythm;
@@ -52,7 +54,7 @@ const BONES: [Anatomy; 4] = [
 // [local x, y, width, height, packed x, y]. Give each piece a clear gutter
 // so linear sampling never picks up an adjacent piece.
 const WIDTH: usize = 766;
-const HEIGHT: usize = 528;
+const HEIGHT: usize = 640;
 const PARTS: [[i32; 6]; 6] = [
     [-189, 174, 166, 182, 382, 268], // tail, behind the haunches
     [-189, 174, 378, 182, 1, 268],   // torso and planted paws
@@ -63,6 +65,7 @@ const PARTS: [[i32; 6]; 6] = [
 ];
 const LID: i32 = 68;
 const LID_Y: i32 = 454;
+const IRIS_X: i32 = 585;
 
 fn coverage(kind: usize, point: Pos2) -> [f32; 6] {
     let bone = BONES[kind];
@@ -163,9 +166,15 @@ fn layers(kind: usize, source: &image::RgbaImage) -> ColorImage {
                     index * (LID as usize + 2) + 1 + x as usize,
                     (LID_Y + y) as usize,
                 )] = color.gamma_multiply(rim);
+                let eye = BONES[kind].eyes[index] + delta;
+                sheet[(
+                    (IRIS_X + index as i32 * (LID + 2) + x) as usize,
+                    (LID_Y + y) as usize,
+                )] = pixel(pivot + eye.x as i32, eye.y as i32).gamma_multiply(rim);
             }
         }
     }
+    receive::prepare(&mut sheet, source, kind);
     sheet
 }
 
@@ -180,6 +189,7 @@ pub(super) fn load(ctx: &Context, kind: usize) -> Sprite {
 pub(super) struct Stance {
     pub at: Pos2,
     pub pose: Pose,
+    pub raised_paws: bool,
     pub sink: f32,
     pub lean: f32,
 }
@@ -188,6 +198,7 @@ fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
     let Stance {
         at,
         pose,
+        raised_paws,
         sink,
         lean,
     } = stance;
@@ -208,11 +219,11 @@ fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
     let mut mesh = Mesh::with_texture(id);
     mesh.vertices.reserve(40);
     mesh.indices.reserve(60);
-    let mut part = |local: Pos2, uv: Pos2, size: Vec2, index: usize| {
+    let mut part = |local: Pos2, uv: Pos2, size: Vec2, sample: Vec2, index: usize| {
         let start = mesh.vertices.len();
         mesh.add_rect_with_uv(
             Rect::from_min_size(local, size),
-            Rect::from_min_size((uv.to_vec2() / atlas).to_pos2(), size / atlas),
+            Rect::from_min_size((uv.to_vec2() / atlas).to_pos2(), sample / atlas),
             WHITE,
         );
         for vertex in &mut mesh.vertices[start..] {
@@ -235,27 +246,47 @@ fn geometry(kind: usize, id: TextureId, stance: Stance, beat: Beat) -> Mesh {
             vertex.pos = soles + (point - base) * scale;
         }
     };
-    for (index, [x, y, w, h, u, v]) in PARTS.into_iter().enumerate() {
+    for (index, part_bounds) in PARTS.into_iter().enumerate() {
+        let [x, y, w, h, u, v] = if raised_paws && index == 1 {
+            receive::TORSO
+        } else {
+            part_bounds
+        };
         part(
             pos2(x as f32, y as f32),
             pos2(u as f32, v as f32),
             vec2(w as f32, h as f32),
+            vec2(w as f32, h as f32),
             index,
         );
     }
-    // Reveal the photographed lids from both rims. The brief opening between
-    // them continues to show the original catchlight, never a second face.
+    // Cover the full eye with the matching closed portrait, then compress
+    // the rounded eye patch vertically. A rectangular slit would leave
+    // square black corners at the midpoint of a blink.
     if beat.blink > 0. {
         let side = LID as f32;
         let half = side * 0.5;
-        let gap = (1. - beat.blink) * half;
+        let open = 1. - smooth(beat.blink / 0.89);
         for (i, eye) in body.eyes.into_iter().enumerate() {
-            let uv = pos2((i * (LID as usize + 2) + 1) as f32, LID_Y as f32);
-            let pos = eye - Vec2::splat(half);
-            let size = vec2(side, half - gap);
-            part(pos, uv, size, 3);
-            let lower = vec2(0., half + gap);
-            part(pos + lower, uv + lower, size, 3);
+            let x = (i * (LID as usize + 2)) as f32;
+            let uv = pos2(x + 1., LID_Y as f32);
+            part(
+                eye - Vec2::splat(half),
+                uv,
+                Vec2::splat(side),
+                Vec2::splat(side),
+                3,
+            );
+            if open > 0.035 {
+                let height = side * open;
+                part(
+                    eye - vec2(half, height * 0.5),
+                    pos2(IRIS_X as f32 + x, LID_Y as f32),
+                    vec2(side, height),
+                    Vec2::splat(side),
+                    3,
+                );
+            }
         }
     }
     mesh
@@ -295,6 +326,7 @@ mod tests {
                     Stance {
                         at,
                         pose: Pose::default(),
+                        raised_paws: false,
                         sink: 0.,
                         lean: 0.,
                     },
@@ -319,7 +351,7 @@ mod tests {
             assert_ne!(rest.vertices[8], stretch.vertices[8]);
             assert_ne!(rest.vertices[12], stretch.vertices[12]);
             assert_eq!(rest.vertices[4..8], stretch.vertices[4..8]);
-            assert_eq!(stretch.vertices.len(), 40);
+            assert_eq!(stretch.vertices.len(), 32);
         }
     }
 
@@ -340,6 +372,7 @@ mod tests {
                     Stance {
                         at,
                         pose: Pose::default(),
+                        raised_paws: false,
                         sink: 0.,
                         lean: 0.,
                     },

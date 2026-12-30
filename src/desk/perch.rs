@@ -22,8 +22,56 @@ pub(super) struct Visits {
     visit: Option<Visit>,
     picture: Option<Picture>,
     ringing: bool,
+    delivery: Delivery,
     pulling: bool,
     released: Option<f64>,
+}
+
+#[derive(Default)]
+struct Delivery {
+    start: Option<f64>,
+    attached: usize,
+    settling: bool,
+}
+
+impl Delivery {
+    // Advance past every contact crossed since the last repaint. In particular,
+    // do not replay hidden paper when the user pages back or restores motion.
+    fn contacts<'a>(&mut self, parcel: Option<&'a Parcel>, now: f64, animate: bool) -> &'a [u64] {
+        let start = parcel.map(|p| p.start);
+        if self.start != start {
+            self.start = start;
+            self.attached = 0;
+        }
+        let Some(parcel) = parcel else {
+            return &[];
+        };
+        let age = parcel.age(now);
+        if !animate || age >= SETTLED {
+            self.attached = parcel.ids.len();
+            return &[];
+        }
+        self.attached = self.attached.min(parcel.ids.len());
+        let first = self.attached;
+        while self.attached < parcel.ids.len() && age >= LAND + landing_delay(self.attached) {
+            self.attached += 1;
+        }
+        &parcel.ids[first..self.attached]
+    }
+
+    // Contacts must follow update_tracking: that is where freshly visible
+    // pegs get their pendula. Positive rotation carries the bottom to the left.
+    fn attach(line: &mut Line, pegs: &[(u64, f32)], ids: &[u64], from_x: f32, width: f32) -> bool {
+        let mut hit = false;
+        for &(id, x) in pegs {
+            if ids.contains(&id) {
+                let travel = ((from_x - x) / width.max(1.)).clamp(-1., 1.);
+                line.tap(id, 0.32 * travel.signum() + 0.26 * travel);
+                hit = true;
+            }
+        }
+        hit
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -675,7 +723,8 @@ impl App {
         }
         self.desk.visits.pulling = pulling;
         let recent = pulling || self.desk.visits.released.is_some_and(|t| now - t < 1.4);
-        let enabled = motion::enabled(ctx) && !self.store.data.pet_still;
+        let animate = motion::enabled(ctx);
+        let enabled = animate && !self.store.data.pet_still;
         let request = self.desk.visits.request.take().or_else(|| {
             if self.desk.editing {
                 return None;
@@ -685,6 +734,7 @@ impl App {
         let supported = self.desk.rope_reachable(&self.store.data);
         let busy = self.desk.grab.is_some()
             || self.desk.aim
+            || self.desk.incoming.busy()
             || self.desk.parcel.is_some()
             || self
                 .desk
@@ -770,7 +820,13 @@ impl App {
         }
         let visits = &mut self.desk.visits;
         let line = &mut self.desk.line;
-        if visits.extended() || released {
+        let contacts = visits.delivery.contacts(
+            self.desk.parcel.as_ref(),
+            now,
+            animate && !self.desk.folded && !pulling && !self.outgoing.active(),
+        );
+        let extended = visits.extended() || released;
+        if extended || visits.delivery.settling || !contacts.is_empty() {
             let pegs: Vec<_> = slots
                 .iter()
                 .filter_map(|s| match s.key {
@@ -779,14 +835,19 @@ impl App {
                 })
                 .collect();
             let load = visits.visit.as_ref().and_then(|v| v.load(now));
-            visits.ringing = line.update_tracking(now, width, &pegs, load, |t, velocity| {
+            let moving = line.update_tracking(now, width, &pegs, load, |t, velocity| {
                 if let Some(v) = &mut visits.visit
                     && v.age(t) > 0.24
                 {
                     v.balance.sample(t, velocity, recent);
                 }
             });
-            if visits.ringing {
+            let hit = Delivery::attach(line, &pegs, contacts, ground.x, width);
+            // A light paper impact fits inside the normal strip. Avoid growing
+            // the native window for a pet jump just to let the paper settle.
+            visits.ringing = extended && moving;
+            visits.delivery.settling = hit || (!extended && moving);
+            if moving || hit {
                 ctx.request_repaint_after(Duration::from_secs_f32(1. / 45.));
             }
             if let Some(visit) = &mut visits.visit {
@@ -865,6 +926,67 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_contacts_are_staggered_once_even_after_skipped_frames() {
+        let mut delivery = Delivery::default();
+        let mut parcel = Parcel {
+            ids: (1..=9).collect(),
+            start: 0.,
+            origin: Pos2::ZERO,
+            skipped: 0,
+        };
+        let at = |index| f64::from(LAND + landing_delay(index));
+        let batch = Some(&parcel);
+        assert!(delivery.contacts(batch, at(0) - 0.01, true).is_empty());
+        assert_eq!(delivery.contacts(batch, at(0), true), &[1]);
+        assert!(delivery.contacts(batch, at(0), true).is_empty());
+        assert_eq!(delivery.contacts(batch, at(3), true), &[2, 3, 4]);
+        assert_eq!(delivery.contacts(batch, at(8), true), &[5, 6, 7, 8, 9]);
+        assert!(delivery.contacts(batch, at(8) + 0.02, true).is_empty());
+
+        // Re-dropping an existing file can reuse its history ID.
+        parcel.start = 3.;
+        assert_eq!(delivery.contacts(Some(&parcel), 3. + at(0), true), &[1]);
+        assert!(
+            delivery
+                .contacts(Some(&parcel), 3. + at(1), false)
+                .is_empty()
+        );
+        assert!(
+            delivery
+                .contacts(Some(&parcel), 3. + at(3), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_clipped_file_carries_its_direction_into_the_pendulum_and_rebounds() {
+        let pegs = [(1, 260.), (2, 500.), (3, 740.)];
+        for (from, sign) in [(100., -1.), (900., 1.)] {
+            let mut line = Line::default();
+            line.update(0., 1000., &pegs, None);
+            assert!(!Delivery::attach(&mut line, &pegs, &[4], from, 1000.));
+            assert_eq!(line.velocity(500.), Vec2::ZERO);
+            assert!(Delivery::attach(&mut line, &pegs, &[2], from, 1000.));
+            assert!(line.velocity(500.).y > 0.);
+            let mut peak = 0_f32;
+            let mut rebound = false;
+            for frame in 1..=240 {
+                line.update(frame as f64 / 60., 1000., &pegs, None);
+                peak = peak.max(line.offset(500.));
+                rebound |= line.velocity(500.).y < -0.5;
+                if frame == 5 {
+                    assert!((0.02..0.13).contains(&(sign * line.angle(2))));
+                }
+            }
+            assert!(rebound && (0.3..5.).contains(&peak));
+            assert!(!line.update(4.1, 1000., &pegs, None));
+            assert_eq!(line.angle(2), 0.);
+            assert_eq!(line.offset(500.), 0.);
+        }
+    }
+
     #[test]
     fn floating_pet_needs_a_visible_rope_even_during_focus_transfer() {
         let mut data = Library::default();
