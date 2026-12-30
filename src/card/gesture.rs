@@ -263,11 +263,11 @@ mod tests {
         frame(&ctx, 0.1, click(SHOT));
         assert!(matches!(
             frame(&ctx, 0.2, click(pos2(592., 44.))),
-            Some(Copy(1))
+            Some(Copy(1, Some(_)))
         ));
         assert!(matches!(
             frame(&ctx, 0.3, click(pos2(554., 44.))),
-            Some(Star(1))
+            Some(Star(1, Some(_)))
         ));
         assert!(matches!(
             frame(&ctx, 0.4, click(pos2(630., 44.))),

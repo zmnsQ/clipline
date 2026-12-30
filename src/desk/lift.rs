@@ -134,7 +134,8 @@ impl App {
         let now = self.clock;
         let kind = self.store.data.pet.min(3);
         let animate = motion::enabled(ctx);
-        let free = animate && !self.store.data.pet_still;
+        let free =
+            animate && !self.store.data.pet_still && self.desk.rope_reachable(&self.store.data);
         let down = ctx.input(|i| i.pointer.primary_down());
         let hand = self.desk.grab.as_mut()?;
         let pointer = mouse.unwrap_or(hand.last);

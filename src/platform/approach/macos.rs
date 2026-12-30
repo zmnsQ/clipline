@@ -1,7 +1,7 @@
 use super::Sample;
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL};
-use objc2_foundation::{NSArray, NSPoint};
+use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
+use objc2_foundation::NSPoint;
 use std::{ffi::c_void, ptr::null};
 
 type Object = *const c_void;
@@ -69,16 +69,7 @@ impl Sensor {
                 let board = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
                 let revision = board.changeCount();
                 if press.is_some() && self.revision.is_some_and(|prev| prev != revision) {
-                    // Query advertised formats only, never URLs or file data.
-                    // Include the legacy type used by winit's drop receiver.
-                    #[allow(deprecated)]
-                    let files = unsafe {
-                        NSArray::from_slice(&[
-                            NSPasteboardTypeFileURL,
-                            objc2_app_kit::NSFilenamesPboardType,
-                        ])
-                    };
-                    self.file_drag = board.availableTypeFromArray(&files).is_some();
+                    self.file_drag = crate::platform::desktop::offered_drop(&board);
                 }
                 self.revision = Some(revision);
             });

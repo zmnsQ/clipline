@@ -5,6 +5,9 @@ use crate::{
 };
 use egui::*;
 
+mod bindings;
+pub(crate) use bindings::BindingsPanel;
+
 // Keep the dialog in place during its short exit, with input already disabled.
 // A replacement dialog shares the dim backdrop with its predecessor.
 #[derive(Clone, Copy)]
@@ -45,6 +48,7 @@ impl App {
         };
         let tag = match &dialog {
             Dialog::Settings => "settings",
+            Dialog::Shortcuts(_) => "shortcuts",
             Dialog::Write { .. } => "write",
             Dialog::Remove(_) => "delete",
             Dialog::Detail(id)
@@ -159,7 +163,7 @@ impl App {
         };
         let h = match dialog {
             Dialog::Remove(_) => 164.,
-            Dialog::Settings => 516.,
+            Dialog::Settings | Dialog::Shortcuts(_) => 516.,
             Dialog::Write { .. } => 366.,
             Dialog::Detail(_) if img => (ctx.screen_rect().height() - 140.).min(704.),
             Dialog::Detail(_) => 358.,
@@ -170,6 +174,7 @@ impl App {
         let p = ui.painter().clone();
         let heading = match &*dialog {
             Dialog::Settings => "设置",
+            Dialog::Shortcuts(_) => "快捷键",
             Dialog::Write { edit, .. } => {
                 if edit.is_some() {
                     "编辑内容"
@@ -201,6 +206,7 @@ impl App {
         };
         let (glyph, tint) = match &*dialog {
             Dialog::Settings => ("settings-2", BLUE),
+            Dialog::Shortcuts(_) => ("chevron-left", BLUE),
             Dialog::Write { .. } => ("square-pen", BLUE),
             Dialog::Remove(_) => ("trash-2", RED),
             Dialog::Detail(id) => self
@@ -227,6 +233,14 @@ impl App {
         }
         match dialog {
             Dialog::Settings => self.settings(ui, r),
+            Dialog::Shortcuts(panel) => {
+                if area(ui, "back-to-settings", badge, "返回设置").clicked() {
+                    self.platform.recording(false);
+                    self.tools.dialog = Some(Dialog::Settings);
+                } else {
+                    self.shortcut_settings(ui, r, panel);
+                }
+            }
             Dialog::Write {
                 edit,
                 text,
@@ -497,7 +511,8 @@ impl App {
                 "复制路径",
                 WHITE,
             ) {
-                self.platform.copy_text(&item.text, id);
+                self.platform
+                    .copy_text(&item.text, self.tools.copy_source(Some(id), None));
                 return true;
             }
             if button(
@@ -630,7 +645,7 @@ impl App {
             if file { "复制文件" } else { "复制" },
             BLUE,
         ) {
-            self.operate(Operation::Copy(id));
+            self.operate(Operation::Copy(id, None));
             return true;
         }
         if tool(
@@ -669,7 +684,7 @@ impl App {
             );
         }
         if star.clicked() {
-            self.operate(Operation::Star(id))
+            self.operate(Operation::Star(id, Some(star.id)))
         }
         false
     }
@@ -687,6 +702,15 @@ impl App {
             13.,
             DIM,
         );
+        if bindings::link(
+            ui,
+            "to-shortcuts",
+            center(right - 112., y + 18., 108., 34.),
+            "keyboard",
+            "快捷键",
+        ) {
+            self.tools.dialog = Some(Dialog::Shortcuts(BindingsPanel::default()));
+        }
         p.hline(x..=right, y + 51., Stroke::new(1_f32, EDGE));
         let entries = [
             (

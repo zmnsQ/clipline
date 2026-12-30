@@ -16,6 +16,7 @@ pub(super) fn apply(image: &mut RgbaImage, mark: &Mark, font: &[u8]) {
         }
         Tool::Mosaic => mosaic(image, mark),
         Tool::Text => text(image, mark, font),
+        Tool::Badge => badge(image, mark, font),
         _ => stroke(image, mark),
     }
 }
@@ -192,6 +193,68 @@ fn text(image: &mut RgbaImage, mark: &Mark, bytes: &[u8]) {
                 let py = origin.y as i32 + dy as i32;
                 if let Some(pixel) = image.get_pixel_mut_checked(px as u32, py as u32) {
                     pixel.blend(&rgba(mark, (coverage * 255.).round() as u8));
+                }
+            });
+        }
+    }
+}
+
+pub(super) fn contrast(mark: &Mark) -> egui::Color32 {
+    if mark.color.g() > 176 {
+        super::INK
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+pub(super) fn digit_size(mark: &Mark) -> f32 {
+    match mark.text.len() {
+        0 | 1 => 0.62,
+        2 => 0.53,
+        _ => 1.26 / mark.text.len() as f32,
+    }
+}
+
+// Rasterize a numbered marker directly at source scale. Clip to the image
+// instead of shifting the badge when its centre is close to an edge.
+fn badge(image: &mut RgbaImage, mark: &Mark, bytes: &[u8]) {
+    let c = mark.points[0];
+    let r = 0.5 * mark.weight;
+    let top = (c.y - r - 1.).floor() as u32;
+    let left = (c.x - r - 1.).floor() as u32;
+    for y in top..image.height().min((c.y + r + 1.).ceil() as u32) {
+        for x in left..image.width().min((c.x + r + 1.).ceil() as u32) {
+            let d = egui::pos2(x as f32 + 0.5, y as f32 + 0.5).distance(c);
+            let coverage = (r + 0.5 - d).clamp(0., 1.);
+            image
+                .get_pixel_mut(x, y)
+                .blend(&rgba(mark, (255. * coverage) as u8));
+        }
+    }
+    let Ok(font) = FontRef::try_from_slice(bytes) else {
+        return;
+    };
+    let f = font.as_scaled(mark.weight * digit_size(mark) * 1.19);
+    let width: f32 = mark
+        .text
+        .chars()
+        .map(|ch| f.h_advance(f.glyph_id(ch)))
+        .sum();
+    let mut x = c.x - width / 2.;
+    let color = contrast(mark);
+    for ch in mark.text.chars() {
+        let mut g = f.scaled_glyph(ch);
+        let advance = f.h_advance(g.id);
+        let b = f.glyph_bounds(&g);
+        g.position = point(x, c.y - (b.min.y + b.max.y) / 2.);
+        x += advance;
+        if let Some(outline) = f.outline_glyph(g) {
+            let p = outline.px_bounds().min;
+            outline.draw(|dx, dy, a| {
+                let x = p.x as i32 + dx as i32;
+                let y = p.y as i32 + dy as i32;
+                if let Some(pixel) = image.get_pixel_mut_checked(x as u32, y as u32) {
+                    pixel.blend(&Rgba([color.r(), color.g(), color.b(), (a * 255.) as u8]));
                 }
             });
         }

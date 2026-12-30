@@ -1,11 +1,8 @@
 //! Native OS services. Clipboard I/O happens on one worker. Only a change in
 //! the OS revision counter triggers a read, even if a large bitmap is present.
+use crate::shortcuts::Shortcuts;
 use arboard::{Clipboard, ImageData};
 use egui::Context;
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{CMD_OR_CTRL, Code, HotKey, Modifiers},
-};
 use image::RgbaImage;
 use std::{
     borrow::Cow,
@@ -18,6 +15,7 @@ use std::{
 pub mod approach;
 pub mod desktop;
 pub mod drag;
+mod keys;
 #[cfg_attr(windows, path = "platform/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "platform/macos.rs")]
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
@@ -29,22 +27,32 @@ pub use selection::Selection;
 #[cfg(any(windows, target_os = "macos"))]
 pub use status::Action;
 
+/// Keep the origin with each clipboard write, including failures. The desktop
+/// and library can issue concurrent copies of the very same entry.
+#[derive(Clone, Copy)]
+pub struct CopySource {
+    pub item: Option<u64>,
+    pub desktop: bool,
+    pub button: Option<egui::Id>,
+}
+
 pub enum Event {
     Text(String),
     Image(RgbaImage),
     Show,
+    Summon,
     #[cfg(any(windows, target_os = "macos"))]
     Menu(Action),
     Capture,
-    Copied(Option<u64>),
+    Copied(CopySource, Result<(), &'static str>),
     Error(String),
 }
 
 enum Command {
     Monitor(bool),
-    Text(String, u64),
-    File(String, u64),
-    Image(RgbaImage, Option<u64>),
+    Text(String, CopySource),
+    File(String, CopySource),
+    Image(RgbaImage, CopySource),
 }
 
 #[derive(Clone)]
@@ -64,19 +72,19 @@ impl Output {
 pub struct Platform {
     #[cfg(any(windows, target_os = "macos"))]
     menu: status::Menu,
-    _hotkeys: Option<GlobalHotKeyManager>,
+    keys: keys::Keys,
     commands: Sender<Command>,
     events: Receiver<Event>,
 }
 
 impl Platform {
-    pub fn new(ctx: &Context) -> Self {
+    pub fn new(ctx: &Context, shortcuts: Shortcuts) -> Self {
         let (tx, events) = mpsc::channel();
         let output = Output {
             tx,
             ctx: ctx.clone(),
         };
-        let hotkeys = register_hotkeys(&output);
+        let keys = keys::Keys::new(&output, shortcuts);
         #[cfg(any(windows, target_os = "macos"))]
         let menu = status::Menu::new(&output);
         let (commands, worker) = mpsc::channel();
@@ -84,7 +92,7 @@ impl Platform {
         Self {
             #[cfg(any(windows, target_os = "macos"))]
             menu,
-            _hotkeys: hotkeys,
+            keys,
             commands,
             events,
         }
@@ -92,56 +100,30 @@ impl Platform {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn sync_menu(&mut self, data: &crate::history::Library) {
-        self.menu.sync(data);
+        self.menu.sync(data, self.keys.active);
     }
 
-    pub fn poll(&self) -> Vec<Event> {
-        self.events.try_iter().collect()
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut events = self.events.try_iter().collect();
+        self.keys.poll(&mut events);
+        events
     }
 
     pub fn set_monitoring(&self, enabled: bool) {
         let _ = self.commands.send(Command::Monitor(enabled));
     }
 
-    pub fn copy_text(&self, text: &str, id: u64) {
-        let _ = self.commands.send(Command::Text(text.to_owned(), id));
+    pub fn copy_text(&self, text: &str, source: CopySource) {
+        let _ = self.commands.send(Command::Text(text.to_owned(), source));
     }
 
-    pub fn copy_file(&self, path: &str, id: u64) {
-        let _ = self.commands.send(Command::File(path.to_owned(), id));
+    pub fn copy_file(&self, path: &str, source: CopySource) {
+        let _ = self.commands.send(Command::File(path.to_owned(), source));
     }
 
-    pub fn copy_image(&self, image: RgbaImage, source: Option<u64>) {
+    pub fn copy_image(&self, image: RgbaImage, source: CopySource) {
         let _ = self.commands.send(Command::Image(image, source));
     }
-}
-
-fn register_hotkeys(output: &Output) -> Option<GlobalHotKeyManager> {
-    let Ok(hotkeys) = GlobalHotKeyManager::new() else {
-        output.send(Event::Error("全局快捷键不可用，请使用窗口内的按钮".into()));
-        return None;
-    };
-    let mods = Some(CMD_OR_CTRL | Modifiers::SHIFT);
-    let show = HotKey::new(mods, Code::KeyV);
-    let capture = HotKey::new(mods, Code::KeyA);
-    let sink = output.clone();
-    GlobalHotKeyEvent::set_event_handler(Some(move |key: GlobalHotKeyEvent| {
-        if key.state == HotKeyState::Pressed {
-            if key.id == show.id() {
-                sink.send(Event::Show);
-            } else if key.id == capture.id() {
-                sink.send(Event::Capture);
-            }
-        }
-    }));
-    for (key, name) in [(show, "唤起"), (capture, "截图")] {
-        if hotkeys.register(key).is_err() {
-            output.send(Event::Error(format!(
-                "{name}快捷键已被占用，请使用窗口内的按钮"
-            )));
-        }
-    }
-    Some(hotkeys)
 }
 
 fn read_entry(clipboard: &mut Clipboard) -> Result<Option<Event>, arboard::Error> {
@@ -178,7 +160,7 @@ fn clipboard_worker(commands: Receiver<Command>, output: Output) {
         } else {
             commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
-        let write = match incoming {
+        let (source, write) = match incoming {
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
                 let current = watch.revision();
@@ -210,31 +192,31 @@ fn clipboard_worker(commands: Receiver<Command>, output: Output) {
                 }
                 continue;
             }
-            Ok(Command::File(path, id)) => {
+            Ok(Command::File(path, source)) => {
                 let Some(file) = crate::history::local_file(&path) else {
-                    output.send(Event::Error("找不到原文件，请重新拖入。".into()));
+                    output.send(Event::Copied(source, Err("找不到原文件，请重新拖入。")));
                     continue;
                 };
-                clipboard.set().file_list(&[file]).map(|()| Some(id))
+                (source, clipboard.set().file_list(&[file]))
             }
-            Ok(Command::Text(text, id)) => clipboard.set_text(text).map(|()| Some(id)),
-            Ok(Command::Image(image, source)) => clipboard
-                .set_image(ImageData {
+            Ok(Command::Text(text, source)) => (source, clipboard.set_text(text)),
+            Ok(Command::Image(image, source)) => (
+                source,
+                clipboard.set_image(ImageData {
                     width: image.width() as usize,
                     height: image.height() as usize,
                     bytes: Cow::Borrowed(image.as_raw()),
-                })
-                .map(|()| source),
+                }),
+            ),
         };
-        if let Ok(source) = write {
-            if monitoring {
-                // Don't record a copy made from our own history as a new item.
-                last_revision = watch.revision();
-            }
-            output.send(Event::Copied(source));
-        } else {
-            output.send(Event::Error("写入剪贴板失败，请重试".into()));
+        if write.is_ok() && monitoring {
+            // Don't record a copy made from our own history as a new item.
+            last_revision = watch.revision();
         }
+        output.send(Event::Copied(
+            source,
+            write.map_err(|_| "写入剪贴板失败，请重试"),
+        ));
     }
 }
 

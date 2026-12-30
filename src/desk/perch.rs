@@ -17,6 +17,7 @@ pub(super) struct Visits {
     next: f64,
     last_x: Option<f32>,
     pub(super) request: Option<Call>,
+    waiting_for_line: Option<(Call, f64)>,
     visit: Option<Visit>,
     picture: Option<Picture>,
     ringing: bool,
@@ -24,7 +25,7 @@ pub(super) struct Visits {
     released: Option<f64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Call {
     Play,
     Sleep,
@@ -44,6 +45,9 @@ impl Flight {
         // Solve the two halves at the apex, leaving headroom under the
         // top edge. Scale time for unusually long horizontal jumps.
         let peak = 46_f32.min(from.y.min(to.y) - 9.);
+        Self::over(from, to, start, g, peak)
+    }
+    fn over(from: Pos2, to: Pos2, start: f64, g: f32, peak: f32) -> Self {
         let span = (from.y - peak).sqrt() + (to.y - peak).sqrt();
         let duration = (span * (2. / g).sqrt())
             .max((to.x - from.x).abs() / 1240.)
@@ -253,6 +257,7 @@ impl Visits {
 
     pub(super) fn interrupt(&mut self, now: f64) {
         self.request = None;
+        self.waiting_for_line = None;
         self.released = None;
         self.pulling = false;
         if self.active() {
@@ -367,6 +372,22 @@ impl Visits {
 }
 
 impl Visit {
+    /// Stop loading the line immediately. A crouching pet has not jumped
+    /// yet. An airborne pet turns back from its last drawn position, with a
+    /// low arc so it never rises all the way to a now-hidden perch.
+    fn withdraw(&mut self, at: Pos2, home: Pos2, now: f64) -> bool {
+        if self.down.is_some() || self.balance.fall.is_some() {
+            return true;
+        }
+        if matches!(self.arrival, Arrival::Jump(up) if now < up.start) {
+            return false;
+        }
+        let high = at.y.min(home.y);
+        let peak = (high - 18.).max(46.).min(high - 4.);
+        self.down = Some(Flight::over(at, home, now, 2220., peak));
+        true
+    }
+
     fn contact_time(&self) -> f64 {
         match self.arrival {
             Arrival::Jump(up) => up.end(),
@@ -567,6 +588,54 @@ pub(super) fn shortcut(ctx: &Context) -> Option<Call> {
     })
 }
 
+impl Desk {
+    /// An independent floating companion must not rest on a background line.
+    /// A temporary lift only counts once the OS has focused the line.
+    pub(super) fn rope_reachable(&self, data: &Library) -> bool {
+        !data.pet_on_top || data.desktop_on_top || self.summon == summon::Summon::Focused
+    }
+
+    /// Reserve one explicit command during the OS focus transfer. Never
+    /// replay it later when the user happens to return to the desktop.
+    fn visit_command(
+        &mut self,
+        ctx: &Context,
+        now: f64,
+        call: Option<Call>,
+        supported: bool,
+        ready: bool,
+    ) -> Option<Call> {
+        if !ready || self.visits.active() {
+            self.visits.waiting_for_line = None;
+            return if ready { call } else { None };
+        }
+        if let Some(call) = call {
+            // Clicking to focus the pet starts a short pat. It should not
+            // swallow an immediate J or Shift+J.
+            self.pat = None;
+            if self.folded || !supported {
+                if self.folded || !self.summon.active() {
+                    self.summon_line(ctx);
+                }
+                self.visits.waiting_for_line = Some((call, now + 1.5));
+                return None;
+            }
+            self.visits.waiting_for_line = None;
+            return Some(call);
+        }
+        let (call, deadline) = self.visits.waiting_for_line?;
+        if self.folded || now > deadline || (!supported && !self.summon.active()) {
+            self.visits.waiting_for_line = None;
+            return None;
+        }
+        if supported {
+            self.visits.waiting_for_line = None;
+            return Some(call);
+        }
+        None
+    }
+}
+
 impl App {
     pub(super) fn rope_pet(
         &mut self,
@@ -594,15 +663,18 @@ impl App {
             }
             shortcut(ctx)
         });
-        let locked = self.desk.grab.is_some()
+        let supported = self.desk.rope_reachable(&self.store.data);
+        let busy = self.desk.grab.is_some()
             || self.desk.aim
             || self.desk.parcel.is_some()
             || self
                 .desk
                 .play
                 .is_some_and(|t| now - t < play::DURATION as f64)
-            || self.desk.pat.is_some_and(|t| now - t < 1.32)
             || self.outgoing.active();
+        let ready = enabled && !busy && !hover && !self.desk.editing && width >= 550.;
+        let request = self.desk.visit_command(ctx, now, request, supported, ready);
+        let locked = busy || self.desk.pat.is_some_and(|t| now - t < 1.32);
         let area = self.desk.area.unwrap_or_else(|| ctx.screen_rect());
         let mut ground = home;
         let mut recall = false;
@@ -611,7 +683,8 @@ impl App {
             let pointer = self.desk.life.on_rope(ctx, area, at);
             let drag_near =
                 !pulling && pointer.is_some_and(|s| s.drag && s.down && s.pos.distance(at) < 216.);
-            if locked || !enabled || hover || drag_near || self.desk.folded {
+            let cancelled = !supported && !visit.withdraw(at, home, now);
+            if cancelled || locked || !enabled || hover || drag_near || self.desk.folded {
                 self.desk.visits.finish(now);
                 self.desk.life.resume(home, at, now);
                 self.desk.check_at = 0.;
@@ -630,7 +703,7 @@ impl App {
         }
         if !self.desk.visits.active() {
             ground = self.animate_pet(ctx, frame, home, hover);
-            if enabled && !self.desk.folded && width >= 550. {
+            if enabled && supported && !self.desk.folded && width >= 550. {
                 let visits = &mut self.desk.visits;
                 let interacting = locked
                     || recent
@@ -643,7 +716,9 @@ impl App {
                                 p.y < HEIGHT * self.desk.line.scale() || p.distance(ground) < 170.
                             })
                     });
-                let automatic = visits.idle_due(now, interacting) && self.desk.life.may_visit();
+                let automatic = !self.desk.separate
+                    && visits.idle_due(now, interacting)
+                    && self.desk.life.may_visit();
                 if !locked
                     && !hover
                     && (request.is_some() || automatic)
@@ -763,6 +838,70 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floating_pet_needs_a_visible_rope_even_during_focus_transfer() {
+        let mut data = Library::default();
+        data.pet_on_top = true;
+        let mut desk = Desk::default();
+        assert!(!desk.rope_reachable(&data));
+        desk.summon_line(&Context::default());
+        assert!(!desk.rope_reachable(&data));
+        desk.summon.sync(true, false, false);
+        assert!(!desk.rope_reachable(&data));
+        desk.summon.sync(true, false, true);
+        assert!(desk.rope_reachable(&data));
+        desk.summon.sync(true, false, false);
+        assert!(!desk.rope_reachable(&data));
+        data.desktop_on_top = true;
+        assert!(desk.rope_reachable(&data));
+    }
+
+    #[test]
+    fn explicit_sleep_waits_for_focus_once_and_expires_if_not_granted() {
+        let ctx = Context::default();
+        let mut desk = Desk {
+            pat: Some(1.),
+            ..Default::default()
+        };
+        assert_eq!(
+            desk.visit_command(&ctx, 1.1, Some(Call::Sleep), false, true),
+            None
+        );
+        assert!(desk.pat.is_none() && desk.summon.active());
+        assert_eq!(desk.visit_command(&ctx, 1.2, None, false, true), None);
+        assert_eq!(
+            desk.visit_command(&ctx, 1.3, None, true, true),
+            Some(Call::Sleep)
+        );
+        assert_eq!(desk.visit_command(&ctx, 1.4, None, true, true), None);
+        desk.visit_command(&ctx, 2., Some(Call::Play), false, true);
+        assert_eq!(desk.visit_command(&ctx, 20., None, true, true), None);
+    }
+
+    #[test]
+    fn losing_support_cancels_takeoff_or_redirects_the_current_flight() {
+        let mut line = Line::default();
+        let mut visits = Visits::default();
+        let home = pos2(1300., 670.);
+        visits.choose(0., &line, 1440., home, &[], Some(Call::Sleep), 0);
+        let mut visit = visits.visit.unwrap();
+        assert!(!visit.withdraw(home, home, 0.1));
+        assert!(visit.down.is_none());
+        let at = pos2(1080., 440.);
+        assert!(visit.withdraw(at, home, 0.65));
+        let flight = visit.down.unwrap();
+        assert!(visit.load(visit.contact_time() + 1.).is_none());
+        for step in 0..=30 {
+            let now = 0.65 + f64::from(flight.duration) * f64::from(step) / 30.;
+            assert!(visit.withdraw(at, home, now));
+            let (pic, delay) = visit.frame(&mut line, home, now, false);
+            assert!(pic.at.y >= at.y - 18.001 && pic.sleep == 0. && delay == 0.);
+        }
+        assert_eq!(flight.sample(0.65).at, at);
+        assert!(flight.sample(flight.end()).at.distance(home) < 0.01);
+        assert_eq!(visit.down.unwrap().start, 0.65);
+    }
+
     fn slots(width: f32) -> Vec<Slot> {
         let layout = Layout::new(width);
         (0..layout.count)

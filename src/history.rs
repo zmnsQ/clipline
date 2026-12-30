@@ -1,3 +1,4 @@
+pub(crate) mod drops;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -137,6 +138,8 @@ pub struct Library {
     pub items: Vec<Item>,
     pub monitoring: bool,
     #[serde(default)]
+    pub shortcuts: crate::shortcuts::Shortcuts,
+    #[serde(default)]
     pub reduce_motion: bool,
     #[serde(default)]
     pub pet: u8,
@@ -221,6 +224,7 @@ impl Default for Library {
             items,
             list: false,
             monitoring: true,
+            shortcuts: Default::default(),
             reduce_motion: false,
             pet: 0,
             pet_position: None,
@@ -364,6 +368,9 @@ impl Store {
     pub fn change(&mut self, edit: impl FnOnce(&mut Library)) -> io::Result<()> {
         let mut next = self.data.clone();
         edit(&mut next);
+        self.commit(next)
+    }
+    fn commit(&mut self, mut next: Library) -> io::Result<()> {
         next.prune();
         self.write_index(&next)?;
         let prev = std::mem::replace(&mut self.data, next);
@@ -453,14 +460,7 @@ impl Store {
         let [orig, thumb] = self.paths(id);
         let result = (|| {
             save_png(img, &orig)?;
-            let small = if img.width().max(img.height()) > 560 {
-                let scale = 560. / f64::from(img.width().max(img.height()));
-                let fit = |pixels: u32| (scale * f64::from(pixels)).round().max(1.) as u32;
-                image::imageops::thumbnail(img, fit(img.width()), fit(img.height()))
-            } else {
-                img.clone()
-            };
-            save_png(&small, &thumb)?;
+            save_png(&thumbnail(img), &thumb)?;
             self.change(move |data| {
                 data.push(kind, name, String::new(), 0);
             })
@@ -500,6 +500,15 @@ impl Export {
             p.keep()?;
         }
         Ok(())
+    }
+}
+fn thumbnail(img: &RgbaImage) -> RgbaImage {
+    if img.width().max(img.height()) > 560 {
+        let scale = 560. / f64::from(img.width().max(img.height()));
+        let fit = |pixels: u32| (scale * f64::from(pixels)).round().max(1.) as u32;
+        image::imageops::thumbnail(img, fit(img.width()), fit(img.height()))
+    } else {
+        img.clone()
     }
 }
 pub fn save_png(img: &RgbaImage, path: &Path) -> io::Result<()> {

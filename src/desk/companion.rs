@@ -1,5 +1,6 @@
 use super::*;
 use crate::motion::{ease_out, hover, mix, smooth};
+use crate::shortcuts::Action as Shortcut;
 
 fn glass(p: &Painter, r: Rect, radius: u8) {
     p.add(
@@ -15,14 +16,13 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
     p.rect_stroke(r, radius, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
 }
 
-// Preserve the existing strip footprint, especially when the pet sits at
-// the far edge of a display. The old paw and ball targets remain clickable.
+// Keep all seven controls inside the strip, even in the screen corners.
 fn tool_rect(controls: Rect, index: usize) -> Rect {
     center(
-        controls.center().x - 77. + index as f32 * 30.,
+        controls.center().x - 78. + index as f32 * 26.,
         controls.center().y,
+        26.,
         30.,
-        32.,
     )
 }
 
@@ -45,7 +45,7 @@ fn pet_pin(ui: &Ui, r: Rect, pinned: bool) -> bool {
     );
     let bounce = (std::f32::consts::PI * selected).sin();
     let fill = mix(FAINT.gamma_multiply(hot), BLUE, selected);
-    p.circle_filled(r.center(), 14. + bounce - press, fill);
+    p.circle_filled(r.center(), 12. + bounce - press, fill);
     icon(
         p,
         "pin",
@@ -54,6 +54,44 @@ fn pet_pin(ui: &Ui, r: Rect, pinned: bool) -> bool {
         mix(mix(SUB, BLUE, hot), WHITE, selected),
     );
     response.clicked()
+}
+
+/// A resting animal has a little bed of its own. It never appears during
+/// a rope visit. The transition stops ticking once the pet is asleep.
+fn cushion(p: &Painter, foot: Pos2, kind: u8, t: f32) {
+    if t <= 0.001 {
+        return;
+    }
+    let mut p = p.clone();
+    p.multiply_opacity(t);
+    let (fabric, seam) = [
+        (0xb3d7f9, 0x5484c1),
+        (0xe2d3ff, 0x9678c7),
+        (0xc0e7d7, 0x5eaa93),
+        (0xffdabf, 0xce886c),
+    ][kind.min(3) as usize];
+    let center = foot + vec2(0., 3. + 3. * (1. - t));
+    let width = 75. * (0.86 + 0.14 * t);
+    for (dy, h, c) in [
+        (3., 12., rgb(seam)),
+        (0., 12., rgb(fabric)),
+        (-3., 9., white(128)),
+        (-4., 7., rgb(seam).gamma_multiply(0.29)),
+    ] {
+        p.add(Shape::ellipse_filled(
+            center + vec2(0., dy),
+            vec2(width, h),
+            c,
+        ));
+    }
+    for i in -8..=8 {
+        let x = i as f32 * 0.11;
+        let pt = center + vec2(width * x, 10. * (1. - x * x).sqrt());
+        p.line_segment(
+            [pt - vec2(1.8, -x * 0.36), pt + vec2(1.8, -x * 0.36)],
+            Stroke::new(1.1_f32, white(218)),
+        );
+    }
 }
 
 fn spark(p: &Painter, c: Pos2, r: f32, color: Color32) {
@@ -336,6 +374,8 @@ impl App {
         } else {
             behavior.frame
         };
+        let bed = motion::fade(ctx, res.id.with("bed"), action == pet::Frame::Nap, 0.20);
+        cushion(p, foot.center(), kind, bed);
         self.desk.player.draw(p, kind, pos, pose, action);
         if behavior.sleep > 0. && action == pet::Frame::Nap {
             let t = behavior.sleep;
@@ -381,17 +421,45 @@ impl App {
                 spark(p, c + vec2(x, y - greet * 4.), r * energy, rgb(0xffc02f));
             }
         }
+        let hint = pointer.and_then(|at| {
+            let strip = center(c.x, c.y + 91., 190., 40.);
+            (0..7)
+                .find(|&i| tool_rect(strip, i).contains(at))
+                .map(|i| match i {
+                    0 => "打开主窗口",
+                    1 => "截图",
+                    2 if self.store.data.pet_on_top => "取消桌宠置顶",
+                    2 => "置顶桌宠",
+                    3 => "更换伙伴",
+                    4 => "抛球",
+                    5 => "唤起绳子",
+                    _ if self.desk.folded => "展开绳子",
+                    _ => "收起绳子",
+                })
+        });
         let text = if over_target {
             "松手交给我".to_owned()
         } else if drag {
             "我来啦！".to_owned()
+        } else if let Some(hint) = hint {
+            hint.to_owned()
+        } else if self.desk.incoming.busy() {
+            "正在接收…".into()
         } else if let Some(parcel) = &self.desk.parcel {
             if parcel.skipped > 0 {
                 format!("收到 {} 份 · 跳过 {}", parcel.ids.len(), parcel.skipped)
             } else if age < LAND && animated {
                 "接住啦！".to_owned()
+            } else if parcel.ids.len() == 1
+                && self
+                    .store
+                    .data
+                    .find(parcel.ids[0])
+                    .is_some_and(|item| item.kind.image())
+            {
+                "已挂好 · 双击看图".into()
             } else {
-                format!("已挂好 {} 个文件", parcel.ids.len())
+                format!("已挂好 {} 份内容", parcel.ids.len())
             }
         } else if self.desk.aim {
             "松手，我去捡！".into()
@@ -455,6 +523,7 @@ impl App {
                 ("pin", "桌宠置顶"),
                 ("paw", "更换伙伴"),
                 ("ball", "抛球"),
+                ("line", "唤起绳子"),
                 (
                     if self.desk.folded {
                         "chevron-down"
@@ -487,6 +556,20 @@ impl App {
                         }
                         ball.clicked()
                     }
+                    0 => tool(ui, r, name, &self.shortcut_hint(Shortcut::Show, tip), false),
+                    1 => tool(
+                        ui,
+                        r,
+                        name,
+                        &self.shortcut_hint(Shortcut::Capture, tip),
+                        false,
+                    ),
+                    5 => summon::button(
+                        ui,
+                        r,
+                        self.desk.summon.active(),
+                        &self.shortcut_hint(Shortcut::Summon, "唤起绳子 · 切换窗口后退回桌面"),
+                    ),
                     _ => tool(ui, r, name, tip, false),
                 };
                 if clicked {
@@ -511,9 +594,13 @@ impl App {
                             self.desk.destination = None;
                             self.desk.check_at = 0.;
                         }
+                        5 => self.desk.summon_line(ctx),
+                        _ if self.desk.folded => self.desk.summon_line(ctx),
                         _ => {
                             self.desk.picker = false;
-                            self.desk.folded = !self.desk.folded;
+                            self.desk.summon = summon::Summon::Idle;
+                            self.desk.folded = true;
+                            ctx.request_repaint_of(ViewportId::ROOT);
                         }
                     }
                     ctx.request_repaint();
@@ -550,8 +637,16 @@ impl App {
                 let size = 36. + 24. * smooth((flight - 0.43) / 0.27);
                 hits.push(Rect::from_center_size(point, Vec2::splat(size + 15.)));
                 let bound = Rect::from_center_size(point, vec2(0.81 * size, size));
-                shadow(&flying, bound, 9);
-                card::file_icon(&flying, point, size, &file.name);
+                if let Some(photo) = self.thumbs.get(&file.id) {
+                    let pic = contain(photo, Rect::from_center_size(point, Vec2::splat(size)));
+                    let paper = pic.expand(3.);
+                    shadow(&flying, paper, 5);
+                    flying.rect_filled(paper, 5, WHITE);
+                    image(&flying, photo, pic);
+                } else {
+                    shadow(&flying, bound, 9);
+                    card::file_icon(&flying, point, size, &file.name);
+                }
                 let burst = pulse(flight, LAND - 0.02, 0.36);
                 for i in 0..8 {
                     let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
@@ -595,6 +690,19 @@ impl App {
         let ctx = ui.ctx();
         let header = pos2(r.left() + 21., r.top() + 28.);
         p.text(header, Align2::LEFT_CENTER, "我的桌宠", bold(17.), INK);
+        let recall = center(r.left() + 141., header.y, 83., 29.);
+        let raise = area(
+            ui,
+            "picker-summon",
+            recall,
+            &self.shortcut_hint(Shortcut::Summon, "唤起绳子"),
+        );
+        let hot = hover(ctx, raise.id.with("hot"), raise.hovered());
+        p.rect_filled(recall, 14, mix(FAINT, rgb(0xd7e6ff), hot));
+        centered(&p, recall.center(), "唤起绳子", 13., BLUE);
+        if raise.clicked() && self.desk.picker {
+            self.desk.summon_line(ctx);
+        }
         let can_jump = motion::enabled(ctx) && !self.store.data.pet_still && !self.desk.folded;
         if can_jump {
             for (index, (title, tip, glyph, call)) in [
@@ -614,11 +722,11 @@ impl App {
             .into_iter()
             .enumerate()
             {
-                let bounds = center(r.right() - 229. + 120. * index as f32, header.y, 111., 29.);
+                let bounds = center(r.left() + 233. + 93. * index as f32, header.y, 87., 29.);
                 let button = area(ui, ("jump-to-rope", index), bounds, tip);
                 let over = hover(ctx, button.id.with("active"), button.hovered());
                 p.rect_filled(bounds, 14, mix(FAINT, rgb(0xd7e6ff), over));
-                icon(&p, glyph, bounds.center() - vec2(32., 0.), 15., BLUE);
+                icon(&p, glyph, bounds.center() - vec2(29., 0.), 14., BLUE);
                 centered(&p, bounds.center() + vec2(9., 0.), title, 13., BLUE);
                 if button.clicked() && self.desk.picker {
                     self.desk.visits.request = Some(call);
@@ -630,8 +738,8 @@ impl App {
         } else {
             label(
                 &p,
-                header + vec2(84., 1.),
-                "点击切换伙伴   ·   按住桌宠可移动",
+                header + vec2(173., 1.),
+                "点击切换伙伴 · 拖动可移动",
                 12.,
                 DIM,
             );
@@ -700,11 +808,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn six_controls_keep_their_targets_and_fit_the_strip() {
+    fn seven_controls_fit_the_strip_at_both_edges() {
         for x in [108., 1332.] {
             let strip = center(x, 213., 190., 40.);
-            for (i, delta) in [-72., -36., -17., 0., 36., 72.].into_iter().enumerate() {
+            for (i, delta) in [-78., -52., -26., 0., 26., 52., 78.]
+                .into_iter()
+                .enumerate()
+            {
                 let hit = tool_rect(strip, i);
                 assert!(strip.contains_rect(hit));
                 assert!(hit.contains(pos2(x + delta, 213.)));

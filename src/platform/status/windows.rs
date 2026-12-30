@@ -157,7 +157,7 @@ impl Tray {
                 if action.separator_before() {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
-                let label: Vec<u16> = action.label().encode_utf16().chain([0]).collect();
+                let label: Vec<u16> = action.title(state).encode_utf16().chain([0]).collect();
                 let checked = if action.checked(state) == Some(true) {
                     MF_CHECKED
                 } else {

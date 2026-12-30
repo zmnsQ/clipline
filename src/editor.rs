@@ -1,4 +1,5 @@
 //! Screenshot and image editor. All drawing uses source-image coordinates.
+pub(crate) mod quick;
 mod raster;
 mod transitions;
 
@@ -46,6 +47,7 @@ enum Tool {
     Arrow,
     Text,
     Mosaic,
+    Badge,
     Crop,
 }
 
@@ -116,7 +118,7 @@ impl Mark {
     fn valid(&self) -> bool {
         let (_, _, w, h) = raster::bounds(self.rect());
         match self.tool {
-            Pen => true,
+            Pen | Badge => true,
             Arrow => w > 0 || h > 0,
             Text => !self.text.trim().is_empty(),
             _ => w > 0 && h > 0,
@@ -936,6 +938,22 @@ fn preview(p: &Painter, image: &RgbaImage, mark: &Mark, rect: Rect, scale: f32) 
                 }
             }
             p.rect_stroke(r, 0., Stroke::new(1_f32, Color::WHITE), StrokeKind::Inside);
+        }
+        Badge => {
+            let diameter = mark.weight * scale;
+            p.circle_filled(a, diameter * 0.5, mark.color);
+            p.circle_stroke(
+                a,
+                diameter * 0.5,
+                Stroke::new(1_f32, Color::from_white_alpha(155)),
+            );
+            p.text(
+                a,
+                Align2::CENTER_CENTER,
+                &mark.text,
+                FontId::proportional(diameter * raster::digit_size(mark)),
+                raster::contrast(mark),
+            );
         }
         Text => {}
     }

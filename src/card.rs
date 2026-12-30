@@ -10,9 +10,9 @@ pub use file::file_icon;
 
 #[derive(Clone, Copy)]
 pub enum Operation {
-    Copy(u64),
+    Copy(u64, Option<Id>),
     Lift(u64),
-    Star(u64),
+    Star(u64, Option<Id>),
     Detail(u64),
     Pin(u64),
     Mark(u64, Option<Rect>),
@@ -57,8 +57,8 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
     } else {
         (r.width() * 0.121).clamp(25., 33.)
     };
-    for (i, (name, tooltip, cmd)) in [
-        ("ellipsis", "查看详情", Operation::Detail(entry.id)),
+    for (i, (name, tooltip)) in [
+        ("ellipsis", "查看详情"),
         (
             "copy",
             if entry.kind == Kind::File {
@@ -66,12 +66,10 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
             } else {
                 "复制"
             },
-            Operation::Copy(entry.id),
         ),
         (
             if entry.star { "star-filled" } else { "star" },
             if entry.star { "取消收藏" } else { "收藏" },
-            Operation::Star(entry.id),
         ),
     ]
     .into_iter()
@@ -82,9 +80,12 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
             ui,
             ("action", entry.id, i),
             Rect::from_center_size(c, vec2(space.min(30.), 30.)),
-            tooltip,
+            "",
         );
         let ctx = ui.ctx();
+        if res.hovered() && !res.clicked() && !crate::notice::describes(&res) {
+            res.clone().on_hover_text(tooltip);
+        }
         let hot = hover(ctx, res.id.with("hover"), res.hovered());
         let down = fade(
             ctx,
@@ -166,7 +167,11 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
             _ => icon(p, name, c, 19. * bump, tint),
         }
         if res.clicked() {
-            result = Some(cmd);
+            result = Some(match i {
+                1 => Operation::Copy(entry.id, Some(res.id)),
+                2 => Operation::Star(entry.id, Some(res.id)),
+                _ => Operation::Detail(entry.id),
+            });
         }
     }
     result

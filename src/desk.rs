@@ -7,15 +7,16 @@ use crate::{
     platform::desktop::{self, HitTest},
 };
 use egui::*;
-use std::path::PathBuf;
 mod carry;
 mod companion;
+mod incoming;
 mod layers;
 mod life;
 mod lift;
 mod perch;
 mod play;
 pub(crate) mod string;
+mod summon;
 pub(crate) mod tug;
 
 pub(super) const HEIGHT: f32 = 306.;
@@ -64,9 +65,12 @@ pub(super) struct Desk {
     stage: motion::Stage,
     page: usize,
     folded: bool,
+    summon: summon::Summon,
     picker: bool,
     last_scroll: f64,
     parcel: Option<Parcel>,
+    incoming: incoming::Queue,
+    picker_active: summon::Summon,
     greeting: Option<f64>,
     pat: Option<f64>,
     play: Option<f64>,
@@ -157,7 +161,10 @@ impl Desk {
     ) {
         let active = data.immersive;
         let pet = data.pet_position;
-        let separate = layers::pet_level(data).is_some();
+        let raise = self
+            .summon
+            .sync(active, data.desktop_on_top, ctx.input(|i| i.focused));
+        let separate = layers::pet_level(data, self.summon.active(), self.picker).is_some();
         if self.separate != separate {
             self.separate = separate;
             self.check_at = 0.;
@@ -168,7 +175,7 @@ impl Desk {
             self.check_at = 0.;
             self.paper.clear();
         }
-        let level = workspace::level(data, active, editing);
+        let level = workspace::level(data, active, editing || self.summon.active());
         if active && self.editing != editing {
             self.editing = editing;
             self.layout_until = ctx.input(|i| i.time) + 0.3;
@@ -274,10 +281,15 @@ impl Desk {
                 desktop::background(frame, behind);
             }
             set_level(ctx, level);
-            if editing {
+            if editing && !raise {
                 ctx.send_viewport_cmd(View::Focus);
             }
             self.level = Some(level);
+        }
+        if raise {
+            // Lowering the bottom-window guard above must precede activation.
+            ctx.send_viewport_cmd(View::Focus);
+            ctx.request_repaint();
         }
     }
 
@@ -300,36 +312,15 @@ impl App {
         }
     }
 
-    pub(super) fn collect_files(&mut self, paths: &[PathBuf]) -> Option<Parcel> {
-        let mut ids = Vec::new();
-        if !self.change(|s| {
-            for path in paths.iter().take(200).rev() {
-                if let Some(path) = path.to_str() {
-                    let id = s.add_file(path);
-                    if id != 0 && !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }) {
-            return None;
-        }
-        if ids.is_empty() {
-            self.error("请拖入可访问的本地文件，暂不支持文件夹");
-            return None;
-        }
-        ids.reverse();
-        Some(Parcel {
-            skipped: paths.len() - ids.len(),
-            ids,
-            start: self.clock,
-            origin: Pos2::ZERO,
-        })
-    }
-
     pub(super) fn desktop_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let editing = self.desk.editing;
-        if !editing && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+        if !editing
+            && self
+                .store
+                .data
+                .shortcuts
+                .consume(ctx, crate::shortcuts::Action::New)
+        {
             self.write(None);
             ctx.request_repaint();
         }
@@ -362,14 +353,9 @@ impl App {
             if let Some(bounds) = self.tools.bounds {
                 hits.push(bounds.expand(23.));
             }
-            if self.tools.toast.is_some() {
-                hits.push(center(
-                    ctx.screen_rect().center().x,
-                    ctx.screen_rect().bottom() - 82.,
-                    720.,
-                    98.,
-                ));
-            }
+        }
+        if let Some(rect) = self.notify(ctx, !editing) {
+            hits.push(rect);
         }
         self.desk.hit.update(frame, ctx, &hits);
     }
@@ -378,8 +364,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let w = ui.max_rect().width();
         let pet_pos = self.desk.pet_center(self.store.data.pet_position);
-        let (hovering, dropped) =
-            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+        let (hovering, dropped) = desktop::incoming(&ctx);
         let pointer = if !dropped.is_empty() {
             desktop::pointer(frame, &ctx).or_else(|| ctx.input(|i| i.pointer.hover_pos()))
         } else {
@@ -612,7 +597,7 @@ impl App {
                 );
                 hits.push(to_screen * hint.expand2(vec2(6., 32.)));
             }
-            if pages > 1 && self.tools.toast.is_none() {
+            if pages > 1 {
                 let bx = (w - GUTTER) * 0.5;
                 let bar = center(
                     bx + self.desk.line.shift(bx).x,
@@ -659,7 +644,11 @@ impl App {
             self.operate(op);
             ctx.request_repaint();
         }
-        if let Some(level) = layers::pet_level(&self.store.data) {
+        if let Some(level) = layers::pet_level(
+            &self.store.data,
+            self.desk.summon.active(),
+            self.desk.picker,
+        ) {
             self.pet_surface(&ctx, frame, level, pet_pos, hovering, target);
         } else {
             self.desk.unmount_pet();
@@ -676,9 +665,6 @@ impl App {
         }
         if self.desk.tug.held() {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
-        }
-        if self.tools.toast.is_some() {
-            hits.push(center((w - GUTTER) * 0.5, HEIGHT * scale - 34., 490., 66.));
         }
         hits
     }

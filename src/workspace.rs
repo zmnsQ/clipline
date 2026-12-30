@@ -1,7 +1,7 @@
 //! One event loop, renderer, clipboard worker and library. Each surface keeps
 //! its own modal state so opening the library never takes over a desktop draft.
 use super::*;
-use egui::{Id, Key, Modifiers, Rect, ViewportBuilder, ViewportId, WindowLevel, vec2};
+use egui::{Id, Rect, ViewportBuilder, ViewportId, WindowLevel, vec2};
 
 pub(super) struct Tools {
     pub desktop: bool,
@@ -9,7 +9,7 @@ pub(super) struct Tools {
     pub preview: Option<(u64, egui::TextureHandle)>,
     pub editor: Option<editor::Editor>,
     pub editor_kind: Kind,
-    pub toast: Option<(String, f64, bool)>,
+    pub toast: Option<notice::Toast>,
     pub bounds: Option<Rect>,
 }
 
@@ -28,6 +28,14 @@ impl Default for Tools {
 }
 
 impl Tools {
+    pub fn copy_source(&self, item: Option<u64>, button: Option<Id>) -> platform::CopySource {
+        platform::CopySource {
+            item,
+            desktop: self.desktop,
+            button,
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.dialog.is_some() || self.editor.is_some()
     }
@@ -43,6 +51,7 @@ pub(super) struct Windows {
     mounted: bool,
     capture: Option<(bool, f64)>,
     shot_on_desktop: bool,
+    pending_export: Option<RgbaImage>,
     #[cfg(target_os = "macos")]
     quitting: bool,
     #[cfg(target_os = "macos")]
@@ -83,10 +92,6 @@ pub(super) fn editor_bounds(work: Rect) -> Rect {
     Rect::from_center_size(work.center() + vec2(0., offset), size)
 }
 
-fn toggle(ctx: &Context) -> bool {
-    ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I))
-}
-
 impl App {
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn system_menu(
@@ -98,6 +103,7 @@ impl App {
         use platform::Action::*;
         match action {
             Show => self.open_library(ctx, false),
+            Summon => self.summon_line(ctx),
             Capture => self.capture(ctx, frame),
             Monitor => self.monitor(),
             Desktop => {
@@ -174,6 +180,17 @@ impl App {
         ctx.request_repaint_of(ViewportId::ROOT);
     }
 
+    fn edit_shot(&mut self, img: RgbaImage) {
+        let target = if self.windows.shot_on_desktop {
+            &mut self.windows.desktop
+        } else {
+            self.windows.focus = true;
+            &mut self.tools
+        };
+        target.editor = Some(editor::Editor::new(img, CJK));
+        target.editor_kind = Kind::Shot;
+    }
+
     fn selecting(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
         if let Some((desktop, after)) = self.windows.capture {
             if self.clock < after {
@@ -193,29 +210,86 @@ impl App {
         };
         if let Some(result) = selection.update(ctx) {
             self.selection = None;
-            if let Ok(img) = result {
-                let target = if self.windows.shot_on_desktop {
-                    &mut self.windows.desktop
-                } else {
-                    self.windows.focus = true;
-                    &mut self.tools
-                };
-                target.editor = Some(editor::Editor::new(img, CJK));
-                target.editor_kind = Kind::Shot;
+            if let Ok((command, img)) = result {
+                use editor::quick::Finish;
+                let desktop = self.windows.shot_on_desktop;
+                match command {
+                    Finish::Edit => self.edit_shot(img),
+                    Finish::Save | Finish::Pin => {
+                        if let Some(id) = self.add_image(&img, Kind::Shot, "截图".into()) {
+                            if self.store.data.immersive {
+                                self.desk.reveal_latest();
+                                if desktop && command == Finish::Save {
+                                    self.summon_line(ctx);
+                                }
+                            }
+                            if !desktop {
+                                self.show_latest();
+                            }
+                            if command == Finish::Pin {
+                                self.pins.request(id, desktop);
+                            }
+                        } else {
+                            self.edit_shot(img);
+                        }
+                    }
+                    Finish::Copy => {
+                        let surface = if desktop {
+                            &self.windows.desktop
+                        } else {
+                            &self.tools
+                        };
+                        self.platform
+                            .copy_image(img, surface.copy_source(None, None));
+                    }
+                    // Wait until the top-level selection has been removed.
+                    // In particular, AppKit's save panel sits below its level.
+                    Finish::Export => self.windows.pending_export = Some(img),
+                    Finish::Cancel => {}
+                }
             }
             ctx.request_repaint();
         }
         true
     }
 
+    pub(super) fn copy_result(
+        &mut self,
+        source: platform::CopySource,
+        result: Result<(), &'static str>,
+    ) {
+        if result.is_ok() {
+            self.copied = source.item.map(|id| (id, self.clock));
+        }
+        let tools = if source.desktop && self.store.data.immersive {
+            &mut self.windows.desktop
+        } else {
+            &mut self.tools
+        };
+        let mut toast = notice::Toast::new(
+            result.err().unwrap_or("已复制到剪贴板"),
+            self.clock,
+            result.is_err(),
+        );
+        toast.button = source.button;
+        tools.toast = Some(toast);
+    }
+
     pub(super) fn views(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        if let Some(img) = self.windows.pending_export.take()
+            && !self.export_png(&img)
+        {
+            self.edit_shot(img);
+        }
         self.native(ctx, frame);
+        self.finish_drops(ctx);
         // Worker messages belong on the visible surface even before the
         // library has been opened in this session.
         if self.store.data.immersive && !self.windows.library && self.tools.toast.is_some() {
             self.windows.desktop.toast = self.tools.toast.take();
         }
         if self.selecting(ctx, frame) {
+            self.platform.recording(false);
             self.desk.unmount_pet();
             self.pins.unmount();
             self.windows.mounted = false;
@@ -227,7 +301,13 @@ impl App {
         } else {
             self.tools.busy()
         };
-        if !locked && toggle(ctx) {
+        if !locked
+            && self
+                .store
+                .data
+                .shortcuts
+                .consume(ctx, shortcuts::Action::Desktop)
+        {
             self.switch_mode(ctx, !desk);
         }
         let active = self.store.data.immersive;
@@ -238,6 +318,7 @@ impl App {
             if !active && !self.windows.quitting && ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(View::CancelClose);
                 ctx.send_viewport_cmd(View::Visible(false));
+                self.platform.recording(false);
                 self.windows.hidden = true;
                 self.windows.focus = false;
                 self.windows.retry_focus = None;
@@ -260,7 +341,6 @@ impl App {
             std::mem::swap(&mut self.tools, &mut self.windows.desktop);
             self.outbound(ctx, frame);
             self.desktop_surface(ctx, frame);
-            self.notify(ctx, !self.desk.editing);
             std::mem::swap(&mut self.tools, &mut self.windows.desktop);
             // A library hidden during capture must not reopen on top of the
             // desktop annotation sheet. An explicit open request still wins.
@@ -284,7 +364,11 @@ impl App {
             } else {
                 &mut self.tools
             };
-            target.toast = Some((format!("无法打开参考图，{err}"), self.clock, true));
+            target.toast = Some(notice::Toast::new(
+                format!("无法打开参考图，{err}"),
+                self.clock,
+                true,
+            ));
             ctx.request_repaint();
         }
         ctx.request_repaint_after(Duration::from_secs(30));
@@ -336,13 +420,20 @@ impl App {
             }
             if close {
                 // Preserve drafts even when the library is dismissed from the OS.
+                self.platform.recording(false);
                 self.windows.library = false;
                 self.windows.mounted = false;
                 self.windows.focus = false;
                 ctx.request_repaint_of(ViewportId::ROOT);
                 return;
             }
-            if !self.tools.busy() && toggle(ctx) {
+            if !self.tools.busy()
+                && self
+                    .store
+                    .data
+                    .shortcuts
+                    .consume(ctx, shortcuts::Action::Desktop)
+            {
                 self.switch_mode(ctx, false);
             }
             self.library_surface(ctx, frame);
@@ -398,6 +489,9 @@ impl App {
             if !matches!(self.tools.dialog, Some(Dialog::Detail(_))) {
                 self.tools.preview = None;
             }
+        }
+        if !matches!(&self.tools.dialog, Some(Dialog::Shortcuts(panel)) if panel.recording()) {
+            self.platform.recording(false);
         }
         self.notify(ctx, false);
     }

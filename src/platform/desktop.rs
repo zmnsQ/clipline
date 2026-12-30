@@ -7,6 +7,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
 #[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
 mod native;
+#[cfg(target_os = "macos")]
+pub(crate) use native::offered_drop;
 
 fn handle(frame: &eframe::Frame) -> Option<RawWindowHandle> {
     Some(frame.window_handle().ok()?.as_raw())
@@ -49,6 +51,28 @@ pub fn pointer(frame: &eframe::Frame, ctx: &Context) -> Option<Pos2> {
     Some(native::pointer(handle(frame)?)? / scale(ctx))
 }
 
+/// The macOS drag destination can also supply temporary files and image data
+/// that winit's legacy filename-only handler never delivers.
+pub fn incoming(ctx: &Context) -> (bool, Vec<egui::DroppedFile>) {
+    #[cfg(target_os = "macos")]
+    if let Some(input) = native::incoming(ctx) {
+        return input;
+    }
+    ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()))
+}
+
+fn update_region(
+    region: &mut native::Region,
+    handle: RawWindowHandle,
+    ctx: &Context,
+    areas: &[Rect],
+) {
+    #[cfg(target_os = "macos")]
+    region.update(handle, scale(ctx), areas, ctx);
+    #[cfg(not(target_os = "macos"))]
+    region.update(handle, scale(ctx), areas);
+}
+
 #[derive(Default)]
 pub struct HitTest {
     native: native::Region,
@@ -57,7 +81,7 @@ pub struct HitTest {
 impl HitTest {
     pub fn update(&mut self, frame: &eframe::Frame, ctx: &Context, interactive: &[Rect]) {
         if let Some(handle) = handle(frame) {
-            self.native.update(handle, scale(ctx), interactive);
+            update_region(&mut self.native, handle, ctx, interactive);
         }
     }
 
@@ -115,7 +139,7 @@ impl Companion {
                 native::background(handle, _below);
                 self.below = Some(_below);
             }
-            self.region.update(handle, scale(ctx), areas);
+            update_region(&mut self.region, handle, ctx, areas);
         } else {
             // During creation a platform can delay publishing the new handle.
             // Leave the desktop usable even while waiting for its native mask.

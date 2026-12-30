@@ -10,7 +10,11 @@ pub const FAINT: Color32 = rgb(0xeaf2ff);
 pub const GOLD: Color32 = rgb(0xf9ab24);
 pub const EDGE: Color32 = rgb(0xe0e8f0);
 pub const RED: Color32 = rgb(0xdb4a46);
-pub const CJK: &[u8] = include_bytes!("../assets/clipline-sc.otf");
+// Give the font one address across codegen units. Embedding the byte slice
+// as a constant copied it into the UI and both annotation paths separately.
+static SC_FONT: [u8; include_bytes!("../assets/clipline-sc.otf").len()] =
+    *include_bytes!("../assets/clipline-sc.otf");
+pub const CJK: &[u8] = &SC_FONT;
 
 pub const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -245,7 +249,10 @@ pub fn tool(ui: &Ui, r: Rect, name: &str, tip: &str, active: bool) -> bool {
     res.clicked()
 }
 pub fn button(ui: &Ui, r: Rect, name: &str, text: &str, bg: Color32) -> bool {
-    let res = area(ui, ("button", name, text), r, "");
+    button_with_hint(ui, r, name, text, bg, "")
+}
+pub fn button_with_hint(ui: &Ui, r: Rect, name: &str, text: &str, bg: Color32, hint: &str) -> bool {
+    let res = area(ui, ("button", name, text), r, hint);
     let p = ui.painter();
     let light = bg == WHITE;
     let hot = hover(

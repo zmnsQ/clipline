@@ -24,7 +24,7 @@ thread_local! {
 }
 
 fn dispatch(app: &NSApplication, output: &Output, action: Action) {
-    if matches!(action, Action::Show | Action::Capture) && app.isHidden() {
+    if matches!(action, Action::Show | Action::Capture | Action::Summon) && app.isHidden() {
         app.unhide(None);
     }
     output.send(Event::Menu(action));
@@ -184,6 +184,7 @@ impl Status {
             }
         }
         for (action, entry) in &self.entries {
+            entry.setTitle(&NSString::from_str(&action.title(state)));
             if let Some(checked) = action.checked(state) {
                 entry.setState(if checked {
                     NSControlStateValueOn

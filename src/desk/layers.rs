@@ -2,8 +2,11 @@
 //! Allocate a second native surface only while their window levels differ.
 use super::*;
 
-pub(super) fn pet_level(data: &Library) -> Option<WindowLevel> {
-    if !data.immersive || data.pet_on_top == data.desktop_on_top {
+pub(super) fn pet_level(data: &Library, summoned: bool, picker: bool) -> Option<WindowLevel> {
+    if data.immersive && picker && !data.pet_on_top {
+        return Some(WindowLevel::Normal);
+    }
+    if !data.immersive || (!summoned && data.pet_on_top == data.desktop_on_top) {
         return None;
     }
     Some(if data.pet_on_top {
@@ -21,6 +24,7 @@ impl Desk {
     pub(crate) fn unmount_pet(&mut self) {
         self.pet_window = None;
         self.pet_hover = false;
+        self.picker_active = summon::Summon::Idle;
     }
 }
 
@@ -34,18 +38,10 @@ impl App {
         pet_owner: bool,
     ) {
         if !self.desk.editing && !dropped.is_empty() {
-            let paths: Vec<_> = dropped.into_iter().filter_map(|f| f.path).collect();
-            if let Some(mut parcel) = self.collect_files(&paths) {
-                parcel.origin = pointer
-                    .filter(|v| ctx.screen_rect().contains(*v))
-                    .unwrap_or(pet_pos);
-                self.desk.reveal_latest();
-                self.desk.parcel = Some(parcel);
-                self.desk.play = None;
-                self.desk.pat = None;
-                self.tools.toast = None;
-                ctx.request_repaint_of(ViewportId::ROOT);
-            }
+            let origin = pointer
+                .filter(|v| ctx.screen_rect().contains(*v))
+                .unwrap_or(pet_pos);
+            self.receive_drop(ctx, dropped, origin);
         }
         // A click on the line is outside a picker in another native surface.
         if !pet_owner && self.desk.picker && ctx.input(|i| i.pointer.any_pressed()) {
@@ -74,6 +70,9 @@ impl App {
                 self.desk.check_at = 0.;
             } else if self.desk.picker {
                 self.desk.picker = false;
+            } else if self.desk.summon.active() {
+                self.desk.summon = summon::Summon::Idle;
+                ctx.request_repaint_of(ViewportId::ROOT);
             } else {
                 self.switch_mode(ctx, false);
             }
@@ -110,8 +109,23 @@ impl App {
             .with_position(origin)
             .with_inner_size(vec2(work.width(), self.desk.pet_height.max(1.)));
         root.show_viewport_immediate(id, window, |ctx, _| {
-            let (drag, dropped) =
-                ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()));
+            // Let an unpinned pet present its menu above a partially covering
+            // window. Only request focus once, then dismiss on focus transfer.
+            if level == WindowLevel::Normal {
+                let opening = &mut self.desk.picker_active;
+                if !opening.active() {
+                    *opening = summon::Summon::Requested;
+                }
+                if opening.sync(true, false, ctx.input(|i| i.focused)) {
+                    ctx.send_viewport_cmd(View::Focus);
+                } else if !opening.active() {
+                    self.desk.picker = false;
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+            } else {
+                self.desk.picker_active = summon::Summon::Idle;
+            }
+            let (drag, dropped) = desktop::incoming(ctx);
             if self.desk.pet_hover != drag {
                 self.desk.pet_hover = drag;
                 ctx.request_repaint_of(ViewportId::ROOT);
@@ -122,10 +136,20 @@ impl App {
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
             self.surface_input(ctx, dropped, pointer, pet, true);
             if !self.desk.editing {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I)) {
+                if self
+                    .store
+                    .data
+                    .shortcuts
+                    .consume(ctx, crate::shortcuts::Action::Desktop)
+                {
                     self.switch_mode(ctx, false);
                 }
-                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+                if self
+                    .store
+                    .data
+                    .shortcuts
+                    .consume(ctx, crate::shortcuts::Action::New)
+                {
                     self.write(None);
                     ctx.request_repaint_of(ViewportId::ROOT);
                 }
@@ -149,11 +173,13 @@ impl App {
                 });
             if self.desk.editing {
                 hits.clear();
-                // A newly mapped transparent viewport must not own the
-                // editor's keys, even if the WM ignored with_active(false).
-                if ctx.input(|i| i.focused) {
-                    ctx.send_viewport_cmd_to(ViewportId::ROOT, View::Focus);
-                }
+            }
+            // A newly mapped transparent viewport must not own the editor's
+            // or summoned line's keys, even if the WM ignored with_active(false).
+            if (self.desk.editing || self.desk.summon == summon::Summon::Opening)
+                && ctx.input(|i| i.focused)
+            {
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, View::Focus);
             }
             self.desk
                 .pet_window
@@ -175,7 +201,14 @@ mod tests {
             data.desktop_on_top = mask & 2 != 0;
             data.pet_on_top = mask & 4 != 0;
             data.on_top = mask & 8 != 0;
-            let pet = pet_level(&data);
+            let pet = pet_level(&data, false, false);
+            if data.immersive && !data.pet_on_top {
+                assert_eq!(pet_level(&data, false, true), Some(WindowLevel::Normal));
+                assert_eq!(
+                    pet_level(&data, true, false),
+                    Some(WindowLevel::AlwaysOnBottom)
+                );
+            }
             let line = workspace::level(&data, data.immersive, false);
             assert_eq!(
                 pet.is_some(),

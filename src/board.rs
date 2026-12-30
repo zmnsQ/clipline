@@ -1,6 +1,7 @@
 use super::*;
 use crate::card::Tile;
 use crate::motion::{Key as SlotKey, Slot, glide, hover, mix};
+use crate::shortcuts::Action as Shortcut;
 use egui::*;
 use std::collections::HashSet;
 
@@ -57,6 +58,15 @@ impl App {
         let toolbar = if short { 57. } else { 79. };
         let footer = if short { 39. } else { 48. };
         image(ui.painter(), &self.art.sky, screen);
+        // Consume configured chords before the text editor handles them.
+        let ctx = ui.ctx();
+        if self.tools.dialog.is_none() && !Popup::is_any_open(ctx) {
+            if self.store.data.shortcuts.consume(ctx, Shortcut::Search) {
+                ctx.memory_mut(|m| m.request_focus(Id::new("search")));
+            } else if self.store.data.shortcuts.consume(ctx, Shortcut::New) {
+                self.write(None);
+            }
+        }
         self.header(ui, side, nav, frame);
         self.filters(ui, side, nav + toolbar * 0.52);
         let q = self.query.trim().to_lowercase();
@@ -308,12 +318,6 @@ impl App {
         }
         let search = Id::new("search");
         let typing = ctx.memory(|m| m.has_focus(search));
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
-            ctx.memory_mut(|m| m.request_focus(search));
-        }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::N)) {
-            self.write(None)
-        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.query.clear();
             self.reset();
@@ -327,7 +331,7 @@ impl App {
         }
         let cur = self.focus.unwrap_or(0);
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            return Some(Operation::Copy(ids[cur]));
+            return Some(Operation::Copy(ids[cur], None));
         }
         if typing {
             if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
@@ -392,13 +396,13 @@ impl App {
             ui,
             "enter-desktop",
             badge,
-            &format!(
-                "{}桌面模式  {MOD} Shift I",
+            &self.shortcut_hint(
+                Shortcut::Desktop,
                 if self.store.data.immersive {
-                    "关闭"
+                    "关闭桌面模式"
                 } else {
-                    "开启"
-                }
+                    "开启桌面模式"
+                },
             ),
         );
         let glow = hover(ui.ctx(), tap.id.with("hover"), tap.hovered());
@@ -491,13 +495,19 @@ impl App {
                 self.query.clear();
                 self.reset();
             }
-        } else if t < 1. && sw > 235. {
+        } else if t < 1.
+            && sw > 235.
+            && let Some(binding) = self.store.data.shortcuts[Shortcut::Search]
+            && let hint = binding.label()
+            && let width = p.layout_no_wrap(hint.clone(), font(12.), DIM).size().x + 12.
+            && width + 174. < sw
+        {
             let mut p = p.clone();
             p.multiply_opacity(1. - t);
-            let key = center(sr.right() - 31., cy, 45., 23.);
+            let key = center(sr.right() - 9. - width * 0.5, cy, width, 23.);
             p.rect_filled(key, 5, white(216));
             p.rect_stroke(key, 5, Stroke::new(1_f32, EDGE), StrokeKind::Inside);
-            centered(&p, key.center(), &format!("{MOD} K"), 12., DIM);
+            centered(&p, key.center(), &hint, 12., DIM);
         }
         if tool(
             ui,
@@ -518,11 +528,25 @@ impl App {
             self.on_top(ui.ctx());
         }
         p.vline(end - 96., cy - 11.0..=cy + 11., Stroke::new(1_f32, EDGE));
-        if button(ui, center(end - 159., cy, 84., 39.), "plus", "添加", WHITE) {
+        if button_with_hint(
+            ui,
+            center(end - 159., cy, 84., 39.),
+            "plus",
+            "添加",
+            WHITE,
+            &self.shortcut_hint(Shortcut::New, "新建便签"),
+        ) {
             self.write(None);
         }
         let shot = center(end - 259., cy, 94., 40.);
-        if button(ui, shot, "scan", "截图", BLUE) {
+        if button_with_hint(
+            ui,
+            shot,
+            "scan",
+            "截图",
+            BLUE,
+            &self.shortcut_hint(Shortcut::Capture, "截图"),
+        ) {
             self.capture(ui.ctx(), frame);
         }
     }
@@ -753,15 +777,33 @@ impl App {
             self.monitor()
         }
         let mut x = w - side;
-        for (key, text) in [
-            (&format!("{MOD} Shift A")[..], "截图"),
-            (&format!("{MOD} Shift V")[..], "唤起"),
-            ("Enter", "复制"),
-            ("Space", "预览"),
+        for (action, fixed, text) in [
+            (Some(Shortcut::Capture), "", "截图"),
+            (Some(Shortcut::Show), "", "唤起"),
+            (Some(Shortcut::Summon), "", "唤起绳子"),
+            (None, "Enter", "复制"),
+            (None, "Space", "预览"),
         ] {
-            x -= 28.;
-            label(p, pos2(x, y), text, 13., SUB);
+            let label_text;
+            let key = if let Some(action) = action {
+                let Some(binding) = self.store.data.shortcuts[action] else {
+                    continue;
+                };
+                if !self.platform.shortcut_active(action) {
+                    continue;
+                }
+                label_text = binding.label();
+                label_text.as_str()
+            } else {
+                fixed
+            };
             let tw = p.layout_no_wrap(key.into(), font(11.8), SUB).size().x + 13.;
+            let text_w = p.layout_no_wrap(text.into(), font(13.), SUB).size().x + 2.;
+            if x - (tw + 7. + text_w) < side + 260. {
+                continue;
+            }
+            x -= text_w;
+            label(p, pos2(x, y), text, 13., SUB);
             x -= tw + 7.;
             let keycap = rect(x, y - 10., tw, 21.);
             p.rect_filled(keycap, 5, white(180));

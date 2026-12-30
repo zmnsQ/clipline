@@ -1,7 +1,11 @@
-use super::selection::Snapshot;
+use super::selection::{Snapshot, cocoa_origin};
 use image::RgbaImage;
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSPasteboard, NSView};
+use objc2::{MainThreadMarker, rc::autoreleasepool};
+use objc2_app_kit::{
+    NSApplication, NSPasteboard, NSPopUpMenuWindowLevel, NSScreen, NSView,
+    NSWindowCollectionBehavior as Behavior,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::RawWindowHandle;
 use std::{ffi::c_void, ptr::null, thread::sleep, time::Duration};
 
@@ -84,7 +88,12 @@ unsafe extern "C" {
 struct Owned(Object);
 impl Owned {
     fn take(value: Object) -> Option<Self> {
-        (!value.is_null()).then_some(Self(value))
+        // Avoid constructing (and immediately dropping) a null CF handle
+        // when a display disappears or the capture request fails.
+        if value.is_null() {
+            return None;
+        }
+        Some(Self(value))
     }
 }
 impl Drop for Owned {
@@ -136,11 +145,56 @@ pub fn snapshot(handle: RawWindowHandle) -> Result<Snapshot, String> {
     let source = source.ok_or("截图失败，请检查屏幕录制权限")?;
     let image = rgba(&source).ok_or("无法读取截图像素")?;
     let rect = unsafe { CGDisplayBounds(id) };
+    if rect.width <= 0. || rect.height <= 0. {
+        return Err("显示器已断开，请重新截图".into());
+    }
     Ok(Snapshot {
         position: egui::pos2(rect.origin.x as f32, rect.origin.y as f32),
         size: egui::vec2(rect.width as f32, rect.height as f32),
         image,
     })
+}
+
+/// eframe exposes only the root handle. Locate the new selection viewport
+/// in this process, leaving the desktop and library windows untouched. Use
+/// the same display as the capture even when the pointer has since moved.
+pub(super) fn place_selection(title: &str, display: egui::Rect) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app
+        .windows()
+        .iter()
+        .find(|w| w.title().to_string() == title)
+    else {
+        return false;
+    };
+    // Ordinary floating windows are below the system menu and Dock. Raise
+    // only the short-lived selection overlay, without switching Spaces or
+    // changing the presentation options of the entire application.
+    window.setCollectionBehavior(
+        Behavior::MoveToActiveSpace
+            | Behavior::FullScreenAuxiliary
+            | Behavior::Transient
+            | Behavior::IgnoresCycle,
+    );
+    window.setLevel(NSPopUpMenuWindowLevel);
+    window.setMovable(false);
+    let Some(primary) = NSScreen::screens(mtm).firstObject() else {
+        return false;
+    };
+    let screen = primary.frame();
+    let origin = cocoa_origin(display, (screen.origin.y + screen.size.height) as f32);
+    let frame = NSRect::new(
+        NSPoint::new(origin.x.into(), origin.y.into()),
+        NSSize::new(display.width().into(), display.height().into()),
+    );
+    if window.frame() == frame {
+        return false;
+    }
+    window.setFrame_display(frame, false);
+    true
 }
 
 fn rgba(source: &Owned) -> Option<RgbaImage> {

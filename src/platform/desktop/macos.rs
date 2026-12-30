@@ -9,6 +9,14 @@ use std::{
     rc::{Rc, Weak},
 };
 
+#[path = "drop_images.rs"]
+mod drops;
+pub(crate) use drops::offered as offered_drop;
+
+pub(super) fn incoming(ctx: &Context) -> Option<(bool, Vec<egui::DroppedFile>)> {
+    drops::incoming(ctx)
+}
+
 fn view(handle: RawWindowHandle) -> Option<Retained<NSView>> {
     let RawWindowHandle::AppKit(handle) = handle else {
         return None;
@@ -59,6 +67,8 @@ struct Tracking {
     areas: RefCell<Vec<Rect>>,
     local_grab: Cell<bool>,
     outgoing: Cell<bool>,
+    monitored: Cell<bool>,
+    drops: drops::Target,
 }
 
 thread_local! {
@@ -87,7 +97,7 @@ impl Tracking {
         }
         let ignore = if self.outgoing.get() {
             true
-        } else if self.local_grab.get() {
+        } else if self.local_grab.get() || !self.monitored.get() {
             false
         } else {
             let p = mouse(&self.view, &self.window);
@@ -113,7 +123,7 @@ struct Monitors {
 }
 
 impl Monitors {
-    fn new(handle: RawWindowHandle) -> Option<Self> {
+    fn new(handle: RawWindowHandle, ctx: &Context) -> Option<Self> {
         let view = view(handle)?;
         let window = view.window()?;
         let shadow = window.hasShadow();
@@ -124,6 +134,8 @@ impl Monitors {
             areas: RefCell::default(),
             local_grab: Cell::new(false),
             outgoing: Cell::new(false),
+            monitored: Cell::new(false),
+            drops: drops::Target::new(ctx),
         });
         let mask = NSEventMask::MouseMoved
             | NSEventMask::LeftMouseDown
@@ -155,7 +167,7 @@ impl Monitors {
         // state where it can ignore events but never receive re-entry.
         let tokens = match (global, local) {
             (Some(global), Some(local)) => {
-                OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
+                tracking.monitored.set(true);
                 vec![global, local]
             }
             (global, local) => {
@@ -166,6 +178,9 @@ impl Monitors {
                 Vec::new()
             }
         };
+        // Receiving a drop does not require global mouse monitoring.
+        tracking.drops.attach(&tracking.view);
+        OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
         Some(Self {
             tracking,
             tokens,
@@ -184,6 +199,7 @@ impl Drop for Monitors {
             // are removed exactly once, on the thread that registered them.
             unsafe { NSEvent::removeMonitor(&token) };
         }
+        self.tracking.drops.detach(&self.tracking.view);
         self.tracking.window.setIgnoresMouseEvents(false);
         self.tracking.window.setHasShadow(self.shadow);
     }
@@ -193,9 +209,9 @@ impl Drop for Monitors {
 pub struct Region(Option<Monitors>);
 
 impl Region {
-    pub fn update(&mut self, handle: RawWindowHandle, scale: f32, rects: &[Rect]) {
+    pub fn update(&mut self, handle: RawWindowHandle, scale: f32, rects: &[Rect], ctx: &Context) {
         if self.0.is_none() {
-            self.0 = Monitors::new(handle);
+            self.0 = Monitors::new(handle, ctx);
         }
         let Some(state) = &self.0 else { return };
         // Never disable all mouse events without a working re-entry monitor.

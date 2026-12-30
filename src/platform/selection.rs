@@ -1,4 +1,9 @@
+mod crop;
 use super::native;
+use crate::editor::quick::{Finish, Quick};
+
+type Outcome = Option<Result<(Finish, RgbaImage), ()>>;
+const ACCENT: Color32 = Color32::from_rgb(29, 205, 170);
 use egui::{
     Align2, Color32, ColorImage, Context, CursorIcon, FontId, Key, LayerId, Painter, Pos2, Rect,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder, ViewportCommand,
@@ -6,6 +11,8 @@ use egui::{
 };
 use image::{RgbaImage, imageops};
 use raw_window_handle::HasWindowHandle;
+
+const TITLE: &str = "晾剪 · 选择截图区域";
 
 pub(super) struct Snapshot {
     pub position: Pos2,
@@ -17,7 +24,12 @@ pub struct Selection {
     pixels: RgbaImage,
     texture: TextureHandle,
     window: ViewportBuilder,
-    start: Option<Pos2>,
+    crop: crop::Crop,
+    quick: Quick,
+    #[cfg(target_os = "macos")]
+    display: Rect,
+    #[cfg(target_os = "macos")]
+    placed: bool,
 }
 
 impl Selection {
@@ -50,7 +62,7 @@ impl Selection {
         );
         let zoom = ctx.zoom_factor();
         let window = ViewportBuilder::default()
-            .with_title("晾剪 · 选择截图区域")
+            .with_title(TITLE)
             .with_position((snapshot.position.to_vec2() / zoom).to_pos2())
             .with_inner_size(snapshot.size / zoom)
             .with_resizable(false)
@@ -59,19 +71,32 @@ impl Selection {
             .with_taskbar(false)
             .with_active(true)
             .with_always_on_top();
+        // AppKit must receive the full display frame and level before ordering
+        // the overlay in. A standard floating window sits underneath the Dock.
+        #[cfg(target_os = "macos")]
+        let window = window
+            .with_visible(false)
+            .with_minimize_button(false)
+            .with_has_shadow(false)
+            .with_transparent(true);
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.request_repaint();
         Ok(Self {
             pixels: snapshot.image,
             texture,
             window,
-            start: None,
+            crop: crop::Crop::default(),
+            quick: Quick::default(),
+            #[cfg(target_os = "macos")]
+            display: Rect::from_min_size(snapshot.position, snapshot.size),
+            #[cfg(target_os = "macos")]
+            placed: false,
         })
     }
 
     /// None while selecting. A completed interaction returns the original-size
     /// crop, or Err(()) if cancelled. Never crop the potentially scaled preview.
-    pub fn update(&mut self, ctx: &Context) -> Option<Result<RgbaImage, ()>> {
+    pub fn update(&mut self, ctx: &Context) -> Outcome {
         // The window manager may give the freshly restored root keyboard
         // focus. During selection both windows route these two keys here.
         let (cancel, capture) =
@@ -88,12 +113,7 @@ impl Selection {
         result
     }
 
-    fn draw(
-        &mut self,
-        ctx: &Context,
-        cancel: bool,
-        capture: bool,
-    ) -> Option<Result<RgbaImage, ()>> {
+    fn draw(&mut self, ctx: &Context, cancel: bool, capture: bool) -> Outcome {
         if cancel
             || ctx.input(|i| {
                 i.viewport().close_requested()
@@ -101,66 +121,96 @@ impl Selection {
                     || i.pointer.secondary_clicked()
             })
         {
+            if self.quick.escape() {
+                ctx.request_repaint();
+                return None;
+            }
             return Some(Err(()));
         }
-        if capture || ctx.input(|i| i.key_pressed(Key::Enter)) {
-            return Some(Ok(std::mem::take(&mut self.pixels)));
+        let enter = capture || ctx.input(|i| i.key_pressed(Key::Enter));
+        if enter && self.crop.area.is_none() {
+            return Some(Ok((Finish::Edit, std::mem::take(&mut self.pixels))));
+        }
+        #[cfg(target_os = "macos")]
+        if !self.placed {
+            self.placed = true;
+            let moved = native::place_selection(TITLE, self.display);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint_of(ViewportId::ROOT);
+            if moved {
+                // Input was sampled before the native resize. Leave this frame
+                // clear and use the new viewport geometry on the very next one.
+                return None;
+            }
         }
         ctx.set_cursor_icon(CursorIcon::Crosshair);
         let rect = ctx.screen_rect();
+        #[cfg(target_os = "macos")]
+        let image_rect = preview_bounds(
+            self.display,
+            ctx.zoom_factor(),
+            ctx.input(|i| i.viewport().inner_rect),
+            rect.min,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let image_rect = rect;
         let paint = ctx.layer_painter(LayerId::background());
         paint.image(
             self.texture.id(),
-            rect,
+            image_rect,
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
         let pointer = ctx.input(|i| i.pointer.clone());
-        if pointer.primary_pressed() {
-            self.start = pointer.press_origin().or_else(|| pointer.interact_pos());
+        let screen = rect.intersect(image_rect);
+        if screen.width() < 2. || screen.height() < 2. {
+            return None;
         }
-        let Some((start, end)) = self.start.zip(pointer.interact_pos()) else {
+        self.crop.interact(ctx, screen, &self.quick, &pointer);
+        let Some(area) = self.crop.area else {
+            if let Some(pt) = pointer.hover_pos() {
+                crop::lens(&paint, rect, image_rect, pt, &self.pixels);
+            }
             label(
                 &paint,
-                pos2(rect.center().x, rect.bottom() - 68.0),
-                "拖动框选截图   ·   Enter 全屏   ·   Esc 取消",
+                pos2(rect.center().x, rect.bottom() - 58.),
+                "拖动框选   ·   Enter 全屏   ·   Esc 取消",
             );
             return None;
         };
-        let area = Rect::from_two_pos(start, end).intersect(rect);
-        let (x, y, w, h) = pixel_bounds(area, rect, self.pixels.dimensions());
-        if pointer.primary_released() {
-            self.start = None;
-            if w >= 2 && h >= 2 {
-                return Some(Ok(imageops::crop_imm(&self.pixels, x, y, w, h).to_image()));
+        let (x, y, w, h) = pixel_bounds(area, image_rect, self.pixels.dimensions());
+        self.crop.paint(&paint, rect, area, w, h);
+        if self.crop.adjusting() {
+            if let Some(pt) = pointer.interact_pos() {
+                crop::lens(&paint, rect, image_rect, pt, &self.pixels);
             }
             return None;
         }
-
-        for shade in [
-            Rect::from_min_max(rect.min, pos2(rect.right(), area.top())),
-            Rect::from_min_max(pos2(rect.left(), area.bottom()), rect.max),
-            Rect::from_min_max(pos2(rect.left(), area.top()), area.left_bottom()),
-            Rect::from_min_max(area.right_top(), pos2(rect.right(), area.bottom())),
-        ] {
-            paint.rect_filled(shade, 0, Color32::from_black_alpha(117));
+        let keyboard = if capture {
+            Some(Finish::Save)
+        } else {
+            self.quick.keyboard(ctx)
+        };
+        let command = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                self.quick.draw(ui, &self.pixels, image_rect, area);
+                self.quick.bar(ui, area)
+            })
+            .inner
+            .or(keyboard)?;
+        if command == Finish::Cancel {
+            return Some(Err(()));
         }
-        paint.rect_stroke(
-            area,
-            0,
-            Stroke::new(2.0_f32, Color32::from_rgb(57, 120, 246)),
-            StrokeKind::Outside,
-        );
-        let tip = pos2(
-            area.left().max(75.0).min(rect.right() - 75.0),
-            if area.top() >= 48.0 {
-                area.top() - 24.0
-            } else {
-                area.top() + 25.0
-            },
-        );
-        label(&paint, tip, &format!("{w} × {h}"));
-        None
+        if w == 0 || h == 0 {
+            return None;
+        }
+        self.quick.apply(&mut self.pixels);
+        Some(Ok((
+            command,
+            imageops::crop_imm(&self.pixels, x, y, w, h).to_image(),
+        )))
     }
 }
 
@@ -174,6 +224,22 @@ fn label(painter: &Painter, center: Pos2, text: &str) {
         Color32::from_black_alpha(201),
     );
     painter.galley(pos.min, galley, Color32::WHITE);
+}
+
+// Quartz and winit use the top left of the primary screen. Cocoa's origin
+// is the bottom left of the primary screen, even for a secondary display.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn cocoa_origin(display: Rect, primary_top: f32) -> Pos2 {
+    pos2(display.left(), primary_top - display.bottom())
+}
+
+// A constrained overlay is a viewport onto the display, not a scaled copy.
+// Only the origin can shift; the full image retains its native point size.
+// Use this same mapping to draw the preview and crop the original pixels.
+#[cfg(any(target_os = "macos", test))]
+fn preview_bounds(display: Rect, zoom: f32, window: Option<Rect>, local_origin: Pos2) -> Rect {
+    let display = display / zoom;
+    display.translate(local_origin - window.map_or(display.min, |w| w.min))
 }
 
 fn pixel_bounds(area: Rect, screen: Rect, (w, h): (u32, u32)) -> (u32, u32, u32, u32) {
@@ -191,6 +257,39 @@ fn pixel_bounds(area: Rect, screen: Rect, (w, h): (u32, u32)) -> (u32, u32, u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_and_dock_insets_clip_the_preview_without_squashing_the_screen() {
+        let display = Rect::from_min_size(Pos2::ZERO, vec2(2048., 1142.));
+        let content = Rect::from_min_max(pos2(0., 46.), pos2(2048., 1088.));
+        let image = preview_bounds(display, 1., Some(content), Pos2::ZERO);
+        assert_eq!(image.min, pos2(0., -46.));
+        assert_eq!(image.size(), display.size());
+        let viewport = Rect::from_min_size(Pos2::ZERO, content.size());
+        assert_eq!(
+            pixel_bounds(viewport, image, (4096, 2284)),
+            (0, 92, 4096, 2084)
+        );
+    }
+
+    #[test]
+    fn retina_display_above_and_left_of_primary_with_zoom_and_side_dock() {
+        let display = Rect::from_min_size(pos2(-1600., -900.), vec2(1600., 900.));
+        assert_eq!(cocoa_origin(display, 1080.), pos2(-1600., 1080.));
+        let full = display / 1.25;
+        let mut inset = full;
+        inset.min.x += 48.;
+        let image = preview_bounds(display, 1.25, Some(inset), Pos2::ZERO);
+        assert_eq!(image.min, pos2(-48., 0.));
+        let region = Rect::from_two_pos(pos2(272., 240.), pos2(32., 80.));
+        assert_eq!(
+            pixel_bounds(region, image, (3200, 1800)),
+            (200, 200, 600, 400)
+        );
+        let image = preview_bounds(display, 1.25, Some(full), Pos2::ZERO);
+        assert_eq!(image, Rect::from_min_size(Pos2::ZERO, full.size()));
+        assert_eq!(pixel_bounds(image, image, (3200, 1800)), (0, 0, 3200, 1800));
+    }
 
     #[test]
     fn high_dpi_crop_from_either_direction() {

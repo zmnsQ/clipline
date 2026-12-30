@@ -114,6 +114,7 @@ struct Photo {
     resizing_until: f64,
     initial: Vec2,
     zoom: f32,
+    opacity: u8,
     focus: bool,
     mounted: bool,
     closed: bool,
@@ -121,6 +122,28 @@ struct Photo {
 }
 
 const MIN_SIZE: Vec2 = vec2(174., 76.);
+
+const MIN_OPACITY: u8 = 15;
+
+/// One compact row on wide pins, two short rows on narrow selections.
+fn control_bars(frame: Rect) -> (Rect, Rect) {
+    let x = frame.center().x;
+    if frame.width() >= 362. {
+        let y = frame.bottom() - 28.;
+        (center(x - 83., y, 180., 36.), center(x + 94., y, 158., 36.))
+    } else {
+        let h = ((frame.height() - 12.) * 0.5).clamp(30., 36.);
+        let bottom = frame.bottom() - ((frame.height() - 2. * h - 4.) * 0.5).clamp(4., 10.);
+        (
+            center(x, bottom - h * 1.5 - 4., 158., h),
+            center(x, bottom - h * 0.5, 158., h),
+        )
+    }
+}
+
+fn opacity_track(bar: Rect) -> std::ops::RangeInclusive<f32> {
+    bar.left() + 33. ..=bar.right() - 53.
+}
 
 fn fit(image: Vec2, work: Vec2) -> Vec2 {
     let max_size = work * vec2(0.44, 0.55);
@@ -217,6 +240,7 @@ impl Photo {
             anchor: bounds.center(),
             resizing_until: 0.,
             zoom: 1.,
+            opacity: 100,
             mounted: false,
             closed: false,
             focus: true,
@@ -256,30 +280,44 @@ impl Photo {
         let alpha = motion::fade(
             ctx,
             id.with("controls"),
-            hovered || now < self.controls_until,
+            hovered || ctx.is_being_dragged(id.with("opacity")) || now < self.controls_until,
             0.16,
         );
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             let frame = ui.max_rect();
-            let p = ui.painter();
-            p.rect_filled(frame, 6, WHITE);
+            let (meter, zoom) = control_bars(frame);
+            let drag = ui
+                .interact(frame, id.with("move"), Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::Grab);
+            // The overlay can still be fading in on the first press. Never
+            // hand a control gesture to the window manager as a move.
+            if drag.drag_started_by(PointerButton::Primary)
+                && !ctx.input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .is_some_and(|p| meter.contains(p) || zoom.contains(p))
+                })
+            {
+                self.resizing_until = 0.;
+                ctx.send_viewport_cmd(View::StartDrag);
+            }
+            let slider = self.opacity_input(ui, meter);
+            // Draw once into the transparent native surface. An opaque white
+            // backing or a second translucent layer would wash out the work
+            // underneath. The controls retain their own independent alpha.
+            let mut p = ui.painter().clone();
+            p.set_opacity(f32::from(self.opacity) / 100.);
             let r = contain(&self.image, frame);
-            image(p, &self.image, r);
+            image(&p, &self.image, r);
             p.rect_stroke(
-                frame,
+                r,
                 6,
                 Stroke::new(1_f32, Color32::from_black_alpha(30)),
                 StrokeKind::Inside,
             );
-            let drag = ui
-                .interact(frame, id.with("move"), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::Grab);
-            if drag.drag_started_by(PointerButton::Primary) {
-                self.resizing_until = 0.;
-                ctx.send_viewport_cmd(View::StartDrag);
-            }
             if alpha > 0.001 {
-                self.controls(ui, alpha, &mut input);
+                self.paint_opacity(ui, meter, &slider, alpha);
+                self.controls(ui, zoom, alpha, &mut input);
             }
         });
         if input.close {
@@ -304,9 +342,87 @@ impl Photo {
         }
     }
 
-    fn controls(&self, ui: &Ui, alpha: f32, input: &mut Input) {
-        let r = ui.max_rect();
-        let bar = center(r.center().x, r.bottom() - 28., 158., 36.);
+    fn opacity_input(&mut self, ui: &Ui, bar: Rect) -> Response {
+        let id = ui.ctx().viewport_id().0;
+        let y = bar.center().y;
+        let track = opacity_track(bar);
+        let hit =
+            Rect::from_x_y_ranges(*track.start() - 9. ..=*track.end() + 9., y - 15. ..=y + 15.);
+        let slider = ui
+            .interact(hit, id.with("opacity"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if (slider.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())
+            || slider.clicked_by(PointerButton::Primary)
+            || slider.drag_stopped_by(PointerButton::Primary))
+            && let Some(pos) = slider.interact_pointer_pos()
+        {
+            self.opacity = remap_clamp(pos.x, track, f32::from(MIN_OPACITY)..=100.).round() as u8;
+            slider.request_focus();
+        }
+        if slider.has_focus() {
+            let change = ui.input_mut(|i| {
+                i32::from(i.consume_key(Modifiers::NONE, Key::ArrowRight))
+                    - i32::from(i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            });
+            self.opacity =
+                (i32::from(self.opacity) + change).clamp(i32::from(MIN_OPACITY), 100) as u8;
+        }
+        ui.interact(
+            center(bar.left() + 13., y, 21., 28.),
+            id.with("eye"),
+            Sense::hover(),
+        )
+        .on_hover_text("拖动调节不透明度");
+        if area(
+            ui,
+            (id, "opacity-reset"),
+            center(bar.right() - 22., y, 43., 30.),
+            "恢复不透明度到 100%",
+        )
+        .clicked()
+        {
+            self.opacity = 100;
+        }
+        slider
+    }
+
+    fn paint_opacity(&self, ui: &Ui, bar: Rect, slider: &Response, alpha: f32) {
+        let mut p = ui.painter().clone();
+        p.set_opacity(alpha);
+        shadow(&p, bar, 18);
+        p.rect_filled(bar, 18, white(246));
+        let y = bar.center().y;
+        let track = opacity_track(bar);
+        let x = remap(
+            f32::from(self.opacity),
+            f32::from(MIN_OPACITY)..=100.,
+            track.clone(),
+        );
+        let knob = pos2(x, y);
+        let t = motion::hover(
+            ui.ctx(),
+            slider.id.with("hover"),
+            slider.hovered() || slider.dragged(),
+        );
+        icon(&p, "eye", pos2(bar.left() + 15., y), 16., SUB);
+        p.line_segment(
+            [pos2(*track.start(), y), pos2(*track.end(), y)],
+            Stroke::new(4_f32, EDGE),
+        );
+        p.line_segment([pos2(*track.start(), y), knob], Stroke::new(4_f32, BLUE));
+        p.circle_filled(knob, 10., BLUE.gamma_multiply(0.14 * t));
+        p.circle_filled(knob, 6. + t, BLUE);
+        p.circle_filled(knob, 3.5 + t, WHITE);
+        centered(
+            &p,
+            pos2(bar.right() - 25., y),
+            &format!("{}%", self.opacity),
+            12.,
+            BLUE,
+        );
+    }
+
+    fn controls(&self, ui: &Ui, bar: Rect, alpha: f32, input: &mut Input) {
         let mut p = ui.painter().clone();
         p.set_opacity(alpha);
         shadow(&p, bar, 18);
@@ -390,6 +506,71 @@ mod tests {
             assert!(r.center().distance(anchor) < 1.);
         }
         assert_eq!(bounds(work, anchor, wide), first);
+    }
+
+    #[test]
+    fn opacity_and_zoom_controls_never_overlap_even_at_minimum_size() {
+        for size in [
+            MIN_SIZE,
+            vec2(280., 460.),
+            vec2(362., 76.),
+            vec2(640., 420.),
+        ] {
+            let pin = Rect::from_min_size(pos2(5., 90.), size);
+            let (opacity, zoom) = control_bars(pin);
+            assert!(pin.shrink(3.).contains_rect(opacity));
+            assert!(pin.shrink(3.).contains_rect(zoom));
+            assert!(!opacity.intersects(zoom));
+            assert!(!opacity_track(opacity).is_empty());
+        }
+    }
+
+    #[test]
+    fn dragging_opacity_does_not_move_or_zoom_either_pin() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let frame = rect(0., 0., 640., 420.);
+        let img = ctx.load_texture(
+            "test",
+            ColorImage::filled([3, 2], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut first = Photo::new(img.clone(), frame, 0., &[]);
+        let second = Photo::new(img, frame, 0., &[]);
+        let mut step = |events| {
+            let input = RawInput {
+                screen_rect: Some(frame),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| first.render(ctx));
+            assert!(
+                !out.viewport_output
+                    .values()
+                    .flat_map(|v| &v.commands)
+                    .any(|v| matches!(v, View::StartDrag))
+            );
+            assert_eq!(first.zoom, 1.);
+            assert_eq!(second.opacity, 100);
+            first.opacity
+        };
+        let (bar, _) = control_bars(frame);
+        let track = opacity_track(bar);
+        let high = pos2(*track.end(), bar.center().y);
+        let low = pos2(*track.start() - 30., bar.top() - 40.);
+        let reset = pos2(bar.right() - 20., bar.center().y);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        step(vec![Event::PointerMoved(high)]);
+        assert_eq!(step(vec![press(high, true)]), 100);
+        assert_eq!(step(vec![Event::PointerMoved(low)]), MIN_OPACITY);
+        assert_eq!(step(vec![press(low, false)]), MIN_OPACITY);
+        step(vec![Event::PointerMoved(reset), press(reset, true)]);
+        assert_eq!(step(vec![press(reset, false)]), 100);
     }
 
     #[test]

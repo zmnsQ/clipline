@@ -3,6 +3,7 @@
 #[cfg(any(windows, target_os = "macos"))]
 use super::{Event, Output};
 use crate::history::Library;
+use crate::shortcuts::{Action as Shortcut, Shortcuts};
 
 #[cfg(windows)]
 #[path = "status/windows.rs"]
@@ -15,6 +16,7 @@ mod native;
 pub enum Action {
     Show,
     Capture,
+    Summon,
     Monitor,
     Desktop,
     PinPet,
@@ -30,6 +32,7 @@ struct State {
     pet: bool,
     line: bool,
     library: bool,
+    shortcuts: Shortcuts,
 }
 
 impl From<&Library> for State {
@@ -40,14 +43,16 @@ impl From<&Library> for State {
             pet: data.pet_on_top,
             line: data.desktop_on_top,
             library: data.on_top,
+            shortcuts: data.shortcuts,
         }
     }
 }
 
 impl Action {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Show,
         Self::Capture,
+        Self::Summon,
         Self::Monitor,
         Self::Desktop,
         Self::PinPet,
@@ -60,12 +65,31 @@ impl Action {
         match self {
             Self::Show => "打开主窗口",
             Self::Capture => "截图",
+            Self::Summon => "唤起绳子",
             Self::Monitor => "监听剪贴板",
             Self::Desktop => "桌面模式",
             Self::PinPet => "桌宠置顶",
             Self::PinLine => "晾衣绳置顶",
             Self::PinLibrary => "主窗口置顶",
             Self::Quit => "退出晾剪",
+        }
+    }
+
+    // Display-only hints. AppKit key equivalents would also intercept
+    // the very combinations we are trying to record in settings.
+    fn title(self, state: State) -> String {
+        let action = match self {
+            Self::Show => Shortcut::Show,
+            Self::Capture => Shortcut::Capture,
+            Self::Summon => Shortcut::Summon,
+            Self::Desktop => Shortcut::Desktop,
+            _ => return self.label().to_owned(),
+        };
+        if let Some(binding) = state.shortcuts[action] {
+            let gap = if cfg!(windows) { "\t" } else { "　　" };
+            format!("{}{gap}{}", self.label(), binding.label())
+        } else {
+            self.label().to_owned()
         }
     }
 
@@ -104,8 +128,11 @@ impl Menu {
         }
     }
 
-    pub(super) fn sync(&mut self, data: &Library) {
-        let state = State::from(data);
+    pub(super) fn sync(&mut self, data: &Library, active: Shortcuts) {
+        let state = State {
+            shortcuts: active,
+            ..State::from(data)
+        };
         if self.previous != Some(state)
             && let Some(menu) = &mut self.native
         {
@@ -118,6 +145,25 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_hints_track_changed_and_unassigned_actions() {
+        let mut state = State::default();
+        for (menu, shortcut) in [
+            (Action::Show, Shortcut::Show),
+            (Action::Capture, Shortcut::Capture),
+            (Action::Desktop, Shortcut::Desktop),
+            (Action::Summon, Shortcut::Summon),
+        ] {
+            state.shortcuts[shortcut] = Shortcuts::default()[Shortcut::Search];
+            assert!(
+                menu.title(state)
+                    .ends_with(&state.shortcuts.label(shortcut))
+            );
+            state.shortcuts[shortcut] = None;
+            assert_eq!(menu.title(state), menu.label());
+        }
+    }
 
     #[test]
     fn system_menu_has_three_independent_pin_states() {
