@@ -1,12 +1,15 @@
 use super::*;
 use egui::pos2;
-use std::{mem::size_of, ptr::null_mut};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, ScreenToClient,
-        SetWindowRgn,
+        ClientToScreen, CreateRectRgn, DeleteObject, ExtCreateRegion, GetMonitorInfoW, HRGN,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RDH_RECTANGLES, RGNDATAHEADER,
+        ScreenToClient, SetWindowRgn,
     },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -109,9 +112,96 @@ pub fn pointer(handle: RawWindowHandle) -> Option<Pos2> {
     Some(pos2(p.x as f32, p.y as f32))
 }
 
+type PixelRect = [i32; 4];
+
+// GDI expects non-overlapping rectangles in top-to-bottom, left-to-right
+// order. Sweep the edges of the (possibly overlapping) card, rope and
+// sprite rectangles. Duplicate spans can come from cross-fading two poses.
+fn append_bands(rects: &[PixelRect], out: &mut Vec<PixelRect>) {
+    let mut edges = Vec::with_capacity(rects.len() * 2);
+    for &[l, t, r, b] in rects {
+        if l < r && t < b {
+            edges.push((t, true, [l, r]));
+            edges.push((b, false, [l, r]));
+        }
+    }
+    edges.sort_unstable();
+    let mut active: Vec<[i32; 2]> = Vec::new();
+    let mut top = 0;
+    for (y, entering, span) in edges {
+        if top < y
+            && let Some((&[mut left, mut right], rest)) = active.split_first()
+        {
+            for &[l, r] in rest {
+                if l > right {
+                    out.push([left, top, right, y]);
+                    left = l;
+                }
+                right = right.max(r);
+            }
+            out.push([left, top, right, y]);
+        }
+        top = y;
+        let index = active.partition_point(|s| *s < span);
+        if entering {
+            active.insert(index, span);
+        } else {
+            active.remove(index);
+        }
+    }
+}
+
+// Submit one RGNDATA buffer per changed silhouette instead of creating,
+// combining and destroying a GDI object per scanline on every animation tick.
+fn window_region(areas: &[PixelRect]) -> HRGN {
+    const HEADER: usize = size_of::<RGNDATAHEADER>() / size_of::<PixelRect>();
+    const {
+        assert!(size_of::<RGNDATAHEADER>() == HEADER * size_of::<PixelRect>());
+        assert!(size_of::<PixelRect>() == size_of::<RECT>());
+        assert!(align_of::<PixelRect>() == align_of::<RGNDATAHEADER>());
+    }
+    let mut data = Vec::with_capacity(HEADER + areas.len());
+    data.resize(HEADER, [0; 4]);
+    append_bands(areas, &mut data);
+    let bands = &data[HEADER..];
+    let Some(&[l, t, r, b]) = bands.first() else {
+        // SAFETY: a valid empty region, distinct from clearing the mask.
+        return unsafe { CreateRectRgn(0, 0, 0, 0) };
+    };
+    let mut bounds = RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    };
+    for &[l, _, r, b] in bands {
+        bounds.left = bounds.left.min(l);
+        bounds.right = bounds.right.max(r);
+        bounds.bottom = b;
+    }
+    let header = RGNDATAHEADER {
+        dwSize: size_of::<RGNDATAHEADER>() as u32,
+        iType: RDH_RECTANGLES,
+        nCount: bands.len() as u32,
+        nRgnSize: size_of_val(bands) as u32,
+        rcBound: bounds,
+    };
+    // SAFETY: the buffer starts with reserved, aligned header storage
+    // followed by contiguous [left, top, right, bottom] i32 RECTs. GDI
+    // copies this data synchronously. Null selects the identity transform.
+    unsafe {
+        data.as_mut_ptr().cast::<RGNDATAHEADER>().write(header);
+        ExtCreateRegion(
+            null(),
+            header.dwSize + header.nRgnSize,
+            data.as_ptr().cast(),
+        )
+    }
+}
+
 #[derive(Default)]
 pub struct Region {
-    applied: Option<Vec<[i32; 4]>>,
+    applied: Option<Vec<PixelRect>>,
 }
 
 impl Region {
@@ -134,26 +224,12 @@ impl Region {
         if self.applied.as_ref() == Some(&areas) {
             return;
         }
-        // SAFETY: all regions are owned here until SetWindowRgn succeeds.
-        // On success Windows owns the combined region and will free it.
+        let region = window_region(&areas);
+        if region.is_null() {
+            return;
+        }
+        // SAFETY: Windows takes ownership of the region only on success.
         unsafe {
-            let region = CreateRectRgn(0, 0, 0, 0);
-            if region.is_null() {
-                return;
-            }
-            for &[l, t, r, b] in &areas {
-                let part = CreateRectRgn(l, t, r, b);
-                if part.is_null() {
-                    DeleteObject(region);
-                    return;
-                }
-                let ok = CombineRgn(region, region, part, RGN_OR);
-                DeleteObject(part);
-                if ok == 0 {
-                    DeleteObject(region);
-                    return;
-                }
-            }
             if SetWindowRgn(window, region, 1) != 0 {
                 self.applied = Some(areas);
             } else {
@@ -194,4 +270,42 @@ pub(super) fn companion() -> Option<RawWindowHandle> {
         raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(handle as isize)?)
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silhouette_bands_keep_holes_and_merge_only_overlapping_pixels() {
+        use windows_sys::Win32::Graphics::Gdi::PtInRegion;
+
+        let rects = [
+            [4, 0, 7, 3],
+            [-2, -1, 2, 4],
+            [4, 1, 7, 5],
+            [0, 2, 4, 3],
+            [4, 1, 7, 5],
+            [3, 2, 3, 4],
+        ];
+        let mut bands = Vec::new();
+        append_bands(&rects, &mut bands);
+        for pair in bands.windows(2) {
+            let [_, t, r, b] = pair[0];
+            let [left, top, _, bottom] = pair[1];
+            assert!(b <= top || (t == top && b == bottom && r < left));
+        }
+        let region = window_region(&rects);
+        assert!(!region.is_null());
+        for x in -3..=7 {
+            for y in -2..=5 {
+                let hit = |&[l, t, r, b]: &PixelRect| l <= x && x < r && t <= y && y < b;
+                // SAFETY: this test owns the newly allocated region.
+                let native = unsafe { PtInRegion(region, x, y) != 0 };
+                assert_eq!(rects.iter().any(hit), native, "{x},{y}");
+            }
+        }
+        // SAFETY: ownership was never transferred to a window.
+        unsafe { DeleteObject(region) };
+    }
 }

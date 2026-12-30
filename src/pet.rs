@@ -2,6 +2,37 @@
 //! Anchor each pose at its paws (tails and floppy ears are asymmetric).
 use crate::art::{Rotation, WHITE};
 use egui::*;
+mod silhouette;
+use silhouette::{Body, Sprite};
+
+pub fn load_atlas(ctx: &Context) {
+    let image = image::load_from_memory(include_bytes!("../assets/companions.png"))
+        .expect("companion atlas")
+        .into_rgba8();
+    let source = ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    let pets = Sprite::new(ctx, "companions", source);
+    ctx.data_mut(|d| d.insert_temp(Id::new("companion-atlas"), pets));
+}
+
+fn quad(
+    p: &Painter,
+    sprite: &Sprite,
+    bounds: Rect,
+    uv: Rect,
+    rotation: Rotation,
+    body: Option<&mut Body>,
+) {
+    let mut mesh = Mesh::with_texture(sprite.texture.id());
+    mesh.add_rect_with_uv(bounds, uv, WHITE);
+    mesh.rotate(emath::Rot2::from_angle(rotation.angle), rotation.origin);
+    if let Some(body) = body {
+        body.record(p, sprite, &mesh);
+    }
+    p.add(mesh);
+}
 
 pub const NAMES: [&str; 4] = ["橘子", "牛奶", "豆柴", "可可"];
 pub const TYPES: [&str; 4] = ["橘猫", "奶牛猫", "柴犬", "垂耳犬"];
@@ -40,9 +71,13 @@ const FRAMES: [[[u16; 5]; 4]; 3] = [
 ];
 
 pub fn paint(p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose) {
+    front(p, kind, at, size, pose, None);
+}
+
+fn front(p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose, body: Option<&mut Body>) {
     let Some(tex) = p
         .ctx()
-        .data(|d| d.get_temp::<TextureHandle>(Id::new("companion-atlas")))
+        .data(|d| d.get_temp::<Sprite>(Id::new("companion-atlas")))
     else {
         return;
     };
@@ -57,8 +92,8 @@ pub fn paint(p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose) {
     let [x, y, right, bottom, pivot] = FRAMES[row][index].map(f32::from);
     let frame = Rect::from_min_max(pos2(x, y), pos2(right, bottom));
     let uv = Rect::from_min_max(
-        (frame.min.to_vec2() / tex.size_vec2()).to_pos2(),
-        (frame.max.to_vec2() / tex.size_vec2()).to_pos2(),
+        (frame.min.to_vec2() / tex.texture.size_vec2()).to_pos2(),
+        (frame.max.to_vec2() / tex.texture.size_vec2()).to_pos2(),
     );
     let scale = size / 375.;
     let anchor = at
@@ -72,7 +107,7 @@ pub fn paint(p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose) {
         origin: anchor,
         angle: pose.wag * 0.039 + pose.look.x * 0.046,
     };
-    rot.quad(p, &tex, bounds, uv, WHITE);
+    quad(p, &tex, bounds, uv, rot, body);
 }
 
 /// A side view is symmetric across the walking direction; the gaze sheet
@@ -88,7 +123,7 @@ pub enum Frame {
     Trot(bool, usize),
 }
 
-type Frames = [TextureHandle; 17];
+type Frames = [Sprite; 17];
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -178,7 +213,7 @@ fn load_frames(ctx: &Context, kind: usize) -> Frames {
             if sheet * 4 + row == Action::Fall as usize {
                 carried = Some(held::load(ctx, kind, &pixels));
             }
-            textures.push(ctx.load_texture("pet-action", pixels, TextureOptions::LINEAR));
+            textures.push(Sprite::new(ctx, "pet-action", pixels));
         }
     }
     textures.push(carried.expect("falling cel"));
@@ -189,6 +224,7 @@ fn load_frames(ctx: &Context, kind: usize) -> Frames {
 /// desktop mode. Decode outside the render loop, including during switches.
 #[derive(Default)]
 pub struct Player {
+    pub body: Body,
     kind: Option<u8>,
     loaded: std::sync::Arc<std::sync::OnceLock<Frames>>,
     frame: Frame,
@@ -196,8 +232,11 @@ pub struct Player {
     since: f64,
 }
 impl Player {
+    pub fn still(&mut self, p: &Painter, kind: u8, at: Pos2, size: f32, pose: Pose) {
+        front(p, kind, at, size, pose, Some(&mut self.body));
+    }
     pub fn action(
-        &self,
+        &mut self,
         p: &Painter,
         kind: u8,
         action: Action,
@@ -206,18 +245,25 @@ impl Player {
         angle: f32,
     ) {
         let Some(images) = self.loaded.get() else {
-            paint(p, kind, bounds.center(), bounds.height(), Pose::default());
+            self.still(p, kind, bounds.center(), bounds.height(), Pose::default());
             return;
         };
         let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
         if mirror {
             std::mem::swap(&mut uv.min.x, &mut uv.max.x);
         }
-        Rotation {
+        let rot = Rotation {
             origin: bounds.center(),
             angle,
-        }
-        .quad(p, &images[action as usize], bounds, uv, WHITE);
+        };
+        quad(
+            p,
+            &images[action as usize],
+            bounds,
+            uv,
+            rot,
+            Some(&mut self.body),
+        );
     }
     pub fn prepare(&mut self, ctx: &Context, kind: u8) {
         let kind = kind.min(3);
@@ -242,7 +288,7 @@ impl Player {
     }
     pub fn draw(&mut self, p: &Painter, kind: u8, at: Pos2, pose: Pose, frame: Frame) {
         let Some(images) = self.loaded.get() else {
-            paint(p, kind, at, 140., pose);
+            self.still(p, kind, at, 140., pose);
             return;
         };
         let now = p.ctx().input(|i| i.time);
@@ -254,10 +300,10 @@ impl Player {
             }
             self.frame = frame;
         }
-        let paint_one = |p: &Painter, f| {
+        let mut paint_one = |p: &Painter, f| {
             let (idx, flip, height, bias) = match f {
                 Frame::Sit => {
-                    paint(p, kind, at, 140., pose);
+                    front(p, kind, at, 140., pose, Some(&mut self.body));
                     return;
                 }
                 Frame::Look(right) => (0, !right, 138., -0.042),
@@ -267,7 +313,7 @@ impl Player {
                 Frame::Trot(right, row) => (4 + row, right, 109., -0.06),
             };
             let tex = &images[idx];
-            let size = tex.size_vec2() * (height / tex.size_vec2().y);
+            let size = tex.texture.size_vec2() * (height / tex.texture.size_vec2().y);
             let origin = at + vec2(0., 65.);
             let left = if flip { 0.5 - bias } else { 0.5 + bias };
             let bounds = Rect::from_min_size(origin - vec2(size.x * left, size.y), size);
@@ -280,7 +326,14 @@ impl Player {
             } else {
                 0.
             };
-            Rotation { origin, angle }.quad(p, tex, bounds, uv, WHITE);
+            quad(
+                p,
+                tex,
+                bounds,
+                uv,
+                Rotation { origin, angle },
+                Some(&mut self.body),
+            );
         };
         // Wake with one sleepy blink before looking up. A file delivery can
         // interrupt this at once, without finishing a queued animation.

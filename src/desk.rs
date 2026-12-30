@@ -57,6 +57,8 @@ pub(super) struct Desk {
     tug: tug::Tug,
     paper: Vec<card::Paper>,
     player: pet::Player,
+    toolbar: companion::Toolbar,
+    pet_press: Option<(Pos2, PointerButton)>,
     hit: HitTest,
     separate: bool,
     pet_window: Option<desktop::Companion>,
@@ -233,6 +235,8 @@ impl Desk {
             self.tug = tug::Tug::default();
             self.paper.clear();
             self.player = pet::Player::default();
+            self.toolbar = companion::Toolbar::default();
+            self.pet_press = None;
             self.grab = None;
             self.aim = false;
             self.destination = None;
@@ -438,7 +442,7 @@ impl App {
         let lift = -fold * 265. * scale;
         let line = self.desk.line.rect(w).translate(vec2(0., lift));
         let desk = &mut self.desk;
-        let pet = desk.visits.hit(desk.life.center(pet_pos));
+
         let available = !desk.editing
             && !desk.picker
             && !desk.folded
@@ -453,7 +457,8 @@ impl App {
         }
         desk.tug
             .input(ui, line, &mut desk.line, available, 145., |pt| {
-                pet.contains(pt) || desk.paper.iter().any(|face| face.covers(pt))
+                (!desk.separate && (desk.player.body.contains(pt) || desk.toolbar.contains(pt)))
+                    || desk.paper.iter().any(|face| face.covers(pt))
             });
         desk.paper.clear();
         if available && !desk.separate && !desk.tug.held() {
@@ -463,11 +468,8 @@ impl App {
         if fold < 1. {
             let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
             let over_pet = !self.desk.separate
-                && pointer.is_some_and(|pt| {
-                    self.desk.visits.hit(pet_pos).contains(pt)
-                        || (!self.desk.visits.active()
-                            && center(pet_pos.x, pet_pos.y + 91., 190., 40.).contains(pt))
-                });
+                && (self.desk.pet_press.is_some()
+                    || pointer.is_some_and(|pt| self.desk.pet_hit(pt)));
             if self.desk.picker
                 || self.desk.tug.held()
                 || self.desk.folded

@@ -69,6 +69,10 @@ thread_local! {
     static DISPLAY: Option<Display> = Display::connect();
 }
 
+pub(super) fn clips_drawing() -> bool {
+    DISPLAY.with(|d| d.as_ref().is_some_and(|display| !display.composited))
+}
+
 fn window(handle: RawWindowHandle) -> Option<Window> {
     match handle {
         RawWindowHandle::Xlib(h) => Some(h.window as u32),

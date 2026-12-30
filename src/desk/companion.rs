@@ -58,7 +58,7 @@ fn pet_pin(ui: &Ui, r: Rect, pinned: bool) -> bool {
 
 /// A resting animal has a little bed of its own. It never appears during
 /// a rope visit. The transition stops ticking once the pet is asleep.
-fn cushion(p: &Painter, foot: Pos2, kind: u8, t: f32) {
+fn cushion(p: &Painter, foot: Pos2, kind: u8, t: f32, hits: &mut Vec<Rect>) {
     if t <= 0.001 {
         return;
     }
@@ -72,6 +72,13 @@ fn cushion(p: &Painter, foot: Pos2, kind: u8, t: f32) {
     ][kind.min(3) as usize];
     let center = foot + vec2(0., 3. + 3. * (1. - t));
     let width = 75. * (0.86 + 0.14 * t);
+    if desktop::clips_drawing() {
+        for row in -12..15 {
+            let dy = (row as f32 + 0.5).clamp(0., 3.) - (row as f32 + 0.5);
+            let span = width * (1. - (dy / 12.).powi(2)).sqrt();
+            hits.push(rect(center.x - span, center.y + row as f32, 2. * span, 1.));
+        }
+    }
     for (dy, h, c) in [
         (3., 12., rgb(seam)),
         (0., 12., rgb(fabric)),
@@ -94,9 +101,12 @@ fn cushion(p: &Painter, foot: Pos2, kind: u8, t: f32) {
     }
 }
 
-fn spark(p: &Painter, c: Pos2, r: f32, color: Color32) {
+fn spark(p: &Painter, c: Pos2, r: f32, color: Color32, hits: &mut Vec<Rect>) {
     if r < 0.35 {
         return;
+    }
+    if desktop::clips_drawing() {
+        hits.push(Rect::from_center_size(c, Vec2::splat(2. * r)));
     }
     for d in [Vec2::X, Vec2::Y] {
         p.line_segment([c - d * r, c + d * r], Stroke::new(r * 0.42, color));
@@ -122,17 +132,112 @@ fn trajectory(start: Pos2, paws: Pos2, dest: Pos2, age: f32) -> Pos2 {
     pos
 }
 
-pub(super) fn pet_rect(at: Pos2) -> Rect {
-    // The ears reach about 73 points above the centre. The space above
-    // them belongs to the desktop unless a response is actually visible.
-    Rect::from_center_size(at - vec2(0., 4.), vec2(158., 150.))
+fn rounded_contains(r: Rect, radius: f32, p: Pos2) -> bool {
+    p.distance_sq(r.shrink(radius).clamp(p)) <= radius * radius
 }
 
-fn body_hit(at: Pos2, quiet: bool) -> Rect {
-    if quiet {
-        Rect::from_center_size(at, vec2(184., 158.))
-    } else {
-        pet_rect(at).expand2(vec2(16., 0.))
+// Do not leave a rectangular hit area in the corners of the glass pills.
+pub(super) fn rounded_hits(hits: &mut Vec<Rect>, r: Rect, radius: f32, density: f32) {
+    let rows = (radius * density).ceil() as i32;
+    let step = radius / rows as f32;
+    if r.height() > 2. * radius {
+        hits.push(r.shrink2(vec2(0., radius)));
+    }
+    for i in 0..rows {
+        let y = i as f32 * step;
+        let dy = radius - y - step / 2.;
+        let inset = radius - (radius * radius - dy * dy).max(0.).sqrt();
+        for top in [r.top() + y, r.bottom() - y - step] {
+            hits.push(rect(r.left() + inset, top, r.width() - 2. * inset, step));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Toolbar {
+    visible: Option<Rect>,
+    leaving: Option<f64>,
+}
+
+impl Toolbar {
+    pub(super) fn contains(&self, p: Pos2) -> bool {
+        self.visible.is_some_and(|r| rounded_contains(r, 20., p))
+    }
+
+    // Let the pointer cross the gap below the paws. The gap itself is
+    // never interactive. Arriving at a hidden strip cannot open it.
+    fn reveal(&mut self, now: f64, over_body: bool, pointer: Option<Pos2>) -> bool {
+        if over_body || pointer.is_some_and(|p| self.contains(p)) {
+            self.leaving = None;
+            true
+        } else if self.visible.is_some() {
+            now < *self.leaving.get_or_insert(now + 0.26)
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(PartialEq, Debug)]
+enum Gesture {
+    Pat,
+    Menu,
+    Carry(Pos2),
+}
+
+impl Desk {
+    pub(super) fn pet_hit(&self, p: Pos2) -> bool {
+        self.player.body.contains(p) || self.toolbar.contains(p)
+    }
+
+    // The last drawn frame is the one that received the press. Remember
+    // ownership even if the next expression moves a paw out of the way.
+    fn gesture(&mut self, input: &InputState) -> Option<Gesture> {
+        for event in &input.events {
+            match *event {
+                Event::WindowFocused(false)
+                | Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } => self.pet_press = None,
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    ..
+                } => {
+                    self.pet_press = self.player.body.contains(pos).then_some((pos, button));
+                }
+                Event::PointerButton {
+                    button,
+                    pressed: false,
+                    ..
+                } => {
+                    if self.pet_press.take().is_some_and(|(_, b)| b == button)
+                        && input.pointer.button_clicked(button)
+                    {
+                        return match button {
+                            PointerButton::Primary => Some(Gesture::Pat),
+                            PointerButton::Secondary => Some(Gesture::Menu),
+                            _ => None,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((press, PointerButton::Primary)) = self.pet_press
+            && input.pointer.primary_down()
+            && input.pointer.is_decidedly_dragging()
+        {
+            self.pet_press = None;
+            return Some(Gesture::Carry(press));
+        }
+        if !input.pointer.any_down() {
+            self.pet_press = None;
+        }
+        None
     }
 }
 
@@ -251,36 +356,51 @@ impl App {
         } else {
             Vec2::ZERO
         };
-        let res = ui
-            .interact(
-                self.desk.visits.hit(visible),
-                ui.id().with("pet"),
-                Sense::click_and_drag(),
-            )
-            .on_hover_cursor(CursorIcon::Grab);
-        if self.desk.grab.is_none()
+        let id = ui.id().with("pet");
+        let local = ctx.input(|i| i.pointer.hover_pos());
+        // AppKit may not send an exit or replay the last motion after the
+        // window switches to click-through. Read the live cursor there.
+        let pointer = if cfg!(target_os = "macos") {
+            desktop::pointer(frame, ctx).or(local)
+        } else {
+            local
+        };
+        let enabled = ui.is_enabled()
             && !self.desk.tug.held()
-            && res.drag_started_by(PointerButton::Primary)
-        {
+            && self.desk.grab.is_none()
+            && !self.desk.aim
+            && !self.outgoing.active();
+        let hovered = enabled && pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
+        if hovered {
+            ctx.set_cursor_icon(CursorIcon::Grab);
+        }
+        let gesture = if enabled {
+            ctx.input(|i| self.desk.gesture(i))
+        } else {
+            self.desk.pet_press = None;
+            None
+        };
+        self.desk.player.body.begin();
+        if let Some(Gesture::Carry(press)) = gesture {
             let (center, angle) = self.desk.visits.center_angle().unwrap_or((visible, 0.));
-            let press = ctx.input(|i| i.pointer.press_origin()).unwrap_or(center);
             self.desk
                 .lift(now, lift::Lift::pick(now, press, center, angle), ctx);
         }
         let mut c = c;
         if self.desk.grab.is_some() {
+            self.desk.toolbar = Toolbar::default();
             let mouse = drag_position(ctx, frame);
             if let Some(placed) = self.hold_pet(p, size, mouse, hits) {
                 c = placed;
             } else {
                 return;
             }
-        } else if res.secondary_clicked() {
+        } else if gesture == Some(Gesture::Menu) {
             self.desk.picker = !self.desk.picker;
             self.desk.play = None;
             self.desk.visits.request = self.desk.visits.active().then_some(perch::Call::Play);
             ctx.request_repaint();
-        } else if res.clicked() {
+        } else if gesture == Some(Gesture::Pat) {
             if self.desk.visits.active() {
                 self.desk.visits.request = Some(perch::Call::Play);
             } else {
@@ -290,7 +410,8 @@ impl App {
             self.desk.picker = false;
             ctx.request_repaint();
         }
-        if self.desk.visits.show(p, &self.desk.player, kind, hits) {
+        if self.desk.visits.show(p, &mut self.desk.player, kind, hits) {
+            self.desk.toolbar = Toolbar::default();
             return;
         }
 
@@ -326,8 +447,6 @@ impl App {
             self.desk.destination,
         );
         let friend = c + fetch.run;
-        // Hidden controls and speech bubbles must let desktop clicks through.
-        hits.push(body_hit(friend, behavior.quiet && !drag));
         if petted || playing {
             if animated {
                 ctx.request_repaint()
@@ -353,15 +472,10 @@ impl App {
             .unwrap_or(f32::INFINITY);
         let pose_time = if animated { age } else { f32::INFINITY };
         let greet = if animated { pulse(entry, 0., 0.6) } else { 0. };
-        let wave = hover(
-            ctx,
-            res.id.with("greet"),
-            res.hovered() || drag || self.desk.picker,
-        );
-        let expect = motion::fade(ctx, res.id.with("expect"), drag, 0.2);
+        let wave = hover(ctx, id.with("greet"), hovered || drag || self.desk.picker);
+        let expect = motion::fade(ctx, id.with("expect"), drag, 0.2);
         let hug = smooth(pose_time / 0.20) * (1. - smooth((pose_time - 0.38) / 0.18));
         let cheer = pulse(pose_time, 0.4, 0.54) + pulse(pose_time, LAND - 0.06, 0.39) * 0.63;
-        let pointer = ctx.input(|i| i.pointer.hover_pos());
         let look = if let Some(ball) = fetch.ball.or(self.desk.destination) {
             ((ball - friend) / 90.).clamp(Vec2::splat(-1.), Vec2::splat(1.))
         } else if (THROW..LAND + 0.2).contains(&pose_time) {
@@ -416,8 +530,16 @@ impl App {
                     0.
                 },
             );
-        let glow = motion::fade(ctx, res.id.with("glow"), drag || age < 0.65, 0.205);
+        let glow = motion::fade(ctx, id.with("glow"), drag || age < 0.65, 0.205);
         if glow > 0. {
+            if desktop::clips_drawing() {
+                rounded_hits(
+                    hits,
+                    Rect::from_center_size(c, Vec2::splat(158.)),
+                    79.,
+                    ctx.pixels_per_point(),
+                );
+            }
             p.circle_filled(c, 79., white((glow * 103.) as u8));
             p.circle_stroke(c, 76., Stroke::new(2_f32, BLUE.gamma_multiply(glow)));
         }
@@ -455,9 +577,10 @@ impl App {
         } else {
             behavior.frame
         };
-        let bed = motion::fade(ctx, res.id.with("bed"), action == pet::Frame::Nap, 0.20);
-        cushion(p, foot.center(), kind, bed);
+        let bed = motion::fade(ctx, id.with("bed"), action == pet::Frame::Nap, 0.20);
+        cushion(p, foot.center(), kind, bed, hits);
         self.desk.player.draw(p, kind, pos, pose, action);
+        hits.extend(self.desk.player.body.regions());
         if behavior.sleep > 0. && action == pet::Frame::Nap {
             let t = behavior.sleep;
             for (i, (x, y, size)) in [(44., -26., 12.), (57., -40., 15.), (71., -56., 19.)]
@@ -466,6 +589,9 @@ impl App {
             {
                 let alpha = smooth(t * 1.7 - i as f32 * 0.35);
                 let pt = pos + vec2(x, y + 9. * (1. - alpha));
+                if desktop::clips_drawing() && alpha > 0.01 {
+                    hits.push(Rect::from_center_size(pt, Vec2::splat(size + 2.)));
+                }
                 let shade = rgb(0x214170).gamma_multiply(0.46 * alpha);
                 p.text(
                     pt + vec2(0., 1.4),
@@ -484,10 +610,17 @@ impl App {
             }
         }
         if animated && petted {
-            play::hearts(p, c, pat);
+            play::hearts(p, c, pat, hits);
         }
         if let Some(ball) = fetch.ball {
-            hits.push(Rect::from_center_size(ball, Vec2::splat(38.)));
+            if desktop::clips_drawing() && fetch.size >= 0.5 {
+                rounded_hits(
+                    hits,
+                    Rect::from_center_size(ball, Vec2::splat(fetch.size * 2.)),
+                    fetch.size,
+                    ctx.pixels_per_point(),
+                );
+            }
             play::toy(p, ball, fetch.size, game * 8.);
         } else if playing && !animated {
             play::toy(p, c + vec2(0., 34.), 15., 0.54);
@@ -499,54 +632,78 @@ impl App {
                 (60., -26., 5.),
                 (58., -53., 3.5),
             ] {
-                spark(p, c + vec2(x, y - greet * 4.), r * energy, rgb(0xffc02f));
+                spark(
+                    p,
+                    c + vec2(x, y - greet * 4.),
+                    r * energy,
+                    rgb(0xffc02f),
+                    hits,
+                );
             }
         }
-        let hide = behavior.quiet && !drag && !happy && !petted && !playing && !self.desk.picker;
-        let opacity = 1. - motion::fade(ctx, Id::new("quiet-pet"), hide, 0.22);
+        if let Some((text, alpha)) = self
+            .desk
+            .speech(over_target, &self.store.data, now, animated)
+            && alpha > 0.001
+        {
+            let mut p = p.clone();
+            p.multiply_opacity(alpha);
+            let bubble = center(
+                friend.x,
+                (friend.y - 93. - joy * 7.).max(24.),
+                (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
+                32.,
+            );
+            if desktop::clips_drawing() {
+                rounded_hits(hits, bubble, 16., ctx.pixels_per_point());
+                hits.push(center(bubble.center().x, bubble.bottom() + 3., 12., 6.));
+            }
+            let accent = drag || happy;
+            let color = if accent { BLUE } else { WHITE };
+            shadow(&p, bubble, 16);
+            p.rect_filled(bubble, 16, color);
+            let tip = bubble.center_bottom();
+            p.add(Shape::convex_polygon(
+                vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
+                color,
+                Stroke::NONE,
+            ));
+            centered(
+                &p,
+                bubble.center(),
+                &text,
+                13.,
+                if accent { WHITE } else { INK },
+            );
+        }
+        let over_body = pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
+        let menu = &mut self.desk.toolbar;
+        let show =
+            enabled && !drag && !self.desk.visits.active() && menu.reveal(now, over_body, pointer);
+        if show && let Some(deadline) = menu.leaving {
+            ctx.request_repaint_after(Duration::from_secs_f64((deadline - now).max(0.001)));
+        }
+        let opacity = motion::fade(ctx, Id::new("pet-tools"), show, 0.15);
+        menu.visible = None;
         if opacity > 0.001 {
             let mut overlay = ui.new_child(
                 UiBuilder::new()
                     .id_salt("companion-tools")
                     .max_rect(ui.max_rect()),
             );
+            if !show {
+                overlay.disable();
+            }
             overlay.set_opacity(opacity);
             let ui = &overlay;
             let p = ui.painter();
-            if let Some((text, alpha)) =
-                self.desk
-                    .speech(over_target, &self.store.data, now, animated)
-                && alpha > 0.001
-            {
-                let mut p = p.clone();
-                p.multiply_opacity(alpha);
-                let bubble = center(
-                    friend.x,
-                    (friend.y - 93. - joy * 7.).max(24.),
-                    (text.chars().count() as f32 * 13. + 27.).clamp(119., 182.),
-                    32.,
-                );
-                hits.push(bubble.expand(10.));
-                let accent = drag || happy;
-                let color = if accent { BLUE } else { WHITE };
-                shadow(&p, bubble, 16);
-                p.rect_filled(bubble, 16, color);
-                let tip = bubble.center_bottom();
-                p.add(Shape::convex_polygon(
-                    vec![tip - vec2(6., 1.), tip + vec2(0., 6.), tip + vec2(6., -1.)],
-                    color,
-                    Stroke::NONE,
-                ));
-                centered(
-                    &p,
-                    bubble.center(),
-                    &text,
-                    13.,
-                    if accent { WHITE } else { INK },
-                );
-            }
             let controls = center(c.x, c.y + 91. + (1. - opacity) * 6., 190., 40.);
-            hits.push(controls.expand(13.));
+            if show {
+                menu.visible = Some(controls);
+            }
+            if show || desktop::clips_drawing() {
+                rounded_hits(hits, controls, 20., ctx.pixels_per_point());
+            }
             glass(p, controls, 20);
             for (i, (name, tip)) in [
                 ("panels-top-left", "打开主窗口"),
@@ -641,7 +798,14 @@ impl App {
         if self.desk.aim
             && let Some(at) = self.desk.destination
         {
-            hits.push(Rect::from_center_size(at, Vec2::splat(50.)));
+            if desktop::clips_drawing() {
+                rounded_hits(
+                    hits,
+                    Rect::from_center_size(at, Vec2::splat(42.)),
+                    21.,
+                    ctx.pixels_per_point(),
+                );
+            }
             p.circle_filled(at, 21., white(86));
             play::toy(p, at, 15., at.x * 0.027);
         }
@@ -660,21 +824,29 @@ impl App {
                     if (THROW..LAND).contains(&trace) {
                         let v = trajectory(parcel.origin, paws, end, trace);
                         p.circle_filled(v, (7 - i) as f32 * 0.85, white((alpha * 173.) as u8));
-                        hits.push(Rect::from_center_size(v, Vec2::splat(13.)));
+                        if desktop::clips_drawing() && alpha > 0.01 {
+                            hits.push(Rect::from_center_size(v, Vec2::splat((7 - i) as f32 * 1.7)));
+                        }
                     }
                 }
                 let mut flying = p.clone();
                 flying.set_opacity(alpha);
                 let size = 36. + 24. * smooth((flight - 0.43) / 0.27);
-                hits.push(Rect::from_center_size(point, Vec2::splat(size + 15.)));
+
                 let bound = Rect::from_center_size(point, vec2(0.81 * size, size));
                 if let Some(photo) = self.thumbs.get(&file.id) {
                     let pic = contain(photo, Rect::from_center_size(point, Vec2::splat(size)));
                     let paper = pic.expand(3.);
+                    if desktop::clips_drawing() && alpha > 0.01 {
+                        rounded_hits(hits, paper, 5., ctx.pixels_per_point());
+                    }
                     shadow(&flying, paper, 5);
                     flying.rect_filled(paper, 5, WHITE);
                     image(&flying, photo, pic);
                 } else {
+                    if desktop::clips_drawing() && alpha > 0.01 {
+                        hits.push(bound);
+                    }
                     shadow(&flying, bound, 9);
                     card::file_icon(&flying, point, size, &file.name);
                 }
@@ -682,14 +854,10 @@ impl App {
                 for i in 0..8 {
                     let dir = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.);
                     let star = end + dir * (35. + (flight - LAND) * 80.);
-                    if burst > 0. {
-                        hits.push(Rect::from_center_size(star, Vec2::splat(14.)));
-                    }
-                    spark(p, star, burst * 5.5, rgb(0xffb324));
+                    spark(p, star, burst * 5.5, rgb(0xffb324), hits);
                 }
             }
         }
-        let controls = center(c.x, c.y + 91., 190., 40.);
         let reveal = motion::fade(ctx, Id::new("pet-picker"), self.desk.picker, 0.19);
         if reveal > 0. {
             let sign = if c.x > size.x * 0.5 { -1. } else { 1. };
@@ -699,14 +867,10 @@ impl App {
                 414.,
                 206.,
             );
-            hits.push(panel.expand(20.));
+            rounded_hits(hits, panel, 20., ctx.pixels_per_point());
             if self.desk.picker
                 && ctx.input(|i| i.pointer.any_pressed())
-                && pointer.is_some_and(|pos| {
-                    !panel.contains(pos)
-                        && !pet_rect(friend).contains(pos)
-                        && !controls.contains(pos)
-                })
+                && pointer.is_some_and(|pos| !panel.contains(pos) && !self.desk.pet_hit(pos))
             {
                 self.desk.picker = false;
             }
@@ -846,11 +1010,12 @@ mod tests {
         let data = Library::default();
         let pos = pos2(1332., 122.);
         let old_message = pos - vec2(0., 93.);
-        assert!(!pet_rect(pos).contains(old_message));
-        for quiet in [true, false] {
-            assert!(!body_hit(pos, quiet).contains(old_message));
-            assert!(body_hit(pos, quiet).contains(pos));
-        }
+        let ctx = Context::default();
+        pet::load_atlas(&ctx);
+        desk.player
+            .still(&ctx.debug_painter(), 0, pos, 140., pet::Pose::default());
+        assert!(!desk.pet_hit(old_message));
+        assert!(desk.pet_hit(pos));
         for frame in [
             pet::Frame::Sit,
             pet::Frame::Look(true),
@@ -862,6 +1027,62 @@ mod tests {
                 assert_eq!(desk.speech(false, &data, 100., animated), None);
             }
         }
+    }
+
+    #[test]
+    fn toolbar_only_opens_from_the_pet_and_waits_for_a_crossing_without_capturing_it() {
+        let mut bar = Toolbar::default();
+        let strip = center(300., 400., 190., 40.);
+        let button = tool_rect(strip, 6).center();
+        let paw = strip.center_top() - vec2(0., 15.);
+        assert!(!bar.reveal(0., false, None));
+        assert!(!bar.reveal(1., false, Some(button)));
+        assert!(bar.reveal(2., true, Some(paw)));
+        bar.visible = Some(strip);
+        assert!(!bar.contains(paw));
+        assert!(!bar.contains(strip.left_top() + vec2(3., 3.)));
+        assert!(bar.reveal(2.4, false, None));
+        assert!(bar.reveal(2.6, false, Some(button)));
+        assert!(bar.reveal(6., false, Some(button)));
+        assert!(bar.reveal(7., false, None));
+        assert!(!bar.reveal(7.3, false, None));
+        bar.visible = None;
+        assert!(!bar.reveal(9., false, Some(button)));
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_start_a_drag_when_another_widget_is_underneath() {
+        let ctx = Context::default();
+        pet::load_atlas(&ctx);
+        let mut desk = Desk::default();
+        let at = pos2(400., 220.);
+        let empty = at - vec2(70., 64.);
+        desk.player
+            .still(&ctx.debug_painter(), 0, at, 140., pet::Pose::default());
+        let event = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut step = |event| {
+            let mut gesture = None;
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    gesture = ctx.input(|i| desk.gesture(i));
+                },
+            );
+            gesture
+        };
+        assert_eq!(step(event(empty, true)), None);
+        assert_eq!(step(Event::PointerMoved(at)), None);
+        assert_eq!(step(event(at, false)), None);
+        assert_eq!(step(event(at, true)), None);
+        assert_eq!(step(Event::PointerMoved(empty)), Some(Gesture::Carry(at)));
     }
 
     #[test]

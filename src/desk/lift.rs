@@ -27,6 +27,7 @@ impl Desk {
             self.visits.interrupt(now);
         }
         self.grab = Some(hand);
+        self.pet_press = None;
         self.picker = false;
         self.pat = None;
         self.greeting = None;
@@ -53,7 +54,9 @@ impl Desk {
         }) else {
             return;
         };
-        if let Some((at, angle, velocity, mirror)) = self.visits.catching(press, now) {
+        if self.player.body.contains(press)
+            && let Some((at, angle, velocity, mirror)) = self.visits.catching(press, now)
+        {
             self.lift(
                 now,
                 Lift {
@@ -84,8 +87,9 @@ fn guide(p: &Painter, line: &Line, width: f32, x: f32, hits: &mut Vec<Rect>) {
         let t = x + 11. * n as f32;
         points.push(line.point(width, t));
     }
-    let r = Rect::from_points(&points).expand(10.);
-    hits.push(r);
+    if desktop::clips_drawing() {
+        hits.push(Rect::from_points(&points).expand(6.));
+    }
     p.add(Shape::line(
         points.clone(),
         Stroke::new(11_f32, BLUE.gamma_multiply(0.17)),
@@ -113,7 +117,9 @@ fn hint(p: &Painter, hits: &mut Vec<Rect>, at: Pos2, size: Vec2, over: bool, cau
     let x = at.x + 124. * side * side_shift;
     let y = (at.y - 91.).max(23.);
     let r = center(x, y, if over { 116. } else { 116. - 20. * pop }, 32.);
-    hits.push(r.expand(11.));
+    if desktop::clips_drawing() {
+        companion::rounded_hits(hits, r, 16., p.ctx().pixels_per_point());
+    }
     shadow(p, r, 16);
     p.rect_filled(r, 16, BLUE);
     play::paw(p, r.left_center() + vec2(18., 0.), 0.74, WHITE);
@@ -184,7 +190,7 @@ impl App {
         if let Some(x) = spot {
             guide(p, &self.desk.line, width, x, hits);
         }
-        hits.push(Rect::from_center_size(pose.at, vec2(174., 174.)));
+
         if animate {
             self.desk.player.prepare(ctx, kind);
             if let Some(start) = hand.caught {
@@ -192,6 +198,14 @@ impl App {
                 if (0.0..1.).contains(&age) {
                     let radius = 46. + 31. * motion::ease_out(age);
                     let glow = 1. - smooth(age);
+                    if desktop::clips_drawing() {
+                        companion::rounded_hits(
+                            hits,
+                            Rect::from_center_size(pose.at, Vec2::splat(2. * radius)),
+                            radius,
+                            ctx.pixels_per_point(),
+                        );
+                    }
                     p.circle_filled(pose.at, radius, WHITE.gamma_multiply(0.28 * glow));
                     p.circle_stroke(
                         pose.at,
@@ -205,7 +219,7 @@ impl App {
                 .carried(p, kind, pose.at, pose.angle, hand.mirror, pose.paws);
             ctx.request_repaint_after(Duration::from_secs_f32(1. / 60.));
         } else {
-            pet::paint(
+            self.desk.player.still(
                 p,
                 kind,
                 home,
@@ -216,6 +230,7 @@ impl App {
                 },
             );
         }
+        hits.extend(self.desk.player.body.regions());
         hint(
             p,
             hits,

@@ -135,12 +135,7 @@ pub struct Art {
 }
 impl Art {
     pub fn new(ctx: &Context) -> Self {
-        let pets = embedded(
-            ctx,
-            "companions",
-            include_bytes!("../assets/companions.png"),
-        );
-        ctx.data_mut(|d| d.insert_temp(Id::new("companion-atlas"), pets));
+        crate::pet::load_atlas(ctx);
         let icons = embedded(ctx, "icons", include_bytes!("../assets/icons.png"));
         ctx.data_mut(|d| d.insert_temp(Id::new("icon-atlas"), icons));
         Self {

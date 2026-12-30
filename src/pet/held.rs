@@ -123,8 +123,8 @@ fn layers(kind: usize, cel: &ColorImage) -> ColorImage {
     out
 }
 
-pub(super) fn load(ctx: &Context, kind: usize, cel: &ColorImage) -> TextureHandle {
-    ctx.load_texture("pet-limbs", layers(kind, cel), TextureOptions::LINEAR)
+pub(super) fn load(ctx: &Context, kind: usize, cel: &ColorImage) -> Sprite {
+    Sprite::new(ctx, "pet-limbs", layers(kind, cel))
 }
 
 fn geometry(
@@ -182,7 +182,7 @@ fn geometry(
 
 impl Player {
     pub fn carried(
-        &self,
+        &mut self,
         p: &Painter,
         kind: u8,
         at: Pos2,
@@ -191,7 +191,7 @@ impl Player {
         paws: [f32; 4],
     ) {
         let Some(images) = self.loaded.get() else {
-            paint(
+            self.still(
                 p,
                 kind,
                 at,
@@ -203,14 +203,16 @@ impl Player {
             );
             return;
         };
-        p.add(geometry(
+        let mesh = geometry(
             kind.min(3) as usize,
-            images[16].id(),
+            images[16].texture.id(),
             at,
             angle,
             mirror,
             paws,
-        ));
+        );
+        self.body.record(p, &images[16], &mesh);
+        p.add(mesh);
     }
 }
 

@@ -3,6 +3,7 @@ use block2::RcBlock;
 use egui::{pos2, vec2};
 use objc2::{MainThreadMarker, Message, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSScreen, NSView, NSWindow};
+use objc2_foundation::NSTimer;
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
@@ -62,12 +63,13 @@ pub fn pointer(handle: RawWindowHandle) -> Option<Pos2> {
 }
 
 struct Tracking {
+    ctx: Context,
+    id: egui::ViewportId,
     view: Retained<NSView>,
     window: Retained<NSWindow>,
     areas: RefCell<Vec<Rect>>,
     local_grab: Cell<bool>,
     outgoing: Cell<bool>,
-    monitored: Cell<bool>,
     drops: drops::Target,
 }
 
@@ -88,6 +90,14 @@ impl HitTest {
     }
 }
 
+// Each opaque scanline owns its left and top edges. Rect::contains includes
+// both far edges too, which steals the next transparent pixel on integer input.
+fn hit(areas: &[Rect], p: Pos2) -> bool {
+    areas
+        .iter()
+        .any(|r| p.y >= r.min.y && p.y < r.max.y && p.x >= r.min.x && p.x < r.max.x)
+}
+
 impl Tracking {
     fn sync(&self) {
         // Only a press that began here (e.g. repositioning the pet) owns
@@ -97,7 +107,7 @@ impl Tracking {
         }
         let ignore = if self.outgoing.get() {
             true
-        } else if self.local_grab.get() || !self.monitored.get() {
+        } else if self.local_grab.get() {
             false
         } else {
             let p = mouse(&self.view, &self.window);
@@ -106,19 +116,23 @@ impl Tracking {
                 && p.y >= 0.
                 && p.x < bounds.size.width as f32
                 && p.y < bounds.size.height as f32;
-            inside && !self.areas.borrow().iter().any(|area| area.contains(p))
+            !inside || !hit(&self.areas.borrow(), p)
         };
         if self.window.ignoresMouseEvents() != ignore {
             self.window.setIgnoresMouseEvents(ignore);
+            // AppKit need not send mouseExited or replay the last global move
+            // after switching dispatch. Let even a motionless pet update once.
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 }
 
-// Both monitors run on the main thread. Neither schedules a GUI repaint.
+// Both monitors run on the main thread. Only crossing the mask wakes egui.
 // The global monitor re-enables event dispatch on crossing into a card.
 struct Monitors {
     tracking: Rc<Tracking>,
     tokens: Vec<Retained<AnyObject>>,
+    fallback: Option<Retained<NSTimer>>,
     shadow: bool,
 }
 
@@ -129,21 +143,32 @@ impl Monitors {
         let shadow = window.hasShadow();
         window.setHasShadow(false);
         let tracking = Rc::new(Tracking {
+            ctx: ctx.clone(),
+            id: ctx.viewport_id(),
             view,
             window,
             areas: RefCell::default(),
             local_grab: Cell::new(false),
             outgoing: Cell::new(false),
-            monitored: Cell::new(false),
             drops: drops::Target::new(ctx),
         });
         let mask = NSEventMask::MouseMoved
             | NSEventMask::LeftMouseDown
             | NSEventMask::LeftMouseDragged
+            | NSEventMask::RightMouseDragged
+            | NSEventMask::OtherMouseDragged
             | NSEventMask::LeftMouseUp;
         let state = tracking.clone();
-        let outside = RcBlock::new(move |_: NonNull<NSEvent>| {
-            state.local_grab.set(false);
+        let outside = RcBlock::new(move |event: NonNull<NSEvent>| {
+            // An unrelated movement need not end a local grab. A new press
+            // in another app does, even if its preceding release was missed.
+            // SAFETY: AppKit keeps the event alive throughout this callback.
+            if matches!(
+                unsafe { event.as_ref() }.r#type(),
+                NSEventType::LeftMouseDown | NSEventType::LeftMouseUp
+            ) {
+                state.local_grab.set(false);
+            }
             state.sync();
         });
         let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &outside);
@@ -163,27 +188,30 @@ impl Monitors {
         });
         // SAFETY: the local handler returns its argument unchanged.
         let local = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &inside) };
-        // If either monitor was unavailable, do not leave the window in a
-        // state where it can ignore events but never receive re-entry.
-        let tokens = match (global, local) {
-            (Some(global), Some(local)) => {
-                tracking.monitored.set(true);
-                vec![global, local]
-            }
-            (global, local) => {
-                for token in global.into_iter().chain(local) {
-                    // SAFETY: the sole token came from NSEvent above.
-                    unsafe { NSEvent::removeMonitor(&token) };
+        let tokens: Vec<_> = global.into_iter().chain(local).collect();
+        // Keep any available monitor. If either failed, check for re-entry
+        // on the main run loop without repainting a desktop-sized framebuffer
+        // on every tick or turning the whole transparent window interactive.
+        let fallback = (tokens.len() != 2).then(|| {
+            let id = tracking.id;
+            let tick = RcBlock::new(move |_: NonNull<NSTimer>| {
+                let target = OVERLAYS
+                    .with_borrow(|all| all.iter().filter_map(Weak::upgrade).find(|t| t.id == id));
+                if let Some(target) = target {
+                    target.sync();
                 }
-                Vec::new()
-            }
-        };
+            });
+            // SAFETY: the block captures only a Send viewport ID. Scheduling
+            // and invalidating occur on AppKit's main thread.
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1. / 30., true, &tick) }
+        });
         // Receiving a drop does not require global mouse monitoring.
         tracking.drops.attach(&tracking.view);
         OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
         Some(Self {
             tracking,
             tokens,
+            fallback,
             shadow,
         })
     }
@@ -191,6 +219,9 @@ impl Monitors {
 
 impl Drop for Monitors {
     fn drop(&mut self) {
+        if let Some(timer) = &self.fallback {
+            timer.invalidate();
+        }
         OVERLAYS.with_borrow_mut(|all| {
             all.retain(|v| !std::ptr::eq(v.as_ptr(), Rc::as_ptr(&self.tracking)))
         });
@@ -200,7 +231,11 @@ impl Drop for Monitors {
             unsafe { NSEvent::removeMonitor(&token) };
         }
         self.tracking.drops.detach(&self.tracking.view);
-        self.tracking.window.setIgnoresMouseEvents(false);
+        // Only the root becomes an ordinary application window. The detached
+        // pet viewport can still be on screen until winit processes its close.
+        self.tracking
+            .window
+            .setIgnoresMouseEvents(self.tracking.id != egui::ViewportId::ROOT);
         self.tracking.window.setHasShadow(self.shadow);
     }
 }
@@ -214,11 +249,14 @@ impl Region {
             self.0 = Monitors::new(handle, ctx);
         }
         let Some(state) = &self.0 else { return };
-        // Never disable all mouse events without a working re-entry monitor.
-        if state.tokens.len() != 2 {
-            return;
-        }
         let model = &state.tracking;
+        if state.fallback.is_some() {
+            // The local monitor may be unavailable. Input in this viewport
+            // still tells us whether the drag started here or in Finder.
+            model
+                .local_grab
+                .set(ctx.input(|i| i.pointer.primary_down()));
+        }
         {
             let mut areas = model.areas.borrow_mut();
             areas.clear();
@@ -247,4 +285,25 @@ pub(super) fn companion() -> Option<RawWindowHandle> {
     // view and window for the monitors, both released on unmount.
     let ptr = NonNull::from(&*content).cast();
     Some(raw_window_handle::AppKitWindowHandle::new(ptr).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_hit_keeps_transparent_gaps_and_far_edges_click_through() {
+        let areas = [
+            Rect::from_min_max(pos2(6., 9.), pos2(17., 9.5)),
+            Rect::from_min_max(pos2(18., 9.), pos2(21., 9.5)),
+            Rect::from_min_max(pos2(7., 9.5), pos2(14., 10.)),
+        ];
+        assert!(hit(&areas, pos2(6., 9.)));
+        assert!(hit(&areas, pos2(18., 9.)));
+        assert!(!hit(&areas, pos2(17., 9.)));
+        assert!(!hit(&areas, pos2(17.5, 9.)));
+        assert!(!hit(&areas, pos2(16., 9.5)));
+        assert!(!hit(&areas, pos2(8., 10.)));
+        assert!(!hit(&[], pos2(8., 9.)));
+    }
 }

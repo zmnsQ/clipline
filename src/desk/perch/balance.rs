@@ -118,7 +118,11 @@ impl Visits {
     ) -> Option<(Pos2, f32, Vec2, bool)> {
         let picture = self.picture?;
         if !matches!(picture.a, Action::Fall | Action::Hang)
-            || !self.hit(picture.at).expand(8.).contains(press)
+            || !picture
+                .bounds(picture.a)
+                .union(picture.bounds(picture.b))
+                .expand(11.)
+                .contains(press)
         {
             return None;
         }
@@ -291,6 +295,8 @@ mod tests {
         let (_, _, speed, _) = desk.visits.catching(press, 1.39).unwrap();
         assert!((speed.y - 120. - GRAVITY * 0.39).abs() < 0.1);
         let ctx = Context::default();
+        pet::load_atlas(&ctx);
+        airborne.paint(&ctx.debug_painter(), &mut desk.player, 0, &mut Vec::new());
         let button = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,

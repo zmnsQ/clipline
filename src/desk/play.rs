@@ -94,7 +94,7 @@ pub fn toy(p: &Painter, at: Pos2, r: f32, angle: f32) {
     p.circle_filled(at - vec2(0.38, 0.49) * r, r * 0.11, white(190));
 }
 
-pub fn hearts(p: &Painter, at: Pos2, t: f32) {
+pub fn hearts(p: &Painter, at: Pos2, t: f32, hits: &mut Vec<Rect>) {
     for (i, (x, y)) in [(-49., -40.), (49., -37.), (-24., -50.), (24., -50.)]
         .into_iter()
         .enumerate()
@@ -105,6 +105,9 @@ pub fn hearts(p: &Painter, at: Pos2, t: f32) {
             continue;
         }
         let c = at + vec2(x * (0.96 + u * 0.6), y - 55. * u);
+        if desktop::clips_drawing() {
+            hits.push(Rect::from_center_size(c, Vec2::splat(2. * r)));
+        }
         let color = mix(rgb(0xff5079), rgb(0xff91ac), u);
         for sign in [-1., 1.] {
             p.circle_filled(c + vec2(sign * 0.42, -0.2) * r, r * 0.56, color);

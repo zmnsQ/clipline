@@ -61,6 +61,15 @@ pub fn incoming(ctx: &Context) -> (bool, Vec<egui::DroppedFile>) {
     ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()))
 }
 
+/// SetWindowRgn and uncomposited X11 also crop the visible framebuffer.
+/// Only those backends need the painted extent of transient effects.
+pub fn clips_drawing() -> bool {
+    #[cfg(target_os = "linux")]
+    return native::clips_drawing();
+    #[cfg(not(target_os = "linux"))]
+    cfg!(windows)
+}
+
 fn update_region(
     region: &mut native::Region,
     handle: RawWindowHandle,
@@ -94,15 +103,25 @@ impl HitTest {
 
 #[cfg(not(target_os = "macos"))]
 fn pixels(rects: &[Rect], factor: f32) -> impl Iterator<Item = [i32; 4]> + '_ {
+    // A scanline starts and ends on physical pixel boundaries. Undo only
+    // float roundoff from dividing by a fractional desktop scale.
+    let pixel = move |v: f32| {
+        let x = v * factor;
+        if (x - x.round()).abs() < 0.001 {
+            x.round()
+        } else {
+            x
+        }
+    };
     rects
         .iter()
         .filter(|r| r.is_positive() && r.is_finite())
         .map(move |r| {
             [
-                (r.min.x * factor).floor() as i32,
-                (r.min.y * factor).floor() as i32,
-                (r.max.x * factor).ceil() as i32,
-                (r.max.y * factor).ceil() as i32,
+                pixel(r.min.x).floor() as i32,
+                pixel(r.min.y).floor() as i32,
+                pixel(r.max.x).ceil() as i32,
+                pixel(r.max.y).ceil() as i32,
             ]
         })
 }

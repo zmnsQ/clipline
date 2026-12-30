@@ -159,7 +159,7 @@ impl Picture {
         Rect::from_center_size(self.at + shift, vec2(self.width, self.width * aspect))
     }
 
-    fn paint(self, p: &Painter, player: &pet::Player, kind: u8) {
+    fn paint(self, p: &Painter, player: &mut pet::Player, kind: u8, hits: &mut Vec<Rect>) {
         // During the fast flick the foreleg exchanges on contact, without
         // superimposing two paws. The torso continues to lean and recover.
         let blend = if matches!(self.b, Action::Bat) {
@@ -187,7 +187,11 @@ impl Picture {
                 let n = i as f32;
                 let alpha = smooth(self.sleep * 1.7 - n * 0.35);
                 let pt = self.at + vec2(side * (47. + 12. * n), -17. - 13. * n + 7. * (1. - alpha));
-                let font = bold(12. + n * 2.5);
+                let size = 12. + n * 2.5;
+                if desktop::clips_drawing() && alpha > 0.01 {
+                    hits.push(Rect::from_center_size(pt, Vec2::splat(size + 2.)));
+                }
+                let font = bold(size);
                 for (dy, color) in [(1.4, rgb(0x344f74)), (0., WHITE)] {
                     p.text(
                         pt + vec2(0., dy),
@@ -230,28 +234,18 @@ impl Visits {
             .as_ref()
             .is_some_and(|v| v.balance.fall.is_some())
     }
-    pub(super) fn hit(&self, at: Pos2) -> Rect {
-        self.picture.map_or_else(
-            || companion::pet_rect(at),
-            |pose| pose.bounds(pose.a).union(pose.bounds(pose.b)).expand(3.),
-        )
-    }
     pub(super) fn show(
         &self,
         p: &Painter,
-        player: &pet::Player,
+        player: &mut pet::Player,
         kind: u8,
         hits: &mut Vec<Rect>,
     ) -> bool {
         let Some(pose) = self.picture else {
             return false;
         };
-        let mut region = self.hit(pose.at).expand(12.);
-        if pose.sleep > 0. {
-            region = region.union(Rect::from_center_size(pose.at, vec2(166., 119.)))
-        }
-        hits.push(region);
-        pose.paint(p, player, kind);
+        pose.paint(p, player, kind, hits);
+        hits.extend(player.body.regions());
         true
     }
 
@@ -820,7 +814,6 @@ impl App {
                     }
                     self.desk.life.pose = life::Acting {
                         frame: pet::Frame::Drowsy,
-                        quiet: true,
                         ..Default::default()
                     };
                     ctx.request_repaint_after(Duration::from_secs_f32(delay.max(1. / 45.)));

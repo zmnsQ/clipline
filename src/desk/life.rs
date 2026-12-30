@@ -25,7 +25,6 @@ pub(super) struct Acting {
     pub raised: f32,
     pub sleep: f32,
     pub look: Vec2,
-    pub quiet: bool,
     pub expecting: bool,
     pub moving: bool,
 }
@@ -394,7 +393,6 @@ impl Routine {
                 let t = (now - start) as f32 / (from.distance(home) / 185.).clamp(0.55, 2.25);
                 out.at = from.lerp(home, smooth(t));
                 out.pose.moving = t < 0.98;
-                out.pose.quiet = true;
                 if t >= 1. {
                     self.phase = Phase::Wait(now + 6. + 8. * self.rng.f64());
                     out.at = home;
@@ -402,9 +400,7 @@ impl Routine {
                 out.animate();
             }
             Phase::Outing(start, action) => {
-                if action.play((now - start) as f32, home, size, self.right, &mut out) {
-                    out.pose.quiet = true;
-                } else {
+                if !action.play((now - start) as f32, home, size, self.right, &mut out) {
                     out.at = home;
                     // Occasionally follow up soon, but usually leave the UI
                     // asleep for a longer interval before choosing anew.
@@ -497,10 +493,6 @@ impl App {
 }
 
 impl Life {
-    pub(super) fn center(&self, home: Pos2) -> Pos2 {
-        self.routine.at.unwrap_or(home)
-    }
-
     pub(super) fn land(&mut self, home: Pos2, at: Pos2, now: f64) {
         self.resume(home, at, now);
         self.routine.phase = Phase::Wait(now + 0.65);
