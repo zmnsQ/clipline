@@ -546,6 +546,27 @@ impl Visit {
     }
 }
 
+pub(super) fn shortcut(ctx: &Context) -> Option<Call> {
+    ctx.input(|i| {
+        i.events.iter().find_map(|ev| match ev {
+            Event::Key {
+                key: Key::J,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if !modifiers.alt && !modifiers.command && !modifiers.ctrl => {
+                Some(if modifiers.shift {
+                    Call::Sleep
+                } else {
+                    Call::Play
+                })
+            }
+            _ => None,
+        })
+    })
+}
+
 impl App {
     pub(super) fn rope_pet(
         &mut self,
@@ -571,24 +592,7 @@ impl App {
             if self.desk.editing {
                 return None;
             }
-            ctx.input(|i| {
-                i.events.iter().find_map(|ev| match ev {
-                    Event::Key {
-                        key: Key::J,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if !modifiers.alt && !modifiers.command && !modifiers.ctrl => {
-                        Some(if modifiers.shift {
-                            Call::Sleep
-                        } else {
-                            Call::Play
-                        })
-                    }
-                    _ => None,
-                })
-            })
+            shortcut(ctx)
         });
         let locked = self.desk.grab.is_some()
             || self.desk.aim

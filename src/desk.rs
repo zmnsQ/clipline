@@ -10,6 +10,7 @@ use egui::*;
 use std::path::PathBuf;
 mod carry;
 mod companion;
+mod layers;
 mod life;
 mod lift;
 mod perch;
@@ -45,6 +46,8 @@ impl Parcel {
 pub(super) struct Desk {
     saved: Option<Window>,
     level: Option<WindowLevel>,
+    refresh_level: bool,
+    realign_at: Option<f64>,
     pub(super) editing: bool,
     layout_until: f64,
     life: life::Life,
@@ -54,6 +57,10 @@ pub(super) struct Desk {
     paper: Vec<card::Paper>,
     player: pet::Player,
     hit: HitTest,
+    separate: bool,
+    pet_window: Option<desktop::Companion>,
+    pet_hover: bool,
+    pet_height: f32,
     stage: motion::Stage,
     page: usize,
     folded: bool,
@@ -81,6 +88,16 @@ fn set_level(ctx: &Context, level: WindowLevel) {
 }
 
 impl Desk {
+    pub(super) fn after_capture(&mut self) {
+        // Native capture may unmap and remap the root. Window managers can
+        // discard both its z-order and its geometry when it returns.
+        if self.saved.is_some() {
+            self.refresh_level = true;
+            self.surface_height = 0.;
+            self.check_at = 0.;
+        }
+    }
+
     pub(super) fn reveal_latest(&mut self) {
         self.page = 0;
         self.folded = false;
@@ -109,6 +126,19 @@ impl Desk {
                     })
                     .min(work.height() - 1.)
             };
+        // The extra viewport follows the same work-area origin. The line
+        // needs no full-height buffer just because the pet moved downstairs.
+        self.pet_height = height;
+        let height = if self.separate && !self.editing {
+            let extra = if self.visits.extended() || self.tug.held() {
+                169.
+            } else {
+                0.
+            };
+            (HEIGHT * self.line.scale() + extra).min(work.height() - 1.)
+        } else {
+            height
+        };
         if self.area != Some(work) || self.surface_height != height {
             ctx.send_viewport_cmd(View::InnerSize(vec2(work.width(), height)));
             ctx.send_viewport_cmd(View::OuterPosition(work.min));
@@ -127,6 +157,12 @@ impl Desk {
     ) {
         let active = data.immersive;
         let pet = data.pet_position;
+        let separate = layers::pet_level(data).is_some();
+        if self.separate != separate {
+            self.separate = separate;
+            self.check_at = 0.;
+            self.unmount_pet();
+        }
         if active && self.line.scale() != data.rope_scale() {
             self.line.set_scale(data.rope_scale());
             self.check_at = 0.;
@@ -166,6 +202,10 @@ impl Desk {
                 ctx.send_viewport_cmd(View::Maximized(false));
             }
             self.saved = Some(prev);
+            // Some WMs apply the first position using the *old* frame insets.
+            // Reconcile once after the title bar has actually disappeared.
+            self.realign_at = Some(ctx.input(|i| i.time) + 0.16);
+            ctx.request_repaint_after(Duration::from_millis(165));
             ctx.send_viewport_cmd(View::MinInnerSize(Vec2::ZERO));
             ctx.send_viewport_cmd(View::Decorations(false));
             ctx.send_viewport_cmd(View::Resizable(false));
@@ -175,6 +215,7 @@ impl Desk {
             self.greeting = Some(ctx.input(|i| i.time));
             ctx.request_repaint();
         } else if !active && let Some(prev) = self.saved.take() {
+            self.realign_at = None;
             self.hit.reset(frame, ctx);
             self.picker = false;
             self.parcel = None;
@@ -211,7 +252,23 @@ impl Desk {
         } else if active && ctx.input(|i| i.time) >= self.check_at {
             self.fit(ctx, frame, pet);
         }
-        if active && self.level != Some(level) {
+        if let Some(at) = self.realign_at {
+            let now = ctx.input(|i| i.time);
+            if now >= at {
+                self.realign_at = None;
+                if let Some(work) = self.area
+                    && ctx
+                        .input(|i| i.viewport().inner_rect)
+                        .is_some_and(|r| r.min.distance(work.min) > 1.)
+                {
+                    ctx.send_viewport_cmd(View::OuterPosition(work.min));
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(at - now));
+            }
+        }
+        if active && (self.refresh_level || self.level != Some(level)) {
+            self.refresh_level = false;
             let behind = level == WindowLevel::AlwaysOnBottom;
             if behind || self.level == Some(WindowLevel::AlwaysOnBottom) {
                 desktop::background(frame, behind);
@@ -328,45 +385,8 @@ impl App {
         } else {
             ctx.input(|i| i.pointer.hover_pos())
         };
-        if !self.desk.editing && !dropped.is_empty() {
-            let paths: Vec<_> = dropped.into_iter().filter_map(|f| f.path).collect();
-            if let Some(mut parcel) = self.collect_files(&paths) {
-                parcel.origin = pointer
-                    .filter(|v| ui.max_rect().contains(*v))
-                    .unwrap_or(pet_pos);
-                self.desk.reveal_latest();
-                self.desk.parcel = Some(parcel);
-                self.desk.play = None;
-                self.desk.pat = None;
-                self.tools.toast = None;
-            }
-        }
-        if self.desk.grab.is_some()
-            && ctx.input(|i| {
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, Event::WindowFocused(false)))
-            })
-        {
-            self.desk.grab = None;
-            self.desk.check_at = 0.;
-            ctx.stop_dragging();
-            ctx.request_repaint();
-        }
-        if !self.desk.editing && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.desk.tug.held()
-                || self.desk.grab.take().is_some()
-                || std::mem::take(&mut self.desk.aim)
-            {
-                self.desk.destination = None;
-                ctx.stop_dragging();
-                self.desk.check_at = 0.;
-            } else if self.desk.picker {
-                self.desk.picker = false;
-            } else {
-                self.switch_mode(&ctx, false);
-            }
-        }
+        self.surface_input(&ctx, dropped, pointer, pet_pos, !self.desk.separate);
+        let hovering = hovering || self.desk.pet_hover;
         let mut hits = vec![];
         let mut op = None;
         let mut target = None;
@@ -451,17 +471,18 @@ impl App {
                 pet.contains(pt) || desk.paper.iter().any(|face| face.covers(pt))
             });
         desk.paper.clear();
-        if available && !desk.tug.held() {
+        if available && !desk.separate && !desk.tug.held() {
             desk.catch(&ctx, self.clock);
         }
         let pet_pos = self.rope_pet(&ctx, frame, pet_pos, hovering, &slots, w);
         if fold < 1. {
             let mut rail = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(ui.max_rect()));
-            let over_pet = pointer.is_some_and(|pt| {
-                self.desk.visits.hit(pet_pos).contains(pt)
-                    || (!self.desk.visits.active()
-                        && center(pet_pos.x, pet_pos.y + 91., 190., 40.).contains(pt))
-            });
+            let over_pet = !self.desk.separate
+                && pointer.is_some_and(|pt| {
+                    self.desk.visits.hit(pet_pos).contains(pt)
+                        || (!self.desk.visits.active()
+                            && center(pet_pos.x, pet_pos.y + 91., 190., 40.).contains(pt))
+                });
             if self.desk.picker
                 || self.desk.tug.held()
                 || self.desk.folded
@@ -638,16 +659,21 @@ impl App {
             self.operate(op);
             ctx.request_repaint();
         }
-        // Keep the companion above the scaled paper without scaling the pet.
-        let mut pet_layer = (scale != 1.).then(|| scaled_layer(ui, "desktop-pet", 1.));
-        self.companion(
-            pet_layer.as_mut().unwrap_or(ui),
-            frame,
-            pet_pos,
-            hovering,
-            target,
-            &mut hits,
-        );
+        if let Some(level) = layers::pet_level(&self.store.data) {
+            self.pet_surface(&ctx, frame, level, pet_pos, hovering, target);
+        } else {
+            self.desk.unmount_pet();
+            // Keep the companion above the scaled paper without scaling the pet.
+            let mut pet_layer = (scale != 1.).then(|| scaled_layer(ui, "desktop-pet", 1.));
+            self.companion(
+                pet_layer.as_mut().unwrap_or(ui),
+                frame,
+                pet_pos,
+                hovering,
+                target,
+                &mut hits,
+            );
+        }
         if self.desk.tug.held() {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
         }

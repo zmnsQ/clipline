@@ -43,6 +43,12 @@ pub(super) struct Windows {
     mounted: bool,
     capture: Option<(bool, f64)>,
     shot_on_desktop: bool,
+    #[cfg(target_os = "macos")]
+    quitting: bool,
+    #[cfg(target_os = "macos")]
+    hidden: bool,
+    #[cfg(target_os = "macos")]
+    retry_focus: Option<f64>,
 }
 
 impl Windows {
@@ -82,6 +88,49 @@ fn toggle(ctx: &Context) -> bool {
 }
 
 impl App {
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn system_menu(
+        &mut self,
+        ctx: &Context,
+        frame: &eframe::Frame,
+        action: platform::Action,
+    ) {
+        use platform::Action::*;
+        match action {
+            Show => self.open_library(ctx, false),
+            Capture => self.capture(ctx, frame),
+            Monitor => self.monitor(),
+            Desktop => {
+                if self.selection.is_none() && self.windows.capture.is_none() {
+                    self.switch_mode(ctx, !self.store.data.immersive);
+                }
+            }
+            PinPet => {
+                self.change(|s| s.pet_on_top = !s.pet_on_top);
+            }
+            PinLine => {
+                self.change(|s| s.desktop_on_top = !s.desktop_on_top);
+            }
+            PinLibrary => {
+                // The root is the line in desktop mode. Its library's builder
+                // picks up this change even when it is currently closed.
+                if self.store.data.immersive {
+                    self.change(|s| s.on_top = !s.on_top);
+                } else {
+                    self.on_top(ctx);
+                }
+            }
+            Quit => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.windows.quitting = true;
+                }
+                ctx.send_viewport_cmd(View::Close);
+            }
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
     pub(super) fn editing_desktop(&self) -> bool {
         if self.tools.desktop {
             self.tools.busy()
@@ -100,7 +149,8 @@ impl App {
     }
 
     pub(super) fn capture(&mut self, ctx: &Context, _frame: &eframe::Frame) {
-        let desktop = self.store.data.immersive && ctx.viewport_id() == ViewportId::ROOT;
+        let desktop = self.store.data.immersive
+            && (self.tools.desktop || ctx.viewport_id() == ViewportId::ROOT);
         let target = if desktop && !self.tools.desktop {
             &self.windows.desktop
         } else {
@@ -115,7 +165,7 @@ impl App {
         self.windows.capture = Some((
             desktop,
             self.clock
-                + if self.windows.library || !self.pins.is_empty() {
+                + if self.windows.library || self.desk.pet_window_open() || !self.pins.is_empty() {
                     0.12
                 } else {
                     0.
@@ -132,6 +182,7 @@ impl App {
             }
             self.windows.capture = None;
             self.windows.shot_on_desktop = desktop;
+            self.desk.after_capture();
             match platform::Selection::start(ctx, frame) {
                 Ok(selection) => self.selection = Some(selection),
                 Err(err) => self.error(err),
@@ -165,6 +216,7 @@ impl App {
             self.windows.desktop.toast = self.tools.toast.take();
         }
         if self.selecting(ctx, frame) {
+            self.desk.unmount_pet();
             self.pins.unmount();
             self.windows.mounted = false;
             return;
@@ -179,9 +231,31 @@ impl App {
             self.switch_mode(ctx, !desk);
         }
         let active = self.store.data.immersive;
+        #[cfg(target_os = "macos")]
+        {
+            // Closing the last library on Mac leaves the Dock and menu bar
+            // available. Quit is still an explicit application-level action.
+            if !active && !self.windows.quitting && ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(View::CancelClose);
+                ctx.send_viewport_cmd(View::Visible(false));
+                self.windows.hidden = true;
+                self.windows.focus = false;
+                self.windows.retry_focus = None;
+            }
+            if self.windows.hidden && (active || self.windows.focus) {
+                self.windows.hidden = false;
+                ctx.send_viewport_cmd(View::Visible(true));
+            }
+        }
         self.desk
             .sync(ctx, frame, &self.store.data, self.windows.desktop.busy());
         if active {
+            // On a window manager that activates newly created viewports,
+            // keep the library's settings sheet focused through a pin change.
+            let keep_settings = self.windows.mounted
+                && matches!(self.tools.dialog, Some(Dialog::Settings))
+                && !self.desk.pet_window_open()
+                && self.store.data.pet_on_top != self.store.data.desktop_on_top;
             self.windows.desktop.desktop = true;
             std::mem::swap(&mut self.tools, &mut self.windows.desktop);
             self.outbound(ctx, frame);
@@ -191,9 +265,13 @@ impl App {
             // A library hidden during capture must not reopen on top of the
             // desktop annotation sheet. An explicit open request still wins.
             if self.windows.present_library() && self.store.data.immersive {
+                if keep_settings {
+                    self.windows.focus = true;
+                }
                 self.library_window(ctx, frame);
             }
         } else {
+            self.desk.unmount_pet();
             self.windows.library = false;
             self.windows.mounted = false;
             self.library_surface(ctx, frame);
@@ -272,7 +350,23 @@ impl App {
     }
 
     fn library_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if let Some(at) = self.windows.retry_focus {
+            if ctx.input(|i| i.focused) {
+                self.windows.retry_focus = None;
+            } else if self.clock >= at {
+                self.windows.retry_focus = None;
+                ctx.send_viewport_cmd(View::Focus);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(at - self.clock));
+            }
+        }
         if std::mem::take(&mut self.windows.focus) {
+            #[cfg(target_os = "macos")]
+            if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                self.windows.retry_focus = Some(self.clock + 0.3);
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
             ctx.send_viewport_cmd(View::Minimized(false));
             ctx.send_viewport_cmd(View::Visible(true));
             ctx.send_viewport_cmd(View::Focus);

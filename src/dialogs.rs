@@ -690,30 +690,21 @@ impl App {
         p.hline(x..=right, y + 51., Stroke::new(1_f32, EDGE));
         let entries = [
             (
+                76.,
                 "clipboard",
                 "监听剪贴板",
                 "自动保存之后复制的文字、链接和图片",
                 self.store.data.monitoring,
             ),
             (
-                "pin",
-                "主窗口置顶",
-                "让主窗口保持在其他应用上方",
-                self.store.data.on_top,
-            ),
-            (
-                "panel-top",
-                "桌面模式置顶",
-                "开启后，绳子、卡片和桌宠会盖在工作窗口上方",
-                self.store.data.desktop_on_top,
-            ),
-            (
+                223.,
                 "mouse-pointer-click",
                 "减少动态效果",
                 "关闭桌宠自由活动、悬停和切换动画",
                 self.store.data.reduce_motion,
             ),
             (
+                272.,
                 "mouse-pointer-2",
                 "桌宠自由活动",
                 if self.store.data.reduce_motion {
@@ -724,19 +715,14 @@ impl App {
                 !self.store.data.pet_still,
             ),
         ];
-        for (i, (glyph, title, desc, active)) in entries.into_iter().enumerate() {
-            let cy = y + 76. + i as f32 * 49.;
+        for (i, (offset, glyph, title, desc, active)) in entries.into_iter().enumerate() {
+            let cy = y + offset;
             let hit = center(r.center().x, cy, r.width() + 16., 47.);
-            let row = area(ui, ("toggle", i), hit, "");
+            let row = area(ui, ("toggle", glyph), hit, "");
             if row.clicked() {
                 match i {
                     0 => self.monitor(),
-                    1 => self.on_top(ctx),
-                    2 => {
-                        self.change(|s| s.desktop_on_top = !active);
-                        ctx.request_repaint_of(ViewportId::ROOT);
-                    }
-                    3 => {
+                    1 => {
                         self.change(|s| s.reduce_motion = !active);
                     }
                     _ => {
@@ -746,26 +732,49 @@ impl App {
                 ctx.request_repaint();
             }
             let over = hover(ctx, row.id.with("over"), row.hovered());
-            let pressed = hover(ctx, row.id.with("press"), row.is_pointer_button_down_on());
-            let on = fade(ctx, row.id.with("value"), active, 0.17);
             p.rect_filled(hit, 12, rgb(0xf5f8fd).gamma_multiply(over));
             icon(p, glyph, pos2(x + 17., cy), 20., mix(SUB, BLUE, over));
             label(p, pos2(x + 46., cy - 10.), title, 16., INK);
             label(p, pos2(x + 46., cy + 11.), desc, 13.5, DIM);
+            setting_switch(p, &row, pos2(right - 24., cy), active, over);
+        }
 
-            let c = pos2(right - 24., cy);
-            let track = Rect::from_center_size(c, vec2(44., 25.));
-            let off = mix(rgb(0xc9d4e2), rgb(0xa7b9d1), over);
-            let tint = mix(off, BLUE, on);
-            p.rect_filled(track, 13, tint);
-            let knob = c + vec2((on - 0.5) * 19., 0.);
-            let size = 9.5 + over * 0.4 - pressed;
-            p.circle_filled(
-                knob + vec2(0., 1.),
-                size + 0.5,
-                Color32::from_black_alpha(23),
-            );
-            p.circle_filled(knob, size, WHITE);
+        icon(p, "pin", pos2(x + 17., y + 121.), 20., SUB);
+        label(p, pos2(x + 46., y + 121.), "独立置顶", 16., INK);
+        label(
+            p,
+            pos2(x + 123., y + 121.),
+            "选择要保持在其他应用上方的内容",
+            13.5,
+            DIM,
+        );
+        for (i, (title, active)) in [
+            ("主窗口", self.store.data.on_top),
+            ("晾衣绳", self.store.data.desktop_on_top),
+            ("桌宠", self.store.data.pet_on_top),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cy = y + 166.;
+            let hit = center(r.center().x + (i as f32 - 1.) * 173., cy, 164., 44.);
+            let row = area(ui, ("pin", title), hit, "");
+            let over = hover(ctx, row.id.with("over"), row.hovered());
+            p.rect_filled(hit, 12, mix(rgb(0xf5f8fd), FAINT, over));
+            label(p, pos2(hit.left() + 16., cy), title, 15., INK);
+            setting_switch(p, &row, pos2(hit.right() - 36., cy), active, over);
+            if row.clicked() {
+                match i {
+                    0 => self.on_top(ctx),
+                    1 => {
+                        self.change(|s| s.desktop_on_top = !active);
+                    }
+                    _ => {
+                        self.change(|s| s.pet_on_top = !active);
+                    }
+                }
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
         }
 
         if let Some(percent) = rope_slider(ui, pos2(x, y + 324.), self.store.data.rope_percent)
@@ -846,6 +855,26 @@ impl App {
             }
         }
     }
+}
+
+fn setting_switch(p: &Painter, row: &Response, c: Pos2, active: bool, over: f32) {
+    let pressed = hover(
+        &row.ctx,
+        row.id.with("press"),
+        row.is_pointer_button_down_on(),
+    );
+    let on = fade(&row.ctx, row.id.with("value"), active, 0.17);
+    let track = Rect::from_center_size(c, vec2(44., 25.));
+    let off = mix(rgb(0xc9d4e2), rgb(0xa7b9d1), over);
+    p.rect_filled(track, 13, mix(off, BLUE, on));
+    let knob = c + vec2((on - 0.5) * 19., 0.);
+    let size = 9.5 + over * 0.4 - pressed;
+    p.circle_filled(
+        knob + vec2(0., 1.5),
+        size + 0.5,
+        Color32::from_black_alpha(23),
+    );
+    p.circle_filled(knob, size, WHITE);
 }
 
 /// The knob previews the gesture locally. Commit once on release so dragging

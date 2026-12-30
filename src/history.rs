@@ -148,6 +148,8 @@ pub struct Library {
     pub immersive: bool,
     #[serde(default)]
     pub desktop_on_top: bool,
+    #[serde(default)]
+    pub pet_on_top: bool,
     #[serde(default = "default_rope_percent")]
     pub rope_percent: u16,
     pub list: bool,
@@ -225,6 +227,7 @@ impl Default for Library {
             pet_still: false,
             immersive: false,
             desktop_on_top: false,
+            pet_on_top: false,
             rope_percent: default_rope_percent(),
             on_top: false,
             sort: 0,
@@ -691,17 +694,34 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_and_board_have_independent_pins() {
+    fn legacy_desktop_pin_does_not_pin_the_pet() {
         let mut legacy = serde_json::to_value(Library::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("pet_on_top");
+        legacy["desktop_on_top"] = true.into();
+        legacy["immersive"] = true.into();
+        let data: Library = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(data.immersive && data.desktop_on_top && !data.pet_on_top);
         legacy.as_object_mut().unwrap().remove("desktop_on_top");
         legacy["on_top"] = true.into();
-        legacy["immersive"] = true.into();
-        let mut data: Library = serde_json::from_value(legacy).unwrap();
-        assert!(data.on_top && data.immersive && !data.desktop_on_top);
-        data.desktop_on_top = true;
-        data.on_top = false;
-        let result: Library = serde_json::from_slice(&serde_json::to_vec(&data).unwrap()).unwrap();
-        assert!(result.desktop_on_top && !result.on_top);
+        let data: Library = serde_json::from_value(legacy).unwrap();
+        assert!(data.on_top && data.immersive && !data.desktop_on_top && !data.pet_on_top);
+    }
+
+    #[test]
+    fn each_window_keeps_its_own_pin_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        for mask in 0..8 {
+            let expected = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let mut db = Store::open(dir.path().to_owned()).unwrap();
+            db.change(|s| (s.on_top, s.desktop_on_top, s.pet_on_top) = expected)
+                .unwrap();
+            drop(db);
+            let data = Store::open(dir.path().to_owned()).unwrap().data;
+            assert_eq!(
+                (data.on_top, data.desktop_on_top, data.pet_on_top),
+                expected
+            );
+        }
     }
 
     #[test]

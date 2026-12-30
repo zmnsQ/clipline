@@ -62,14 +62,15 @@ struct Tracking {
 }
 
 thread_local! {
-    // Only the root window can be in desktop mode. The drag delegate
-    // must not keep a dismissed overlay or its AppKit monitors alive.
-    static OVERLAY: RefCell<Weak<Tracking>> = const { RefCell::new(Weak::new()) };
+    // Suppress both desktop surfaces during a drag out to another app.
+    static OVERLAYS: RefCell<Vec<Weak<Tracking>>> = const { RefCell::new(Vec::new()) };
 }
 
 impl HitTest {
     pub(crate) fn outgoing_drag(active: bool) {
-        if let Some(tracking) = OVERLAY.with_borrow(Weak::upgrade) {
+        for tracking in
+            OVERLAYS.with_borrow(|all| all.iter().filter_map(Weak::upgrade).collect::<Vec<_>>())
+        {
             tracking.local_grab.set(false);
             tracking.outgoing.set(active);
             tracking.sync();
@@ -154,7 +155,7 @@ impl Monitors {
         // state where it can ignore events but never receive re-entry.
         let tokens = match (global, local) {
             (Some(global), Some(local)) => {
-                OVERLAY.with_borrow_mut(|overlay| *overlay = Rc::downgrade(&tracking));
+                OVERLAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tracking)));
                 vec![global, local]
             }
             (global, local) => {
@@ -175,7 +176,9 @@ impl Monitors {
 
 impl Drop for Monitors {
     fn drop(&mut self) {
-        OVERLAY.with_borrow_mut(|overlay| *overlay = Weak::new());
+        OVERLAYS.with_borrow_mut(|all| {
+            all.retain(|v| !std::ptr::eq(v.as_ptr(), Rc::as_ptr(&self.tracking)))
+        });
         for token in self.tokens.drain(..) {
             // SAFETY: both tokens come exclusively from NSEvent above and
             // are removed exactly once, on the thread that registered them.
@@ -215,4 +218,17 @@ impl Region {
     pub fn reset(&mut self, _: RawWindowHandle) {
         self.0 = None;
     }
+}
+
+pub(super) fn companion() -> Option<RawWindowHandle> {
+    let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new()?);
+    let window = app
+        .windows()
+        .iter()
+        .find(|window| window.title().to_string() == PET_TITLE)?;
+    let content = window.contentView()?;
+    // The viewport owns its NSView. Region::update immediately retains the
+    // view and window for the monitors, both released on unmount.
+    let ptr = NonNull::from(&*content).cast();
+    Some(raw_window_handle::AppKitWindowHandle::new(ptr).into())
 }

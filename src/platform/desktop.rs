@@ -82,3 +82,50 @@ fn pixels(rects: &[Rect], factor: f32) -> impl Iterator<Item = [i32; 4]> + '_ {
             ]
         })
 }
+
+/// eframe exposes a Frame handle for the root only. Resolve this application's
+/// borderless companion once per mount, then apply the same native input mask
+/// as the line. Never use the root handle to mask the companion.
+pub const PET_TITLE: &str = "Clipline · 桌宠";
+
+#[derive(Default)]
+pub struct Companion {
+    handle: Option<RawWindowHandle>,
+    region: native::Region,
+    #[cfg(windows)]
+    below: Option<bool>,
+    fallback: bool,
+}
+
+impl Companion {
+    pub fn update(&mut self, ctx: &Context, frame: &eframe::Frame, areas: &[Rect], _below: bool) {
+        if self.handle.is_none() {
+            self.handle = native::companion();
+        }
+        if let Some(handle) = self.handle {
+            if std::mem::take(&mut self.fallback) {
+                // winit may reset the whole input region when leaving
+                // pass-through mode. Install the precise mask next frame.
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+                ctx.request_repaint();
+                return;
+            }
+            #[cfg(windows)]
+            if self.below != Some(_below) {
+                native::background(handle, _below);
+                self.below = Some(_below);
+            }
+            self.region.update(handle, scale(ctx), areas);
+        } else {
+            // During creation a platform can delay publishing the new handle.
+            // Leave the desktop usable even while waiting for its native mask.
+            let can_click =
+                pointer(frame, ctx).is_some_and(|p| areas.iter().any(|r| r.contains(p)));
+            if can_click == self.fallback {
+                self.fallback = !can_click;
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!can_click));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    }
+}

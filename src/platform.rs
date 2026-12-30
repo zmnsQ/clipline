@@ -23,12 +23,18 @@ pub mod drag;
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
 mod native;
 mod selection;
+#[cfg(any(windows, target_os = "macos", test))]
+mod status;
 pub use selection::Selection;
+#[cfg(any(windows, target_os = "macos"))]
+pub use status::Action;
 
 pub enum Event {
     Text(String),
     Image(RgbaImage),
     Show,
+    #[cfg(any(windows, target_os = "macos"))]
+    Menu(Action),
     Capture,
     Copied(Option<u64>),
     Error(String),
@@ -50,12 +56,14 @@ struct Output {
 impl Output {
     fn send(&self, event: Event) {
         if self.tx.send(event).is_ok() {
-            self.ctx.request_repaint();
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 }
 
 pub struct Platform {
+    #[cfg(any(windows, target_os = "macos"))]
+    menu: status::Menu,
     _hotkeys: Option<GlobalHotKeyManager>,
     commands: Sender<Command>,
     events: Receiver<Event>,
@@ -69,13 +77,22 @@ impl Platform {
             ctx: ctx.clone(),
         };
         let hotkeys = register_hotkeys(&output);
+        #[cfg(any(windows, target_os = "macos"))]
+        let menu = status::Menu::new(&output);
         let (commands, worker) = mpsc::channel();
         thread::spawn(move || clipboard_worker(worker, output));
         Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            menu,
             _hotkeys: hotkeys,
             commands,
             events,
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn sync_menu(&mut self, data: &crate::history::Library) {
+        self.menu.sync(data);
     }
 
     pub fn poll(&self) -> Vec<Event> {

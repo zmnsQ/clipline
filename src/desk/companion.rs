@@ -15,6 +15,47 @@ fn glass(p: &Painter, r: Rect, radius: u8) {
     p.rect_stroke(r, radius, Stroke::new(1_f32, WHITE), StrokeKind::Inside);
 }
 
+// Preserve the existing strip footprint, especially when the pet sits at
+// the far edge of a display. The old paw and ball targets remain clickable.
+fn tool_rect(controls: Rect, index: usize) -> Rect {
+    center(
+        controls.center().x - 77. + index as f32 * 30.,
+        controls.center().y,
+        30.,
+        32.,
+    )
+}
+
+fn pet_pin(ui: &Ui, r: Rect, pinned: bool) -> bool {
+    let tip = if pinned {
+        "取消桌宠置顶"
+    } else {
+        "置顶桌宠"
+    };
+    let response = area(ui, "pin-pet", r, tip);
+    let ctx = ui.ctx();
+    let p = ui.painter();
+    let hot = hover(ctx, response.id.with("over"), response.hovered());
+    let selected = motion::fade(ctx, response.id.with("on"), pinned, 0.18);
+    let press = motion::fade(
+        ctx,
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        0.08,
+    );
+    let bounce = (std::f32::consts::PI * selected).sin();
+    let fill = mix(FAINT.gamma_multiply(hot), BLUE, selected);
+    p.circle_filled(r.center(), 14. + bounce - press, fill);
+    icon(
+        p,
+        "pin",
+        r.center(),
+        18. + hot - 2. * press + bounce,
+        mix(mix(SUB, BLUE, hot), WHITE, selected),
+    );
+    response.clicked()
+}
+
 fn spark(p: &Painter, c: Pos2, r: f32, color: Color32) {
     if r < 0.35 {
         return;
@@ -411,6 +452,7 @@ impl App {
             for (i, (name, tip)) in [
                 ("panels-top-left", "打开主窗口"),
                 ("scan", "截图"),
+                ("pin", "桌宠置顶"),
                 ("paw", "更换伙伴"),
                 ("ball", "抛球"),
                 (
@@ -429,10 +471,11 @@ impl App {
             .into_iter()
             .enumerate()
             {
-                let r = center(c.x + (i as f32 - 2.) * 36., controls.center().y, 33., 32.);
+                let r = tool_rect(controls, i);
                 let clicked = match i {
-                    2 => play::control(ui, r, false, self.desk.picker).clicked(),
-                    3 => {
+                    2 => pet_pin(ui, r, self.store.data.pet_on_top),
+                    3 => play::control(ui, r, false, self.desk.picker).clicked(),
+                    4 => {
                         let ball = play::control(ui, r, true, playing || self.desk.aim);
                         if ball.drag_started_by(PointerButton::Primary) {
                             self.desk.picker = false;
@@ -454,10 +497,14 @@ impl App {
                             self.capture(ctx, frame);
                         }
                         2 => {
+                            self.change(|s| s.pet_on_top = !s.pet_on_top);
+                            ctx.request_repaint_of(ViewportId::ROOT);
+                        }
+                        3 => {
                             self.desk.play = None;
                             self.desk.picker = !self.desk.picker;
                         }
-                        3 => {
+                        4 => {
                             self.desk.picker = false;
                             self.desk.pat = None;
                             self.desk.play = Some(now);
@@ -653,6 +700,63 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn six_controls_keep_their_targets_and_fit_the_strip() {
+        for x in [108., 1332.] {
+            let strip = center(x, 213., 190., 40.);
+            for (i, delta) in [-72., -36., -17., 0., 36., 72.].into_iter().enumerate() {
+                let hit = tool_rect(strip, i);
+                assert!(strip.contains_rect(hit));
+                assert!(hit.contains(pos2(x + delta, 213.)));
+                if i > 0 {
+                    assert!(tool_rect(strip, i - 1).right() <= hit.left());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pin_button_is_clickable_in_both_states() {
+        let ctx = Context::default();
+        let r = tool_rect(center(108., 213., 190., 40.), 2);
+        let mut pinned = false;
+        for _ in 0..2 {
+            let before = pinned;
+            for event in [None, Some(true), Some(false)] {
+                let mut events = vec![Event::PointerMoved(r.center())];
+                if let Some(pressed) = event {
+                    events.push(Event::PointerButton {
+                        pos: r.center(),
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            if pet_pin(ui, r, pinned) {
+                                pinned = !pinned;
+                            }
+                        });
+                    },
+                );
+                assert_eq!(
+                    pinned,
+                    if event == Some(false) {
+                        !before
+                    } else {
+                        before
+                    }
+                );
+            }
+        }
+    }
+
     #[test]
     fn accepted_file_pauses_in_paws_then_lands_under_peg() {
         let start = pos2(1338., 110.);

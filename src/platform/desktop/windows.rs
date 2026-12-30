@@ -173,3 +173,25 @@ impl Region {
         }
     }
 }
+
+pub(super) fn companion() -> Option<RawWindowHandle> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    let title: Vec<_> = PET_TITLE.encode_utf16().chain([0]).collect();
+    let mut owner = 0;
+    // SAFETY: the UTF-16 buffer is NUL-terminated. Only use a window that
+    // belongs to our own process and is owned by the UI thread.
+    let handle = unsafe {
+        let h = FindWindowW(std::ptr::null(), title.as_ptr());
+        if h.is_null()
+            || GetWindowThreadProcessId(h, &mut owner) == 0
+            || owner != std::process::id()
+        {
+            return None;
+        }
+        h
+    };
+    Some(
+        raw_window_handle::Win32WindowHandle::new(std::num::NonZeroIsize::new(handle as isize)?)
+            .into(),
+    )
+}

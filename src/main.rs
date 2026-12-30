@@ -279,6 +279,8 @@ impl App {
                     self.add_image(&img, Kind::Image, String::new());
                 }
                 Event::Show => self.open_library(ctx, true),
+                #[cfg(any(windows, target_os = "macos"))]
+                Event::Menu(action) => self.system_menu(ctx, frame, action),
                 Event::Capture => self.capture(ctx, frame),
                 Event::Copied(source) => {
                     self.copied = source.map(|id| (id, self.clock));
@@ -407,6 +409,8 @@ impl eframe::App for App {
         self.clock = ctx.input(|i| i.time);
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
         self.views(ctx, frame);
+        #[cfg(any(windows, target_os = "macos"))]
+        self.platform.sync_menu(&self.store.data);
     }
 }
 

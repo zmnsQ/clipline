@@ -190,3 +190,50 @@ impl Region {
         }
     }
 }
+
+pub(super) fn companion() -> Option<RawWindowHandle> {
+    DISPLAY.with(|display| {
+        let d = display.as_ref()?;
+        let server = &d.conn;
+        let atom = |name: &[u8]| Some(server.intern_atom(false, name).ok()?.reply().ok()?.atom);
+        let title = atom(b"_NET_WM_NAME")?;
+        let pid = atom(b"_NET_WM_PID")?;
+        let ours = |win: Window| -> Option<bool> {
+            let name = server
+                .get_property(false, win, title, AtomEnum::ANY, 0, 128)
+                .ok()?
+                .reply()
+                .ok()?;
+            if name.value != PET_TITLE.as_bytes() {
+                return Some(false);
+            }
+            let process = server
+                .get_property(false, win, pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?;
+            Some(process.value32()?.next()? == std::process::id())
+        };
+        // Include direct children when running without a window manager.
+        let clients = server
+            .get_property(
+                false,
+                d.root,
+                atom(b"_NET_CLIENT_LIST")?,
+                AtomEnum::WINDOW,
+                0,
+                4096,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        let top = server.query_tree(d.root).ok()?.reply().ok()?;
+        let win = clients
+            .value32()
+            .into_iter()
+            .flatten()
+            .chain(top.children.into_iter().rev())
+            .find(|&w| ours(w) == Some(true))?;
+        Some(raw_window_handle::XlibWindowHandle::new(win.into()).into())
+    })
+}
