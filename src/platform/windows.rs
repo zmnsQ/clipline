@@ -1,4 +1,4 @@
-use super::selection::Snapshot;
+use super::desktop::Display;
 use image::RgbaImage;
 use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
@@ -7,10 +7,7 @@ use windows_sys::Win32::{
     System::DataExchange::{
         GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
     },
-    UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        WindowsAndMessaging::GetCursorPos,
-    },
+    UI::WindowsAndMessaging::{GetWindowRect, HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos},
 };
 
 pub struct Watch;
@@ -41,41 +38,75 @@ pub fn private_entry() -> bool {
     })
 }
 
-pub(super) type Display = RECT;
+fn physical_rect(full: egui::Rect) -> RECT {
+    RECT {
+        left: full.left().round() as i32,
+        top: full.top().round() as i32,
+        right: full.right().round() as i32,
+        bottom: full.bottom().round() as i32,
+    }
+}
 
-pub(super) fn read_screen(rect: Display) -> Result<RgbaImage, String> {
+fn same(a: RECT, b: RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+pub(super) fn read_screen(display: &Display) -> Result<RgbaImage, String> {
+    let rect = physical_rect(display.full);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // Do not inadvertently read the old coordinates from a different
+    // screen if a monitor was removed or moved while annotating.
+    let point = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    // SAFETY: the signed desktop point is passed by value and the output
+    // buffer has the size specified in its header.
+    let valid = unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+        !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0
+    };
+    if !valid || !same(rect, info.rcMonitor) {
+        return Err("显示器布局已变化，请重新截图".into());
+    }
     read_display(rect).ok_or_else(|| "无法截取屏幕".into())
 }
 
-pub fn snapshot() -> Result<Snapshot, String> {
-    // SAFETY: the cursor, monitor information and DPI outputs are local.
+/// Winit's initial logical origin is interpreted at the creation monitor's
+/// DPI. Bind the actual HWND to this monitor's signed physical rectangle.
+pub(super) fn place_selection(title: &str, full: egui::Rect) -> bool {
+    let Some(raw_window_handle::RawWindowHandle::Win32(handle)) =
+        super::desktop::owned_window(title)
+    else {
+        return false;
+    };
+    let window = handle.hwnd.get() as _;
+    let rect = physical_rect(full);
+    let mut actual = RECT::default();
+    // SAFETY: this is the selection viewport owned by the calling UI thread.
+    // After WM_DPICHANGED the system may apply a suggested size. Recheck it
+    // in the same coordinate space before drawing selection handles.
+    let mut moved = false;
     unsafe {
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return Err("无法读取当前显示器".into());
+        for _ in 0..2 {
+            if GetWindowRect(window, &mut actual) != 0 && same(rect, actual) {
+                break;
+            }
+            moved |= SetWindowPos(
+                window,
+                HWND_TOPMOST,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE,
+            ) != 0;
         }
-        let mut dpi_x = 96;
-        let mut dpi_y = 96;
-        let scale = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 {
-            dpi_x as f32 / 96.0
-        } else {
-            1.0
-        };
-        let rect = info.rcMonitor;
-        let image = read_screen(rect)?;
-        Ok(Snapshot {
-            source: rect,
-            position: egui::pos2(rect.left as f32 / scale, rect.top as f32 / scale),
-            size: egui::vec2(image.width() as f32, image.height() as f32) / scale,
-            image,
-        })
     }
+    moved
 }
 
 fn read_display(rect: RECT) -> Option<RgbaImage> {

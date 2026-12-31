@@ -1,4 +1,4 @@
-use super::Finish;
+use super::{Finish, Payload};
 use crate::platform::desktop::HitTest;
 use block2::RcBlock;
 use objc2::{
@@ -8,16 +8,51 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
-    NSEvent, NSEventMask, NSEventType, NSView, NSWorkspace,
+    NSEvent, NSEventMask, NSEventType, NSImage, NSPasteboard, NSPasteboardWriting, NSView,
+    NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
 use raw_window_handle::RawWindowHandle;
 use std::{
     cell::{Cell, RefCell},
-    path::Path,
     ptr::NonNull,
     rc::Rc,
 };
+
+fn operations(context: NSDraggingContext) -> NSDragOperation {
+    if context == NSDraggingContext::OutsideApplication {
+        // Some chat clients negotiate Generic even for file attachments.
+        NSDragOperation::Copy | NSDragOperation::Generic
+    } else {
+        NSDragOperation::None
+    }
+}
+
+// NSURL is still the sole item writer, preserving the system file URL and
+// Finder's native handling. Legacy names are a property list on the same
+// drag pasteboard, never a second item or a plain-text path. AppKit accepts
+// legacy type names on NSPasteboard, while NSPasteboardItem requires UTIs.
+fn add_file_list(board: &NSPasteboard, path: &NSString) {
+    let legacy = ns_string!("NSFilenamesPboardType");
+    let names = NSArray::from_slice(&[path]);
+    // SAFETY: supply the promised property list immediately (no owner),
+    // and its only member is an NSString.
+    unsafe {
+        board.addTypes_owner(&NSArray::from_slice(&[legacy]), None);
+        board.setPropertyList_forType(&names, legacy);
+    }
+}
+
+fn text_writer(text: &str) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> {
+    ProtocolObject::from_retained(NSString::from_str(text))
+}
+
+struct Session {
+    finish: RefCell<Option<Finish>>,
+    filename: Option<Retained<NSString>>,
+}
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements. AppKit dispatches
@@ -25,7 +60,7 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "CliplineFileDragSource"]
-    #[ivars = RefCell<Option<Finish>>]
+    #[ivars = Session]
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -33,35 +68,45 @@ define_class!(
     unsafe impl NSDraggingSource for Delegate {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn source_operation(
-            &self, _session: &NSDraggingSession, context: NSDraggingContext,
+            &self,
+            _session: &NSDraggingSession,
+            context: NSDraggingContext,
         ) -> NSDragOperation {
-            if context == NSDraggingContext::OutsideApplication {
-                NSDragOperation::Copy
-            } else {
-                NSDragOperation::None
+            operations(context)
+        }
+
+        #[unsafe(method(draggingSession:willBeginAtPoint:))]
+        fn will_begin(&self, session: &NSDraggingSession, _point: NSPoint) {
+            if let Some(filename) = &self.ivars().filename {
+                add_file_list(&session.draggingPasteboard(), filename);
             }
         }
 
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
-        fn ended(
-            &self, _session: &NSDraggingSession, _point: NSPoint, operation: NSDragOperation,
-        ) {
-            self.complete(operation.contains(NSDragOperation::Copy));
+        fn ended(&self, _session: &NSDraggingSession, _point: NSPoint, operation: NSDragOperation) {
+            self.complete(operation.intersects(operations(NSDraggingContext::OutsideApplication)));
         }
     }
 );
 
 impl Delegate {
-    fn new(mtm: MainThreadMarker, done: Finish) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(RefCell::new(Some(done)));
+    fn new(
+        mtm: MainThreadMarker,
+        done: Finish,
+        filename: Option<Retained<NSString>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Session {
+            finish: RefCell::new(Some(done)),
+            filename,
+        });
         // SAFETY: NSObject's designated initializer, called once after allocation.
         unsafe { msg_send![super(this), init] }
     }
 
-    fn complete(&self, copied: bool) {
-        if let Some(done) = self.ivars().take() {
+    fn complete(&self, accepted: bool) {
+        if let Some(done) = self.ivars().finish.take() {
             HitTest::outgoing_drag(false);
-            done.finish(copied);
+            done.finish(accepted);
         }
     }
 }
@@ -78,7 +123,7 @@ impl Source {
         if self
             .active
             .as_ref()
-            .is_some_and(|source| source.ivars().borrow().is_none())
+            .is_some_and(|source| source.ivars().finish.borrow().is_none())
         {
             self.active = None;
         }
@@ -106,14 +151,14 @@ impl Source {
         NSEvent::pressedMouseButtons() & 1 != 0
     }
 
-    pub fn start(
+    pub(super) fn start_payload(
         &mut self,
         handle: RawWindowHandle,
         secondary: bool,
-        path: &Path,
+        payload: Payload<'_>,
         done: Finish,
     ) -> Result<(), String> {
-        let mtm = MainThreadMarker::new().ok_or("请在主窗口拖出文件")?;
+        let mtm = MainThreadMarker::new().ok_or("请在主线程启动拖放")?;
         let RawWindowHandle::AppKit(handle) = handle else {
             return Err("找不到拖放窗口".into());
         };
@@ -123,7 +168,7 @@ impl Source {
         // SAFETY: eframe supplies a live AppKit NSView on the main thread.
         let root = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
         let root_window = root.window().ok_or("找不到拖放窗口")?;
-        let event = self.event.take().ok_or("请按住鼠标左键拖出文件")?;
+        let event = self.event.take().ok_or("请按住鼠标左键拖出")?;
         let window = event.window(mtm).ok_or("找不到拖放窗口")?;
         let from_root = window.windowNumber() == root_window.windowNumber();
         if from_root == secondary || !self.pressed() {
@@ -136,13 +181,28 @@ impl Source {
         } else {
             root.retain()
         };
-        let url = crate::platform::clipboard::macos::file_url(path).ok_or("无法创建文件链接")?;
-        let filename = url.path().ok_or("文件路径无效")?;
-        let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
-        let item = NSDraggingItem::initWithPasteboardWriter(
-            NSDraggingItem::alloc(),
-            ProtocolObject::from_ref(&*url),
-        );
+        let (writer, icon, filename) = match payload {
+            Payload::File(path) => {
+                let url =
+                    crate::platform::clipboard::macos::file_url(path).ok_or("无法创建文件链接")?;
+                let filename = url.path().ok_or("文件路径无效")?;
+                let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
+                (
+                    ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url),
+                    icon,
+                    Some(filename),
+                )
+            }
+            Payload::Text(text) => {
+                let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    ns_string!("doc.text"),
+                    Some(ns_string!("文本")),
+                )
+                .ok_or("无法创建文本拖放图标")?;
+                (text_writer(text), icon, None)
+            }
+        };
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
         let point = view.convertPoint_fromView(event.locationInWindow(), None);
         let frame = NSRect::new(
             NSPoint::new(point.x - 24., point.y - 24.),
@@ -150,7 +210,7 @@ impl Source {
         );
         // SAFETY: contents is an NSImage and the frame uses view coordinates.
         unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
-        let delegate = Delegate::new(mtm, done);
+        let delegate = Delegate::new(mtm, done, filename);
         // Let the real destination below the desktop overlay receive the
         // very first drag update, even inside AppKit's nested tracking loop.
         HitTest::outgoing_drag(true);
@@ -173,5 +233,81 @@ impl Drop for Source {
         if let Some(source) = self.active.take() {
             source.complete(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::NSURL;
+
+    #[test]
+    fn chat_clients_can_negotiate_generic_without_offering_move_or_delete() {
+        let mask = operations(NSDraggingContext::OutsideApplication);
+        assert!(mask.contains(NSDragOperation::Copy | NSDragOperation::Generic));
+        assert!(!mask.intersects(NSDragOperation::Move | NSDragOperation::Delete));
+        assert_eq!(
+            operations(NSDraggingContext::WithinApplication),
+            NSDragOperation::None
+        );
+    }
+
+    #[test]
+    fn even_url_like_text_is_inserted_as_a_string() {
+        autoreleasepool(|_| {
+            let text = "  https://example.com/文章?q=20%25\n🌈  ";
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            assert!(board.writeObjects(&NSArray::from_retained_slice(&[text_writer(text)])));
+            assert_eq!(
+                board
+                    .stringForType(ns_string!("public.utf8-plain-text"))
+                    .unwrap()
+                    .to_string(),
+                text
+            );
+            let types = board.types().unwrap();
+            assert!(!types.containsObject(ns_string!("public.file-url")));
+            assert!(!types.containsObject(ns_string!("NSFilenamesPboardType")));
+            board.clearContents();
+        });
+    }
+
+    #[test]
+    fn one_file_supports_both_finder_and_legacy_chat_clients() {
+        autoreleasepool(|_| {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("项目 进度 #1%.pdf");
+            std::fs::write(&path, b"%PDF").unwrap();
+            let url = crate::platform::clipboard::macos::file_url(&path).unwrap();
+            let filename = url.path().unwrap();
+            let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url);
+            // Never touch NSPasteboard.generalPasteboard in a drag or a test.
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            board.clearContents();
+            assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
+            add_file_list(&board, &filename);
+
+            let items = board.pasteboardItems().unwrap();
+            assert_eq!(items.count(), 1);
+            let raw = items
+                .firstObject()
+                .unwrap()
+                .stringForType(ns_string!("public.file-url"))
+                .unwrap();
+            assert_eq!(
+                NSURL::URLWithString(&raw).unwrap().to_file_path(),
+                Some(path)
+            );
+            let legacy = board
+                .propertyListForType(ns_string!("NSFilenamesPboardType"))
+                .unwrap();
+            let files = legacy.downcast_ref::<NSArray>().unwrap();
+            assert_eq!(files.count(), 1);
+            let name = files.firstObject().unwrap();
+            assert_eq!(name.downcast_ref::<NSString>(), Some(&*filename));
+            board.clearContents();
+        })
     }
 }

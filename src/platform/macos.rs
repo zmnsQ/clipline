@@ -1,4 +1,4 @@
-use super::selection::{Snapshot, cocoa_origin};
+use super::{desktop::Display, selection::cocoa_origin};
 use image::RgbaImage;
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{
@@ -6,7 +6,7 @@ use objc2_app_kit::{
     NSWindowCollectionBehavior as Behavior,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use std::{ffi::c_void, ptr::null};
+use std::ffi::c_void;
 
 pub struct Watch;
 impl Watch {
@@ -57,10 +57,6 @@ type Object = *const c_void;
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
-    fn CGEventCreate(source: Object) -> Object;
-    fn CGEventGetLocation(event: Object) -> Point;
-    fn CGGetDisplaysWithPoint(p: Point, max: u32, displays: *mut u32, count: *mut u32) -> i32;
-    fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(id: u32) -> Rect;
     fn CGDisplayCreateImage(id: u32) -> Object;
     fn CGImageGetWidth(image: Object) -> usize;
@@ -104,46 +100,29 @@ impl Drop for Owned {
     }
 }
 
-fn display_at_pointer() -> u32 {
-    // SAFETY: the event stays alive through the query; CG writes at most one ID.
-    unsafe {
-        if let Some(event) = Owned::take(CGEventCreate(null())) {
-            let point = CGEventGetLocation(event.0);
-            let (mut screen, mut count) = (0, 0);
-            if CGGetDisplaysWithPoint(point, 1, &mut screen, &mut count) == 0 && count == 1 {
-                return screen;
-            }
-        }
-        CGMainDisplayID()
+pub(super) fn authorize_capture() -> Result<(), String> {
+    // SAFETY: no pointers involved. Request only once per explicit screenshot.
+    if unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
+        Ok(())
+    } else {
+        Err("请在系统设置的「隐私与安全性」里允许晾剪录制屏幕，然后重启应用".into())
     }
 }
 
-pub(super) type Display = u32;
-
-pub(super) fn read_screen(id: Display) -> Result<RgbaImage, String> {
-    // SAFETY: CG returns null if the original monitor disappeared.
+pub(super) fn read_screen(display: &Display) -> Result<RgbaImage, String> {
+    let id = display.native_id;
+    // SAFETY: Quartz returns an empty frame or null image on disconnection.
+    let rect = unsafe { CGDisplayBounds(id) };
+    let current = egui::Rect::from_min_size(
+        egui::pos2(rect.origin.x as f32, rect.origin.y as f32),
+        egui::vec2(rect.width as f32, rect.height as f32),
+    );
+    if !current.is_positive() || current != display.full {
+        return Err("显示器布局已变化，请重新截图".into());
+    }
     let source =
         Owned::take(unsafe { CGDisplayCreateImage(id) }).ok_or("截图失败，请检查屏幕录制权限")?;
     rgba(&source).ok_or_else(|| "无法读取截图像素".into())
-}
-
-pub fn snapshot() -> Result<Snapshot, String> {
-    // SAFETY: no pointers involved. Request only in response to a screenshot.
-    if !unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() } {
-        return Err("请在系统设置的「隐私与安全性」里允许晾剪录制屏幕，然后重启应用".into());
-    }
-    let id = display_at_pointer();
-    let image = read_screen(id)?;
-    let rect = unsafe { CGDisplayBounds(id) };
-    if rect.width <= 0. || rect.height <= 0. {
-        return Err("显示器已断开，请重新截图".into());
-    }
-    Ok(Snapshot {
-        source: id,
-        position: egui::pos2(rect.origin.x as f32, rect.origin.y as f32),
-        size: egui::vec2(rect.width as f32, rect.height as f32),
-        image,
-    })
 }
 
 /// eframe exposes only the root handle. Locate the new selection viewport

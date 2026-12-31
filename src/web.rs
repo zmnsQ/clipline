@@ -4,9 +4,10 @@ use crate::{
     art::*,
     history::{Kind, Store},
     platform,
-    reference::controls::slider,
+    reference::{controls::slider, screens},
 };
 use egui::{ViewportCommand as View, *};
+use platform::desktop::Display;
 use std::time::Duration;
 mod crop;
 #[cfg(target_os = "macos")]
@@ -49,6 +50,15 @@ impl Pages {
         }
     }
 
+    pub fn displays_changed(&mut self, ctx: &Context, before: &[Display], after: &[Display]) {
+        for (index, page) in self.open.iter_mut().enumerate() {
+            if let Some(target) = screens::changed(ctx, before, after, page.work) {
+                page.recenter(target.work, index);
+                page.scale = target.scale;
+            }
+        }
+    }
+
     pub(super) fn request(&mut self, id: u64) {
         self.requested = Some(id);
     }
@@ -78,9 +88,11 @@ impl Pages {
             if let Some(page) = self.open.iter_mut().find(|v| v.id == id) {
                 page.focus = true;
             } else {
-                let work = platform::desktop::work_area(frame, root);
-                self.open
-                    .push(Page::new(id, i.text.trim(), work, self.open.len()));
+                let (work, scale) = screens::initial(root, frame);
+                let mut page = Page::new(id, i.text.trim(), work, self.open.len());
+                page.scale = scale;
+                page.reposition = cfg!(windows) || screens::to_window(root, scale) != 1.;
+                self.open.push(page);
             }
         }
         self.open.retain_mut(|page| page.show(root, hide));
@@ -95,11 +107,12 @@ struct Page {
     focus: bool,
     reposition: bool,
     work: Rect,
+    scale: f32,
     preview: Rect,
     region: Option<Rect>,
     choose: Option<crop::Selection>,
     anchor: Pos2,
-    move_start: Option<(Pos2, Pos2)>,
+    move_start: Option<Vec2>,
     zoom: f32,
     opacity: f32,
     shown: [f32; 2],
@@ -152,6 +165,7 @@ impl Page {
             focus: true,
             reposition: false,
             work,
+            scale: 1.,
             preview: constrain(Rect::from_center_size(origin, size), work),
             region: None,
             choose: None,
@@ -235,7 +249,56 @@ impl Page {
             }
         }
     }
+    // Keep a local grab offset instead of accumulating deltas in the
+    // coordinate system of the display where the drag began.
+    fn move_to(&mut self, point: Pos2, grab: Vec2, work: Rect, scale: f32) {
+        let pinned = self.pinned();
+        if !screens::same(self.work, work) || self.scale != scale {
+            self.recenter(work, 0);
+            self.scale = scale;
+        }
+        self.move_start = Some(grab);
+        if pinned {
+            self.anchor = point - grab;
+        } else {
+            self.preview = Rect::from_min_size(point - grab, self.preview.size());
+        }
+    }
+
+    fn move_window(&mut self, ctx: &Context, drag: &Response) {
+        if drag.dragged() || drag.drag_stopped() {
+            let grab = self.move_start.or_else(|| {
+                let point = ctx.input(|i| i.pointer.press_origin())?;
+                Some(if self.pinned() {
+                    point - pos2(BAR.x * 0.5, -3.)
+                } else {
+                    point.to_vec2()
+                })
+            });
+            if let (Some(grab), Some(point)) = (grab, screen_pointer(ctx)) {
+                let (work, scale, point) = screens::drag(ctx, point, self.work, self.scale);
+                self.move_to(point, grab, work, scale);
+            }
+            if drag.drag_stopped() {
+                self.move_start = None;
+                self.preview = constrain(self.preview, self.work);
+                if let Some(region) = self.region {
+                    self.fit_anchor(region.size() * self.shown[0]);
+                }
+            }
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
     fn show(&mut self, root: &Context, hide: bool) -> bool {
+        let reposition = !hide && std::mem::take(&mut self.reposition);
+        if reposition
+            && !cfg!(target_os = "macos")
+            && let Some(display) =
+                screens::for_work(root, &platform::desktop::displays(root), self.work)
+        {
+            self.scale = display.scale;
+        }
         let title = format!("Clipline · 网页 {} · {}", std::process::id(), self.id);
         let pinned = self.pinned();
         self.motion(root);
@@ -246,7 +309,9 @@ impl Page {
             (r, r)
         };
         let surface = if pinned {
-            self.fit_anchor(clip.size());
+            if self.move_start.is_none() {
+                self.fit_anchor(clip.size());
+            }
             Rect::from_min_size(
                 self.anchor - vec2(clip.width() / 2., clip.height()),
                 clip.size(),
@@ -283,13 +348,14 @@ impl Page {
                 end = true;
                 return;
             }
-            if self.reposition {
-                // The builder may still contain the requested position after
-                // a native monitor change. Re-issue it once unconditionally.
+            let ratio = screens::to_window(ctx, self.scale);
+            if reposition {
                 ctx.send_viewport_cmd(View::Minimized(false));
-                ctx.send_viewport_cmd(View::OuterPosition(surface.min));
+            }
+            if reposition || ratio != 1. {
+                ctx.send_viewport_cmd(View::OuterPosition(surface.min * ratio));
             } else if let Some(pos) = pos {
-                origin = pos;
+                origin = pos / ratio;
             }
             if std::mem::take(&mut self.focus) {
                 ctx.send_viewport_cmd(View::Minimized(false));
@@ -338,9 +404,13 @@ impl Page {
             return !end;
         }
         if !pinned && let Some(sel) = &mut self.choose {
-            if let Some(done) =
-                sel.paint(root, self.id, clip.translate(origin.to_vec2()), clip.size())
-            {
+            if let Some(done) = sel.paint(
+                root,
+                self.id,
+                clip.translate(origin.to_vec2()),
+                clip.size(),
+                self.scale,
+            ) {
                 editor = Some(done);
             }
             if let Some(accept) = editor {
@@ -352,9 +422,8 @@ impl Page {
                 root.request_repaint();
             }
         } else if pinned {
-            end = self.controls(root);
+            end = self.controls(root, reposition);
         }
-        self.reposition = false;
         !end
     }
 
@@ -447,24 +516,16 @@ impl Page {
         let drag = ui
             .interact(field, ui.id().with("move-web"), Sense::drag())
             .on_hover_cursor(CursorIcon::Grab);
-        if drag.dragged()
-            && let Some(point) = screen_pointer(ui.ctx())
-        {
-            let (start, origin) = *self.move_start.get_or_insert((point, self.preview.min));
-            self.preview = constrain(
-                Rect::from_min_size(origin + (point - start), self.preview.size()),
-                self.work,
-            );
-            ui.ctx().request_repaint_of(ViewportId::ROOT);
-        }
-        if drag.drag_stopped() {
-            self.move_start = None;
-        }
+        self.move_window(ui.ctx(), &drag);
         hot("x", w - 25., "关闭网页")
     }
 }
 fn screen_pointer(ctx: &Context) -> Option<Pos2> {
-    ctx.input(|i| Some(i.viewport().inner_rect?.min + i.pointer.interact_pos()?.to_vec2()))
+    platform::desktop::reference_drag(ctx)
+        .map(|(p, _)| p)
+        .or_else(|| {
+            ctx.input(|i| Some(i.viewport().inner_rect?.min + i.pointer.interact_pos()?.to_vec2()))
+        })
 }
 fn pill(ui: &Ui, r: Rect, glyph: &str, label_text: &str, main: bool) -> bool {
     let res = area(ui, ("web-button", label_text), r, "");
@@ -483,15 +544,16 @@ fn pill(ui: &Ui, r: Rect, glyph: &str, label_text: &str, main: bool) -> bool {
 }
 
 impl Page {
-    fn controls(&mut self, root: &Context) -> bool {
+    fn controls(&mut self, root: &Context, reposition: bool) -> bool {
         let id = ViewportId::from_hash_of(("web-bar", self.id));
         let bar = Rect::from_center_size(self.anchor + vec2(0., BAR.y * 0.5 + 3.), BAR);
         let view = window("晾剪 · 网页贴控制", bar, true)
             .with_active(false)
             .with_transparent(true);
         root.show_viewport_immediate(id, view, |ctx, _| {
-            if self.reposition {
-                ctx.send_viewport_cmd(View::OuterPosition(bar.min));
+            let ratio = screens::to_window(ctx, self.scale);
+            if reposition || ratio != 1. {
+                ctx.send_viewport_cmd(View::OuterPosition(bar.min * ratio));
             }
             let mut close = ctx.input(|i| i.viewport().close_requested());
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
@@ -512,15 +574,7 @@ impl Page {
                         p.circle_filled(at(x) + vec2(0., y), 1.45, SUB);
                     }
                 }
-                if grip.dragged()
-                    && let Some(p) = screen_pointer(ctx)
-                {
-                    let (start, origin) = *self.move_start.get_or_insert((p, self.anchor));
-                    self.anchor = origin + (p - start);
-                }
-                if grip.drag_stopped() {
-                    self.move_start = None;
-                }
+                self.move_window(ctx, &grip);
                 let button = |glyph, x, tip| {
                     tool(
                         ui,
@@ -627,13 +681,45 @@ impl Browser {
 mod tests {
     use super::*;
     #[test]
+    fn preview_and_web_clip_follow_the_grab_and_recover_on_unplug() {
+        let ctx = Context::default();
+        let old = [
+            screens::monitor("main", rect(0., 0., 1440., 900.)),
+            screens::monitor("left", rect(-1800., -200., 1800., 1080.)),
+        ];
+        let mut page = Page::new(1, "https://example.org/", old[0].work, 0);
+        let pointer = pos2(-1200., -35.);
+        let grab = vec2(231., 20.);
+        page.move_to(pointer, grab, old[1].work, 1.);
+        assert_eq!(page.preview.min + grab, pointer);
+        assert_eq!(page.work, old[1].work);
+        let region = rect(14., 12., 200., 120.);
+        page.commit(region);
+        let grip = vec2(20. - BAR.x * 0.5, 28.);
+        page.move_to(pos2(417., 520.), grip, old[0].work, 1.);
+        assert_eq!(page.anchor + grip, pos2(417., 520.));
+        assert_eq!(page.region, Some(region));
+        page.move_to(pos2(-875., 511.), grip, old[1].work, 1.);
+        let mut pages = Pages {
+            open: vec![page],
+            ..Default::default()
+        };
+        pages.displays_changed(&ctx, &old, &old[..1]);
+        let page = &pages.open[0];
+        assert_eq!(page.work, old[0].work);
+        assert_eq!(page.region, Some(region));
+        assert!(page.move_start.is_none() && page.reposition && page.pinned());
+        assert!(page.work.contains_rect(page.preview));
+    }
+
+    #[test]
     fn recenter_moves_the_clip_and_its_controls_without_replacing_the_page() {
         let from = rect(-1440., 27., 1440., 827.);
         let work = rect(0., 25., 1280., 754.);
         let mut pin = Page::new(1, "https://www.bilibili.com/", from, 0);
         let region = rect(100., 76., 211., 148.);
         pin.commit(region);
-        pin.move_start = Some((from.center(), pin.anchor));
+        pin.move_start = Some(vec2(13., 21.));
         pin.zoom = 1.4;
         pin.opacity = 72.;
         pin.shown = [pin.zoom, pin.opacity];

@@ -1,5 +1,5 @@
-//! The line and pet share the work-area origin, textures and simulation.
-//! Allocate a second native surface only while their window levels differ.
+//! One simulation with a second native surface only while the pet and
+//! line have different stacking levels or live on different monitors.
 use super::*;
 
 pub(super) fn pet_level(data: &Library, summoned: bool, picker: bool) -> Option<WindowLevel> {
@@ -26,6 +26,15 @@ impl Desk {
     }
 
     pub(super) fn companion_level(&self, data: &Library) -> Option<WindowLevel> {
+        if data.immersive && self.screens.split() {
+            return Some(if data.pet_on_top {
+                WindowLevel::AlwaysOnTop
+            } else if self.picker {
+                WindowLevel::Normal
+            } else {
+                WindowLevel::AlwaysOnBottom
+            });
+        }
         let line_only = self.summon.active();
         #[cfg(any(target_os = "macos", test))]
         let line_only = line_only && !self.revealing_desktop;
@@ -89,6 +98,9 @@ impl App {
                     .iter()
                     .any(|e| matches!(e, Event::WindowFocused(false)))
             })
+            // A window manager may briefly focus the transparent preview.
+            // Keep the original grab while the physical button is held.
+            && !(self.desk.screens.native.len()>1 && desktop::window_drag(ctx).is_some_and(|(_,down)|down))
         {
             self.desk.grab = None;
             self.desk.check_at = 0.;
@@ -129,12 +141,31 @@ impl App {
         hovering: bool,
         target: &[delivery::Target],
     ) {
-        let work = self.desk.work_rect(root);
+        let work = self.desk.pet_work_rect(root);
+        let split = self.desk.screens.split();
+        let mut projected = Vec::new();
+        let target = if split && !target.is_empty() {
+            let screens = &self.desk.screens;
+            let line = &screens.native[screens.line];
+            let pet = &screens.native[screens.pet];
+            let ratio = screens::units(line, root) / screens::units(pet, root);
+            let delta = (line.work.min - pet.work.min) / screens::units(pet, root);
+            projected.extend(target.iter().map(|t| {
+                let rect =
+                    Rect::from_min_max(t.rect.min * ratio + delta, t.rect.max * ratio + delta);
+                delivery::Target { rect, ..*t }
+            }));
+            projected.as_slice()
+        } else {
+            target
+        };
         // Window managers can keep an inset even on an undecorated window.
         // Keep both sets of input coordinates anchored to the same client.
         let origin = root
             .input(|i| i.viewport().inner_rect)
-            .filter(|r| (r.width() - work.width()).abs() < 2. && r.min.distance(work.min) < 70.)
+            .filter(|r| {
+                !split && (r.width() - work.width()).abs() < 2. && r.min.distance(work.min) < 70.
+            })
             .map_or(work.min, |r| r.min);
         let id = ViewportId::from_hash_of("clipline-companion");
         let window = ViewportBuilder::default()
@@ -150,13 +181,31 @@ impl App {
             .with_position(origin)
             .with_inner_size(vec2(work.width(), self.desk.pet_height.max(1.)));
         root.show_viewport_immediate(id, window, |ctx, _| {
+            // In particular, a newly mapped X11 window may be shifted back
+            // toward the primary monitor by a visibility constraint.
+            if let Some(actual) = ctx.input(|i| i.viewport().inner_rect) {
+                let desired = self
+                    .desk
+                    .screens
+                    .native
+                    .get(self.desk.screens.pet)
+                    .filter(|_| split)
+                    .map_or(origin, |s| s.work.min / desktop::scale(ctx));
+                if actual.min.distance(desired) > 1.5 {
+                    ctx.send_viewport_cmd(View::OuterPosition(desired));
+                }
+                let size = vec2(work.width(), self.desk.pet_height.max(1.));
+                if (actual.size() - size).length() > 1.5 {
+                    ctx.send_viewport_cmd(View::InnerSize(size));
+                }
+            }
             let (drag, dropped) = desktop::incoming(ctx);
             if self.desk.pet_hover != drag {
                 self.desk.pet_hover = drag;
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
             let pointer = (!dropped.is_empty())
-                .then(|| desktop::pointer(frame, ctx))
+                .then(|| self.desk.pet_window.as_ref().and_then(|w| w.pointer(ctx)))
                 .flatten()
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
             self.surface_input(ctx, dropped, pointer, pet, true);

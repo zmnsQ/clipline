@@ -1,5 +1,6 @@
 mod crop;
-use super::native;
+mod screens;
+use super::{desktop, native};
 use crate::editor::Gesture;
 use crate::editor::quick::{Finish, Quick};
 
@@ -27,34 +28,19 @@ use std::time::{Duration, Instant};
 
 const TITLE: &str = "晾剪 · 选择截图区域";
 
-pub(super) struct Snapshot {
-    pub source: native::Display,
-    pub position: Pos2,
-    pub size: Vec2,
-    pub image: RgbaImage,
-}
-
 pub struct Selection {
+    surfaces: Vec<screens::Surface>,
+    active: usize,
     pixels: RgbaImage,
-    source: native::Display,
     pending: Option<(Request, Instant)>,
-    fallback: Option<TextureHandle>,
-    window: ViewportBuilder,
     crop: crop::Crop,
     quick: Quick,
-    #[cfg(target_os = "macos")]
-    display: Rect,
-    #[cfg(target_os = "macos")]
-    placed: bool,
 }
 
 impl Selection {
     // X11 without a compositor cannot blend transparent windows. Only
     // this development fallback needs a full-screen texture.
-    fn fallback(ctx: &Context, image: &RgbaImage) -> Option<TextureHandle> {
-        if !cfg!(target_os = "linux") || !super::desktop::clips_drawing() {
-            return None;
-        }
+    fn fallback(ctx: &Context, image: &RgbaImage) -> TextureHandle {
         let max_side = ctx.input(|i| i.max_texture_side as u32);
         let longest = image.width().max(image.height());
         let scaled;
@@ -70,57 +56,50 @@ impl Selection {
         } else {
             image
         };
-        Some(ctx.load_texture(
+        ctx.load_texture(
             "capture",
             ColorImage::from_rgba_unmultiplied(
                 [preview.width() as usize, preview.height() as usize],
                 preview.as_raw(),
             ),
             TextureOptions::LINEAR,
-        ))
+        )
     }
 
     pub fn start(ctx: &Context) -> Result<Self, String> {
-        // The initial native pixels are for the magnifier and mosaic preview
-        // only. The compositor keeps playing the real desktop underneath.
-        let snapshot = native::snapshot()?;
-        let fallback = Self::fallback(ctx, &snapshot.image);
-        let zoom = if cfg!(target_os = "linux") {
-            ctx.pixels_per_point()
-        } else {
-            ctx.zoom_factor()
-        };
-        let window = ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_position((snapshot.position.to_vec2() / zoom).to_pos2())
-            .with_inner_size(snapshot.size / zoom)
-            .with_resizable(false)
-            .with_decorations(false)
-            .with_titlebar_shown(false)
-            .with_transparent(true)
-            .with_taskbar(false)
-            .with_active(true)
-            .with_always_on_top();
-        // AppKit must receive the full display frame and level before ordering
-        // the overlay in. A standard floating window sits underneath the Dock.
         #[cfg(target_os = "macos")]
-        let window = window
-            .with_visible(false)
-            .with_minimize_button(false)
-            .with_has_shadow(false);
+        native::authorize_capture()?;
+        let displays = desktop::native_displays();
+        if displays.is_empty() {
+            return Err("无法读取当前显示器".into());
+        }
+        let active = screens::at(displays.iter().map(|d| d.full), screens::pointer(ctx))
+            .or_else(|| displays.iter().position(|d| d.primary))
+            .unwrap_or(0);
+        // Keep only one native lens buffer, regardless of the display count.
+        let pixels = native::read_screen(&displays[active])?;
+        let mut surfaces: Vec<_> = displays
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| screens::Surface::new(ctx, d, i, i == active))
+            .collect();
+        if cfg!(target_os = "linux") && desktop::clips_drawing() {
+            for (i, surface) in surfaces.iter_mut().enumerate() {
+                surface.fallback = Some(if i == active {
+                    Self::fallback(ctx, &pixels)
+                } else {
+                    Self::fallback(ctx, &native::read_screen(&surface.display)?)
+                });
+            }
+        }
         ctx.request_repaint();
         Ok(Self {
-            pixels: snapshot.image,
-            source: snapshot.source,
+            surfaces,
+            active,
+            pixels,
             pending: None,
-            fallback,
-            window,
             crop: crop::Crop::default(),
             quick: Quick::default(),
-            #[cfg(target_os = "macos")]
-            display: Rect::from_min_size(snapshot.position, snapshot.size),
-            #[cfg(target_os = "macos")]
-            placed: false,
         })
     }
 
@@ -140,20 +119,63 @@ impl Selection {
             // especially on 4K and Retina monitors.
             let dimensions = self.pixels.dimensions();
             self.pixels = RgbaImage::default();
-            self.fallback = None;
-            let pixels = match native::read_screen(self.source) {
+            self.surfaces[self.active].fallback = None;
+            let pixels = match native::read_screen(&self.surfaces[self.active].display) {
                 Ok(image) if image.dimensions() == dimensions => image,
                 Ok(_) => return Some(Capture::Failed("显示器分辨率已变化，请重新截图".into())),
                 Err(err) => return Some(Capture::Failed(err)),
             };
             return Some(request.finish(pixels, &mut self.quick));
         }
-        let (cancel, capture) =
+        let (mut cancel, mut capture) =
             ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
-        let result = ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("clipline-region"),
-            self.window.clone(),
-            |overlay, _| {
+        if self.surfaces.len() > 1 && self.crop.area.is_some() && !self.crop.adjusting() {
+            // A settled selection owns its monitor until commit or cancel.
+            // Release the other surfaces and their GPU resources immediately.
+            self.surfaces.swap(0, self.active);
+            self.surfaces.truncate(1);
+            self.active = 0;
+        }
+        if self.surfaces.len() > 1 {
+            if self.crop.area.is_none()
+                && let Some(index) = screens::at(
+                    self.surfaces.iter().map(|s| s.display.full),
+                    screens::pointer(ctx),
+                )
+                && index != self.active
+            {
+                self.active = index;
+                self.pixels = RgbaImage::default();
+                self.pixels = match native::read_screen(&self.surfaces[index].display) {
+                    Ok(image) => image,
+                    Err(err) => return Some(Capture::Failed(err)),
+                };
+                self.quick = Quick::default();
+                ctx.send_viewport_cmd_to(self.surfaces[index].id, ViewportCommand::Focus);
+            }
+            // Keyboard focus may still be on the monitor where the shortcut
+            // was invoked. Route Enter/Escape before drawing the active one.
+            for (index, surface) in self.surfaces.iter_mut().enumerate() {
+                if index == self.active {
+                    continue;
+                }
+                ctx.show_viewport_immediate(surface.id, surface.window.clone(), |overlay, _| {
+                    surface.prepare(overlay, false);
+                    surface.background(overlay, overlay.screen_rect());
+                    overlay.input(|i| {
+                        cancel |= i.viewport().close_requested()
+                            || i.key_pressed(Key::Escape)
+                            || i.pointer.secondary_clicked();
+                        capture |= i.key_pressed(Key::Enter);
+                    });
+                    #[cfg(windows)]
+                    crate::graphics::present(overlay, true);
+                });
+            }
+        }
+        let current = &self.surfaces[self.active];
+        let result =
+            ctx.show_viewport_immediate(current.id, current.window.clone(), |overlay, _| {
                 let action = self.draw(overlay, cancel, capture);
                 if action.is_some() {
                     overlay.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -161,8 +183,12 @@ impl Selection {
                 #[cfg(windows)]
                 crate::graphics::present(overlay, true);
                 action
-            },
-        )?;
+            })?;
+        for (i, surface) in self.surfaces.iter().enumerate() {
+            if i != self.active {
+                ctx.send_viewport_cmd_to(surface.id, ViewportCommand::Visible(false));
+            }
+        }
         ctx.request_repaint();
         match result {
             Err(()) => Some(Capture::Cancelled),
@@ -194,43 +220,23 @@ impl Selection {
                 crop: (0, 0, self.pixels.width(), self.pixels.height()),
             }));
         }
-        #[cfg(target_os = "macos")]
-        if !self.placed {
-            self.placed = true;
-            let moved = native::place_selection(TITLE, self.display);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.request_repaint_of(ViewportId::ROOT);
-            if moved {
-                // Input was sampled before the native resize. Leave this frame
-                // clear and use the new viewport geometry on the very next one.
-                return None;
-            }
+        let surface = &mut self.surfaces[self.active];
+        if !surface.prepare(ctx, true) {
+            return None;
         }
-        ctx.set_cursor_icon(CursorIcon::Crosshair);
         let rect = ctx.screen_rect();
-        #[cfg(target_os = "macos")]
         let image_rect = preview_bounds(
-            self.display,
-            ctx.zoom_factor(),
+            surface.display.full,
+            desktop::scale(ctx),
             ctx.input(|i| i.viewport().inner_rect),
             rect.min,
         );
-        #[cfg(not(target_os = "macos"))]
-        let image_rect = rect;
         let paint = ctx.layer_painter(LayerId::background());
-        if let Some(texture) = &self.fallback {
-            paint.image(
-                texture.id(),
-                image_rect,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            // Give clear areas a hit-testable alpha on layered windows.
-            paint.rect_filled(rect, 0, Color32::from_black_alpha(1));
-        }
+        surface.background(ctx, image_rect);
         let mut gesture = ctx.input(Gesture::read);
+        if gesture.press.is_some() && !ctx.input(|i| i.focused) {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         let screen = rect.intersect(image_rect);
         if screen.width() < 2. || screen.height() < 2. {
             return None;
@@ -334,9 +340,8 @@ pub(super) fn cocoa_origin(display: Rect, primary_top: f32) -> Pos2 {
 // A constrained overlay is a viewport onto the display, not a scaled copy.
 // Only the origin can shift; the full image retains its native point size.
 // Use this same mapping to draw the preview and crop the original pixels.
-#[cfg(any(target_os = "macos", test))]
-fn preview_bounds(display: Rect, zoom: f32, window: Option<Rect>, local_origin: Pos2) -> Rect {
-    let display = display / zoom;
+fn preview_bounds(display: Rect, scale: f32, window: Option<Rect>, local_origin: Pos2) -> Rect {
+    let display = display / scale;
     display.translate(local_origin - window.map_or(display.min, |w| w.min))
 }
 

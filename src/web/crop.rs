@@ -146,6 +146,7 @@ impl Selection {
         id: u64,
         screen: Rect,
         source: Vec2,
+        scale: f32,
     ) -> Option<bool> {
         let view = window("晾剪 · 选择网页区域", screen, true)
             .with_transparent(true)
@@ -154,6 +155,10 @@ impl Selection {
             ViewportId::from_hash_of(("web-choose", id)),
             view,
             |ctx, _| {
+                let ratio = screens::to_window(ctx, scale);
+                if ratio != 1. {
+                    ctx.send_viewport_cmd(View::OuterPosition(screen.min * ratio));
+                }
                 let bounds = Rect::from_min_size(Pos2::ZERO, source);
                 let p = ctx.layer_painter(LayerId::background());
                 let mut cursor = CursorIcon::Crosshair;

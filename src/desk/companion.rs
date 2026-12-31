@@ -261,8 +261,13 @@ fn release_point(events: &[Event]) -> Option<Pos2> {
     })
 }
 
-fn drag_position(ctx: &Context, frame: &eframe::Frame) -> Option<Pos2> {
+fn drag_position(
+    ctx: &Context,
+    frame: &eframe::Frame,
+    window: Option<&desktop::Companion>,
+) -> Option<Pos2> {
     ctx.input(|i| release_point(&i.events))
+        .or_else(|| window.and_then(|w| w.pointer(ctx)))
         .or_else(|| desktop::pointer(frame, ctx))
         .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
 }
@@ -291,7 +296,7 @@ impl App {
         }
         let animated = motion::enabled(ctx);
         let now = self.clock;
-        let size = self.desk.area.map_or(ui.max_rect().size(), |r| r.size());
+        let size = self.desk.pet_work_rect(ctx).size();
         let elapsed = |time: Option<f64>| time.map_or(f32::INFINITY, |then| (now - then) as f32);
         let visible = c + if animated && !drag {
             play::fetch(c, size.x, elapsed(self.desk.play), self.desk.destination).run
@@ -343,7 +348,7 @@ impl App {
         if self.desk.grab.is_some() {
             self.desk.toolbar = Toolbar::default();
             self.desk.reminder = None;
-            let mouse = drag_position(ctx, frame);
+            let mouse = drag_position(ctx, frame, self.desk.pet_window.as_ref());
             if let Some(placed) = self.hold_pet(p, size, mouse, hits) {
                 c = placed;
             } else {
@@ -375,7 +380,7 @@ impl App {
         let playing = game < play::DURATION;
         if self.desk.aim {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
-            if let Some(cursor) = drag_position(ctx, frame) {
+            if let Some(cursor) = drag_position(ctx, frame, self.desk.pet_window.as_ref()) {
                 self.desk.destination = Some(cursor.clamp(
                     pos2(85., 149.),
                     (size - vec2(85., 52.)).max(vec2(85., 149.)).to_pos2(),
@@ -875,8 +880,8 @@ impl App {
                             self.desk.destination = None;
                             self.desk.check_at = 0.;
                         }
-                        Control::Summon => self.desk.summon_line(ctx),
-                        Control::Fold if self.desk.folded => self.desk.summon_line(ctx),
+                        Control::Summon => self.desk.call_to_pet(ctx),
+                        Control::Fold if self.desk.folded => self.desk.call_to_pet(ctx),
                         Control::Fold => {
                             self.desk.picker = false;
                             self.desk.summon = summon::Summon::Idle;
@@ -1166,7 +1171,7 @@ impl App {
             rgb(0x13796e),
         );
         if raise.clicked() && self.desk.picker {
-            self.desk.summon_line(ctx);
+            self.desk.call_to_pet(ctx);
         }
         let can_jump = motion::enabled(ctx) && !self.store.data.pet_still && !self.desk.folded;
         if can_jump {

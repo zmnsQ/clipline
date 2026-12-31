@@ -413,6 +413,53 @@ mod tests {
     }
 
     #[test]
+    fn text_and_link_lift_from_both_list_and_hanging_cards_without_a_click() {
+        for (id, row) in [(2, TEXT), (3, pos2(25., 204.))] {
+            let ctx = setup();
+            let end = row + vec2(80., 0.);
+            frame(&ctx, 0.1, vec![button(row, true)]);
+            assert!(
+                matches!(frame(&ctx,0.2, vec![Event::PointerMoved(end)]), Some(Lift(i)) if i==id)
+            );
+            assert!(frame(&ctx, 0.3, vec![button(end, false)]).is_none());
+
+            let ctx = Context::default();
+            crate::art::init(&ctx);
+            let art = test_art(&ctx);
+            let mut item = test_items().remove(id as usize - 1);
+            item.text = if id == 2 {
+                "第一行\n第二行"
+            } else {
+                "https://example.org"
+            }
+            .into();
+            let r = rect(30., 72., 244., 208.);
+            let card = tile(&item, &art, r);
+            let paint = |time, events| {
+                let mut op = None;
+                let _ = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            op = card.hang(ui, &mut vec![]);
+                        });
+                    },
+                );
+                op
+            };
+            let end = r.center() + vec2(84., 0.);
+            paint(0., vec![]);
+            paint(0.1, vec![button(r.center(), true)]);
+            assert!(matches!(paint(0.2,vec![Event::PointerMoved(end)]),Some(Lift(i)) if i==id));
+            assert!(paint(0.3, vec![button(end, false)]).is_none());
+        }
+    }
+
+    #[test]
     fn controls_and_drag_take_priority_over_preview() {
         let ctx = setup();
         frame(&ctx, 0.1, click(SHOT));

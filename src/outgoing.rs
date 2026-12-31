@@ -1,6 +1,11 @@
 //! The peg opens before the OS takes control. OLE runs a nested modal loop,
 //! AppKit and Xdnd complete asynchronously. Both come back through Finish.
-use crate::{App, history::Export, motion, platform::drag};
+use crate::{
+    App,
+    history::{Drag, Export},
+    motion,
+    platform::drag,
+};
 use egui::{Context, CursorIcon, Key, PointerButton};
 use raw_window_handle::HasWindowHandle;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -22,7 +27,8 @@ struct Session {
 }
 enum Phase {
     Lift(f64),
-    Native(Export, Receiver<bool>),
+    // Only a file-backed session needs to keep an export alive.
+    Native(Option<Export>, Receiver<bool>),
     Return(f64, f32),
 }
 
@@ -137,17 +143,25 @@ impl App {
                         tx,
                         ctx: ctx.clone(),
                     };
-                    let result = self.store.export(s.id).and_then(|payload| {
+                    let result = self.store.drag(s.id).and_then(|payload| {
                         if !self.outgoing.source.pressed() {
                             return Ok(None);
                         }
-                        self.outgoing
-                            .source
-                            .start(handle, secondary, payload.path(), done)?;
-                        Ok(Some(payload))
+                        let source = &mut self.outgoing.source;
+                        let file = match payload {
+                            Drag::Text(text) => {
+                                source.start_text(handle, secondary, text, done)?;
+                                None
+                            }
+                            Drag::File(file) => {
+                                source.start(handle, secondary, file.path(), done)?;
+                                Some(file)
+                            }
+                        };
+                        Ok(Some(Phase::Native(file, rx)))
                     });
                     match result {
-                        Ok(Some(payload)) => {
+                        Ok(Some(native)) => {
                             ctx.stop_dragging();
                             #[cfg(target_os = "macos")]
                             {
@@ -157,7 +171,7 @@ impl App {
                                     self.outgoing.release = true;
                                 }
                             }
-                            s.phase = Phase::Native(payload, rx);
+                            s.phase = native;
                         }
                         other => {
                             if let Err(reason) = other {
@@ -175,7 +189,9 @@ impl App {
                     Err(TryRecvError::Empty) => s.phase = Phase::Native(payload, rx),
                     result => {
                         ctx.stop_dragging();
-                        if result == Ok(true) {
+                        if result == Ok(true)
+                            && let Some(payload) = payload
+                        {
                             if matches!(payload, Export::Staged(_)) {
                                 self.outgoing.cleanup = self.outgoing.cleanup.min(now + 3602.);
                             }

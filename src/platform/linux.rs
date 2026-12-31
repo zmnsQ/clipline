@@ -1,5 +1,5 @@
 //! Native X11 fallback for development and testing.
-use super::selection::Snapshot;
+use super::desktop::Display;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -61,23 +61,36 @@ pub fn private_entry() -> bool {
     false
 }
 
-pub(super) type Display = u32;
-
-pub(super) fn read_screen(source: Display) -> Result<image::RgbaImage, String> {
-    let snapshot = snapshot()?;
-    if snapshot.source != source {
-        return Err("显示器已切换，请重新截图".into());
-    }
-    Ok(snapshot.image)
-}
-
-pub fn snapshot() -> Result<Snapshot, String> {
+pub(super) fn read_screen(display: &Display) -> Result<image::RgbaImage, String> {
     let (conn, index) = x11rb::connect(None).map_err(|e| e.to_string())?;
     let setup = conn.setup();
     let screen = &setup.roots[index];
-    let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
+    // RandR monitors are subrectangles of one virtual root. Reading the
+    // entire root here would scale the other outputs into this overlay.
+    let area = display.full;
+    let (x, y) = (area.left().round() as i32, area.top().round() as i32);
+    let (w, h) = (area.width().round() as u16, area.height().round() as u16);
+    if screen.root != display.native_id
+        || !area.is_positive()
+        || x < 0
+        || y < 0
+        || x > i16::MAX.into()
+        || y > i16::MAX.into()
+        || x + i32::from(w) > i32::from(screen.width_in_pixels)
+        || y + i32::from(h) > i32::from(screen.height_in_pixels)
+    {
+        return Err("显示器布局已变化，请重新截图".into());
+    }
     let result = conn
-        .get_image(ImageFormat::Z_PIXMAP, screen.root, 0, 0, w, h, !0)
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            screen.root,
+            x as i16,
+            y as i16,
+            w,
+            h,
+            !0,
+        )
         .map_err(|e| e.to_string())
         .and_then(|cookie| cookie.reply().map_err(|e| e.to_string()));
     let mut pixels = result?.data;
@@ -90,10 +103,5 @@ pub fn snapshot() -> Result<Snapshot, String> {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
-    Ok(Snapshot {
-        source: screen.root,
-        position: egui::Pos2::ZERO,
-        size: egui::vec2(w as f32, h as f32),
-        image: image::RgbaImage::from_raw(w.into(), h.into(), pixels).ok_or("截图失败")?,
-    })
+    image::RgbaImage::from_raw(w.into(), h.into(), pixels).ok_or_else(|| "截图失败".into())
 }

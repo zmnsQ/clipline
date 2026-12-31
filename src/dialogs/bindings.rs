@@ -55,7 +55,7 @@ impl BindingsPanel {
         true
     }
 
-    fn listen(&mut self, app: &mut App, action: Option<Action>) {
+    pub(super) fn listen(&mut self, app: &mut App, action: Option<Action>) {
         self.listening = action;
         self.blurred = None;
         self.feedback = None;

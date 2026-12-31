@@ -20,6 +20,7 @@ mod lift;
 mod metrics;
 mod perch;
 mod play;
+mod screens;
 pub(crate) mod string;
 mod summon;
 pub(crate) mod tug;
@@ -36,6 +37,7 @@ fn landing_delay(index: usize) -> f32 {
 const SETTLED: f32 = LAND + 0.85;
 pub(super) const GUTTER: f32 = 202.;
 struct Window {
+    scale: f32,
     origin: Pos2,
     size: Vec2,
     maximized: bool,
@@ -62,6 +64,8 @@ impl Parcel {
 }
 #[derive(Default)]
 pub(super) struct Desk {
+    pub(crate) screens: screens::Screens,
+    pet_work: Option<Rect>,
     saved: Option<Window>,
     level: Option<WindowLevel>,
     refresh_level: bool,
@@ -117,6 +121,8 @@ pub(super) struct Desk {
     aim: bool,
     destination: Option<Pos2>,
     grab: Option<lift::Lift>,
+    crossing: Option<lift::Crossing>,
+    pending_perch: Option<(f32, carry::Pose, Vec2)>,
     surface_height: f32,
     area: Option<Rect>,
     check_at: f64,
@@ -174,7 +180,10 @@ impl Desk {
     }
 
     fn pet_center(&self, normalized: Option<[f32; 2]>) -> Pos2 {
-        let size = self.area.map_or(vec2(1340., HEIGHT), |r| r.size());
+        let size = self
+            .pet_work
+            .or(self.area)
+            .map_or(vec2(1340., HEIGHT), |r| r.size());
         self.home(size, normalized)
     }
 
@@ -185,7 +194,7 @@ impl Desk {
     }
 
     fn pet_area(&self, ctx: &Context) -> Rect {
-        let work = self.work_rect(ctx);
+        let work = self.pet_work_rect(ctx);
         Rect::from_min_size(work.min, self.pet_space(work.size()))
     }
 
@@ -216,17 +225,32 @@ impl Desk {
         base + self.devices.extra + if self.media_space { 52. } else { 0. }
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
-        let work = desktop::work_area(frame, ctx);
+        let displays = &self.screens;
+        let surface = |i| {
+            displays
+                .native
+                .get(i)
+                .map(|s: &desktop::Display| s.in_context(ctx).for_surface(ctx))
+        };
+        let work = surface(displays.line)
+            .map(|s| s.work)
+            .unwrap_or_else(|| desktop::work_area(frame, ctx));
+        let pet_monitor = surface(displays.pet);
+        let pet_work = pet_monitor.as_ref().map_or(work, |s| s.work);
+        self.pet_work = Some(pet_work);
         #[cfg(target_os = "macos")]
         {
-            self.dock_height = desktop::dock_height(frame, ctx);
+            self.dock_height = pet_monitor.map_or_else(
+                || desktop::dock_height(frame, ctx),
+                |s| (s.full.bottom() - s.work.bottom()).max(0.),
+            );
         }
-        let extent = self.pet_space(work.size()).y;
+        let extent = self.pet_space(pet_work.size()).y;
         let height =
             if self.editing || self.grab.is_some() || self.aim || self.destination.is_some() {
                 extent - 1.
             } else {
-                let home = self.home(work.size(), pet);
+                let home = self.home(pet_work.size(), pet);
                 (self.life.travel_bottom(home) + self.bottom_margin().max(142.))
                     .max(if self.picker { PICKER_SPACE } else { 0. })
                     .ceil()
@@ -242,7 +266,9 @@ impl Desk {
         // The extra viewport follows the same work-area origin. The line
         // needs no full-height buffer just because the pet moved downstairs.
         self.pet_height = height;
-        let height = if self.separate && !self.editing {
+        let height = if self.screens.split() && self.editing {
+            work.height() - 1.
+        } else if self.separate && !self.editing {
             let extra = if self.visits.extended() || self.tug.held() {
                 169.
             } else {
@@ -254,7 +280,11 @@ impl Desk {
         };
         if self.area != Some(work) || self.surface_height != height {
             ctx.send_viewport_cmd(View::InnerSize(vec2(work.width(), height)));
-            ctx.send_viewport_cmd(View::OuterPosition(work.min));
+            let origin = displays
+                .native
+                .get(displays.line)
+                .map_or(work.min, |s| s.work.min / desktop::scale(ctx));
+            ctx.send_viewport_cmd(View::OuterPosition(origin));
             self.area = Some(work);
             self.surface_height = height;
             ctx.request_repaint();
@@ -269,6 +299,22 @@ impl Desk {
         editing: bool,
     ) {
         let active = data.immersive;
+        self.sync_screens(ctx, data);
+        if let Some((x, pose, speed)) = self.pending_perch.take()
+            && active
+            && self.rope_reachable(data)
+            && let Some(work) = self.area
+        {
+            self.visits.place(
+                ctx.input(|i| i.time),
+                work.width(),
+                x,
+                pose.at,
+                pose.angle,
+                speed,
+                data.pet.min(3),
+            );
+        }
         let numbers = active
             && data.quota_numbers
             && data
@@ -348,9 +394,11 @@ impl Desk {
             ctx.stop_dragging();
         }
         if active && self.saved.is_none() {
+            let scale = desktop::scale(ctx);
             let prev = ctx.input(|i| {
                 let v = i.viewport();
                 Window {
+                    scale,
                     origin: v
                         .outer_rect
                         .or(v.inner_rect)
@@ -388,6 +436,7 @@ impl Desk {
             self.picker = false;
             self.parcel = None;
             self.area = None;
+            self.pet_work = None;
             self.watch = Default::default();
             self.idle = Default::default();
             self.life = life::Life::default();
@@ -411,7 +460,9 @@ impl Desk {
             ctx.send_viewport_cmd(View::Resizable(true));
             ctx.send_viewport_cmd(View::MinInnerSize(vec2(850., 600.)));
             ctx.send_viewport_cmd(View::InnerSize(prev.size));
-            ctx.send_viewport_cmd(View::OuterPosition(prev.origin));
+            ctx.send_viewport_cmd(View::OuterPosition(
+                prev.origin * (prev.scale / desktop::scale(ctx)),
+            ));
             if prev.maximized {
                 ctx.send_viewport_cmd(View::Maximized(true));
             }
@@ -435,11 +486,20 @@ impl Desk {
                     self.hit = HitTest::default();
                 }
                 if let Some(work) = self.area
-                    && ctx
-                        .input(|i| i.viewport().inner_rect)
-                        .is_some_and(|r| r.min.distance(work.min) > 1.)
+                    && let Some(rect) = ctx.input(|i| i.viewport().inner_rect)
                 {
-                    ctx.send_viewport_cmd(View::OuterPosition(work.min));
+                    let origin = self
+                        .screens
+                        .native
+                        .get(self.screens.line)
+                        .map_or(work.min, |s| s.work.min / desktop::scale(ctx));
+                    let size = vec2(work.width(), self.surface_height);
+                    if rect.min.distance(origin) > 1. {
+                        ctx.send_viewport_cmd(View::OuterPosition(origin));
+                    }
+                    if (rect.size() - size).length() > 1.5 {
+                        ctx.send_viewport_cmd(View::InnerSize(size));
+                    }
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(at - now));
@@ -603,6 +663,7 @@ impl App {
             hits.push(rect);
         }
         self.desk.hit.update(frame, ctx, &hits);
+        self.desk.draw_crossing(ctx, self.store.data.pet.min(3));
     }
 
     fn desktop(&mut self, ui: &mut Ui, frame: &eframe::Frame) -> Vec<Rect> {
@@ -616,7 +677,7 @@ impl App {
             ctx.input(|i| i.pointer.hover_pos())
         };
         self.surface_input(&ctx, dropped, pointer, pet_pos, !self.desk.separate);
-        let hovering = hovering || self.desk.pet_hover;
+        let hovering = (hovering && !self.desk.screens.split()) || self.desk.pet_hover;
         let mut hits = vec![];
         let mut op = None;
         let mut targets = Vec::new();
@@ -999,7 +1060,10 @@ impl App {
         }
         if let Some(level) = self.desk.companion_level(&self.store.data) {
             self.pet_surface(&ctx, frame, level, pet_pos, hovering, &targets);
-            if level == WindowLevel::AlwaysOnBottom && !self.desk.editing {
+            if level == WindowLevel::AlwaysOnBottom
+                && !self.desk.editing
+                && !self.desk.screens.split()
+            {
                 self.desk.toolbar.yield_buttons(&mut hits, &ctx);
             }
         } else {

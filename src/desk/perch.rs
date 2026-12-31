@@ -659,7 +659,8 @@ impl Desk {
     /// An independent floating companion must not rest on a background line.
     /// A temporary lift only counts once the OS has focused the line.
     pub(super) fn rope_reachable(&self, data: &Library) -> bool {
-        !data.pet_on_top || data.desktop_on_top || self.summon == summon::Summon::Focused
+        !self.screens.split()
+            && (!data.pet_on_top || data.desktop_on_top || self.summon == summon::Summon::Focused)
     }
 
     /// Reserve one explicit command during the OS focus transfer. Never
@@ -681,8 +682,8 @@ impl Desk {
             // swallow an immediate J or Shift+J.
             self.pat = None;
             if self.folded || !supported {
-                if self.folded || !self.summon.active() {
-                    self.summon_line(ctx);
+                if self.screens.split() || self.folded || !self.summon.active() {
+                    self.call_to_pet(ctx);
                 }
                 self.visits.waiting_for_line = Some((call, now + 1.5));
                 return None;
@@ -749,7 +750,10 @@ impl App {
         let mut recall = false;
         if let Some(visit) = &mut self.desk.visits.visit {
             let at = self.desk.visits.picture.map_or(home, |p| p.at);
-            let pointer = self.desk.watch.sample(ctx, area, at);
+            let pointer = self
+                .desk
+                .watch
+                .sample(ctx, area, at, self.desk.screens.pet_scale(ctx));
             let drag_near =
                 !pulling && pointer.is_some_and(|s| s.drag && s.down && s.pos.distance(at) < 216.);
             let permitted = visit.allowed(&self.store.data);
@@ -920,6 +924,16 @@ impl App {
             ctx.request_repaint();
         }
         ground
+    }
+}
+
+impl Visits {
+    pub(super) fn reset_surface(&mut self) {
+        *self = Self {
+            waiting_for_line: self.waiting_for_line.take(),
+            request: self.request.take(),
+            ..Default::default()
+        };
     }
 }
 

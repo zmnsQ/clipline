@@ -8,6 +8,8 @@ use std::{
 };
 
 pub(crate) mod controls;
+pub(crate) mod screens;
+use platform::desktop::Display;
 
 #[derive(Default)]
 pub(super) struct Pins {
@@ -22,13 +24,36 @@ impl Pins {
 
     pub fn recenter(&mut self, ctx: &Context, work: Rect) -> Vec<Rect> {
         let mut occupied = Vec::with_capacity(self.open.len());
+        let scale = screens::for_work(ctx, &platform::desktop::displays(ctx), work)
+            .map_or_else(|| screens::native_scale(ctx), |d| d.scale);
         for (id, photo) in &self.open {
             let mut photo = photo.lock().unwrap();
+            photo.scale = scale;
             photo.recenter(work, &occupied);
             occupied.push(photo.occupied());
             ctx.request_repaint_of(ViewportId::from_hash_of(("reference", id)));
         }
         occupied
+    }
+
+    pub fn displays_changed(&mut self, ctx: &Context, before: &[Display], after: &[Display]) {
+        let mut occupied = Vec::new();
+        let mut moving = Vec::new();
+        for (id, entry) in &self.open {
+            let photo = entry.lock().unwrap();
+            if let Some(target) = screens::changed(ctx, before, after, photo.work) {
+                moving.push((id, entry, target));
+            } else {
+                occupied.push(photo.occupied());
+            }
+        }
+        for (id, entry, target) in moving {
+            let mut photo = entry.lock().unwrap();
+            photo.scale = target.scale;
+            photo.recenter(target.work, &occupied);
+            occupied.push(photo.occupied());
+            ctx.request_repaint_of(ViewportId::from_hash_of(("reference", id)));
+        }
     }
 
     pub fn show(
@@ -52,10 +77,10 @@ impl Pins {
             } else {
                 match store.image(id, false) {
                     Ok(rgba) => {
-                        let work = platform::desktop::work_area(frame, ctx);
+                        let (work, scale) = screens::initial(ctx, frame);
                         // A pin can fill one screen. Don't keep a print-size
                         // texture alive when it cannot reveal more detail.
-                        let px = work.size() * ctx.pixels_per_point();
+                        let px = work.size() * (scale * ctx.zoom_factor());
                         let resized;
                         let displayed = if rgba.width() as f32 > px.x || rgba.height() as f32 > px.y
                         {
@@ -77,7 +102,9 @@ impl Pins {
                         } else {
                             0.
                         };
-                        let photo = Photo::new(image, work, top, &occupied);
+                        let mut photo = Photo::new(image, work, top, &occupied);
+                        photo.scale = scale;
+                        photo.relocate = cfg!(windows) || screens::to_window(ctx, scale) != 1.;
                         self.open.push((id, Arc::new(Mutex::new(photo))));
                     }
                     Err(e) => result = Err((desktop, e)),
@@ -128,6 +155,7 @@ struct Photo {
     // Only these two shapes participate in native hit testing.
     surface: Rect,
     work: Rect,
+    scale: f32,
     // Local fixed point and normalized point on the photo used for zoom.
     anchor: Pos2,
     pivot: Vec2,
@@ -291,6 +319,7 @@ impl Photo {
             image,
             surface,
             work,
+            scale: 1.,
             anchor: foot,
             pivot: vec2(0.5, 1.),
             pill_x: foot.x,
@@ -459,22 +488,25 @@ impl Photo {
         // Stop at the last motion before mouse-up, even if the same frame
         // contains more hovering. A lost release outside the view also ends
         // the grab. Never accumulate the window's own motion as a mouse delta.
+        let ratio = screens::to_window(ctx, self.scale);
         let pointer = if released || !held || live.is_some_and(|(_, down)| !down) {
             self.grab = None;
-            motion.map(|p| self.surface.min + p.to_vec2())
+            motion.map(|p| self.surface.min * ratio + p.to_vec2())
         } else {
             ctx.set_cursor_icon(CursorIcon::Grabbing);
             live.map(|(p, _)| p)
-                .or_else(|| motion.map(|p| self.surface.min + p.to_vec2()))
+                .or_else(|| motion.map(|p| self.surface.min * ratio + p.to_vec2()))
         };
         let Some(pointer) = pointer else { return };
-        if let Some(work) = platform::desktop::reference_work(ctx, pointer) {
-            self.work = work;
-        }
+        let (work, scale, pointer) = screens::drag(ctx, pointer, self.work, self.scale);
+        self.work = work;
+        self.scale = scale;
         let target = self.place_drag(pointer - grab, picture.size());
         if (target - self.surface.min).abs().max_elem() * ctx.pixels_per_point() >= 0.5 {
             self.surface = Rect::from_min_size(target, self.surface.size());
-            ctx.send_viewport_cmd(View::OuterPosition(target));
+            ctx.send_viewport_cmd(View::OuterPosition(
+                target * screens::to_window(ctx, self.scale),
+            ));
         }
     }
 
@@ -493,13 +525,14 @@ impl Photo {
                 i.pointer.primary_down(),
             )
         });
+        let ratio = screens::to_window(ctx, self.scale);
         let relocating = std::mem::take(&mut self.relocate);
         if relocating {
             ctx.send_viewport_cmd(View::Minimized(false));
-            ctx.send_viewport_cmd(View::OuterPosition(self.surface.min));
+            ctx.send_viewport_cmd(View::OuterPosition(self.surface.min * ratio));
             ctx.request_repaint();
         } else if let Some(r) = actual.filter(|r| r.is_positive()) {
-            self.surface = Rect::from_min_size(r.min, self.surface.size());
+            self.surface = Rect::from_min_size(r.min / ratio, self.surface.size());
         }
         let id = ctx.viewport_id().0;
         let mut input = ctx.input_mut(Input::read);
@@ -688,6 +721,38 @@ mod tests {
             assert!(r.center().distance(anchor) < 1.);
         }
         assert_eq!(bounds(work, anchor, wide), first);
+    }
+
+    #[test]
+    fn unplug_only_recovers_references_owned_by_the_lost_display() {
+        let ctx = Context::default();
+        let old = [
+            screens::monitor("main", rect(0., 0., 1440., 900.)),
+            screens::monitor("left", rect(-1920., 0., 1920., 1080.)),
+        ];
+        let mut pins = Pins::default();
+        for (index, display) in old.iter().enumerate() {
+            let image = ctx.load_texture(
+                "pin",
+                ColorImage::filled([300, 180], WHITE),
+                TextureOptions::LINEAR,
+            );
+            let mut photo = Photo::new(image, display.work, 0., &[]);
+            let size = photo.surface.size();
+            let origin = photo.place_drag(
+                display.work.right_bottom() + vec2(800., 800.),
+                photo.initial,
+            );
+            photo.surface = Rect::from_min_size(origin, size);
+            pins.open.push((index as u64, Arc::new(Mutex::new(photo))));
+        }
+        let original = pins.open[0].1.lock().unwrap().occupied();
+        assert!(!old[0].work.contains_rect(original));
+        pins.displays_changed(&ctx, &old, &old[..1]);
+        assert_eq!(pins.open[0].1.lock().unwrap().occupied(), original);
+        let recovered = pins.open[1].1.lock().unwrap();
+        assert!(old[0].work.contains_rect(recovered.occupied()));
+        assert!(recovered.relocate);
     }
 
     #[test]

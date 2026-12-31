@@ -131,8 +131,7 @@ impl Watch {
         zone.at_line
     }
 
-    pub fn sample(&mut self, ctx: &Context, work: Rect, pet: Pos2) -> Option<Sample> {
-        let scale = super::desktop::scale(ctx);
+    pub fn sample(&mut self, ctx: &Context, work: Rect, pet: Pos2, scale: f32) -> Option<Sample> {
         let mut zone = self.shared(ctx).lock().unwrap();
         zone.pet = (work.min + pet.to_vec2()) * scale;
         zone.radius = 280. * scale;

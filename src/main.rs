@@ -258,57 +258,6 @@ impl App {
             }
         }
     }
-    fn import(&mut self, path: &std::path::Path) {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let success = if path.is_dir() {
-            let Some(dir) = path.to_str().filter(|s| history::local_file(s).is_some()) else {
-                self.error("请拖入可访问的本地文件夹");
-                return;
-            };
-            self.change(|s| {
-                s.add_file(dir);
-            })
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-        {
-            if path.metadata().is_ok_and(|m| m.len() > 2_000_000) {
-                self.error("文本文件不能超过 2 MB");
-                return;
-            }
-            match std::fs::read_to_string(path) {
-                Ok(text) if !text.trim().is_empty() => self.add_text(text, 1),
-                _ => {
-                    self.error("请选择非空的 UTF-8 文本文件");
-                    false
-                }
-            }
-        } else {
-            match image::open(path) {
-                Ok(img) => self
-                    .add_image(&img.into_rgba8(), Kind::Image, name)
-                    .is_some(),
-                Err(_) => {
-                    let Some(path) = path.to_str().filter(|s| history::local_file(s).is_some())
-                    else {
-                        self.error("请拖入可访问的本地文件或文件夹");
-                        return;
-                    };
-                    self.change(|s| {
-                        s.add_file(path);
-                    })
-                }
-            }
-        };
-        if success {
-            self.show_latest();
-            self.message("已添加到晾衣绳");
-        }
-    }
     fn save_file(&mut self, image: &RgbaImage) {
         self.export_png(image);
     }
@@ -370,7 +319,7 @@ impl App {
                 }
                 Event::Sticky => self.stickies.create(),
                 Event::Show => self.open_library(ctx, true),
-                Event::Summon => self.summon_line(ctx),
+                Event::Summon => self.summon_here(ctx),
                 #[cfg(any(windows, target_os = "macos"))]
                 Event::Menu(action) => self.system_menu(ctx, frame, action),
                 Event::Capture => self.capture(ctx, frame),
@@ -608,7 +557,7 @@ impl eframe::App for App {
         self.web
             .show(ctx, frame, &self.store, self.toolbox.simulating());
         if self.store.data.immersive {
-            self.toolbox.show(ctx, self.desk.work_rect(ctx));
+            self.toolbox.show(ctx, self.desk.pet_work_rect(ctx));
         } else {
             self.toolbox.leave_desktop();
         }

@@ -274,19 +274,16 @@ pub struct Tile<'a> {
 impl Tile<'_> {
     fn body(&self, ui: &Ui, r: Rect) -> Response {
         let key = ("card-body", self.entry.id);
-        if self.entry.kind.image() || self.entry.kind == Kind::File {
-            ui.interact(r, ui.id().with(key), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::Grab)
-                .on_hover_text(if self.entry.kind.image() {
-                    "双击置顶 · 右键更多操作 · 拖到聊天或文件夹"
-                } else {
-                    "双击查看详情 · 拖到聊天或文件夹"
-                })
-        } else if self.entry.kind == Kind::Sticky {
-            area(ui, key, r, "双击移到桌面 · 右键更多操作")
-        } else {
-            area(ui, key, r, "")
-        }
+        let hint = match self.entry.kind {
+            Kind::Sticky => return area(ui, key, r, "双击移到桌面 · 右键更多操作"),
+            Kind::Text => "双击查看详情 · 拖到输入框插入文字",
+            Kind::Link => "双击预览网页 · 拖到输入框插入链接",
+            Kind::Image | Kind::Shot => "双击置顶 · 右键更多操作 · 拖到聊天或文件夹",
+            Kind::File => "双击查看详情 · 拖到聊天或文件夹",
+        };
+        ui.interact(r, ui.id().with(key), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::Grab)
+            .on_hover_text(hint)
     }
     pub fn row(&self, ui: &Ui) -> Option<Operation> {
         let Tile {
@@ -561,7 +558,7 @@ impl Tile<'_> {
         } else if e.is_code() {
             code_card(p, rot, r, e)
         } else if e.kind == Kind::Text {
-            op = note(ui, rot, r, e)
+            op = note(ui, rot, r, e).or(op);
         }
         if (e.kind.image() || e.kind == Kind::File) && lift > 0.001 && pull <= 0. {
             let mut hint = p.clone();

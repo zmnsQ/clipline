@@ -176,6 +176,10 @@ pub struct Library {
     pub pet: u8,
     #[serde(default)]
     pub pet_position: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pet_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_display: Option<String>,
     #[serde(default)]
     pub pet_still: bool,
     #[serde(default = "default_enabled")]
@@ -281,6 +285,8 @@ impl Default for Library {
             transparent_compat: false,
             pet: 0,
             pet_position: None,
+            pet_display: None,
+            line_display: None,
             pet_still: false,
             auto_perch_play: true,
             auto_perch_sleep: true,
@@ -565,6 +571,19 @@ impl Store {
         }
         next
     }
+    // Text is offered directly to the native drag session, never as a
+    // filename or a clipboard write. Preserve whitespace and line endings.
+    pub fn drag(&self, id: u64) -> Result<Drag<'_>, String> {
+        let item = self.data.find(id).ok_or("这条记录已被移除")?;
+        if matches!(item.kind, Kind::Text | Kind::Link) {
+            if item.text.is_empty() || item.text.contains('\0') {
+                return Err("无法拖出空文本或包含空字符的文本".into());
+            }
+            return Ok(Drag::Text(&item.text));
+        }
+        self.export(id).map(Drag::File)
+    }
+
     pub fn export(&self, id: u64) -> Result<Export, String> {
         let item = self.data.find(id).ok_or("这条记录已被移除")?;
         if item.kind == Kind::File {
@@ -579,7 +598,7 @@ impl Store {
                 });
         }
         if !item.kind.image() {
-            return Err("仅图片、截图和文件支持拖出".into());
+            return Err("这张卡片无法作为文件拖出".into());
         }
         self.export_png(item)
             .map(Export::Staged)
@@ -643,6 +662,11 @@ impl Store {
         let img = image::load_from_memory(bytes)?;
         Ok(if thumb { img.thumbnail(560, 560) } else { img }.into_rgba8())
     }
+}
+
+pub enum Drag<'a> {
+    Text(&'a str),
+    File(Export),
 }
 
 pub enum Export {
@@ -741,6 +765,24 @@ mod tests {
         assert_eq!(db.data.items[0].text, "keep");
         assert!(db.data.items[1].sample);
         assert!(db.image(1, true).is_ok());
+    }
+
+    #[test]
+    fn text_drags_preserve_exact_unicode_and_never_create_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("db")).unwrap();
+        for text in [
+            "  第一行\r\n第二行 🪁  \n",
+            "https://example.org/中文?q=1#test",
+            "fn main() {\n    go();\n}",
+        ] {
+            store.data.add_text(text.into(), 0);
+            let id = store.data.items[0].id;
+            assert!(matches!(store.drag(id), Ok(Drag::Text(s)) if s==text));
+        }
+        store.data.add_text("before\0after".into(), 0);
+        assert!(store.drag(store.data.items[0].id).is_err());
+        assert!(!store.root.join("outgoing").exists());
     }
 
     #[test]

@@ -1,15 +1,15 @@
-//! Xdnd file source for the X11 build. winit keeps its implicit button grab:
+//! Xdnd source for the X11 build. winit keeps its implicit button grab:
 //! querying the root pointer also works during a grab and lets winit receive
 //! the matching release. Only XdndSelection is owned, never CLIPBOARD.
+use super::Payload;
 use raw_window_handle::RawWindowHandle;
 use std::{
-    path::Path,
     thread,
     time::{Duration, Instant},
 };
 use x11rb::{
     CURRENT_TIME, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         shape::{ConnectionExt as _, SK, SO},
@@ -20,10 +20,12 @@ use x11rb::{
 };
 
 x11rb::atom_manager! {
+    #[cfg_attr(test, derive(Default))]
     Atoms: Cookie {
         XdndAware, XdndEnter, XdndLeave, XdndPosition, XdndStatus, XdndDrop,
         XdndFinished, XdndActionCopy, XdndActionList, XdndSelection, TARGETS,
         uri: b"text/uri-list",
+        UTF8_STRING, utf8: b"text/plain;charset=utf-8", plain: b"text/plain",
         pid: b"_NET_WM_PID",
     }
 }
@@ -52,35 +54,60 @@ impl Source {
         })
     }
 
-    pub fn start(
+    pub(super) fn start_payload(
         &mut self,
         handle: RawWindowHandle,
         _secondary: bool,
-        path: &Path,
+        payload: Payload<'_>,
         done: super::Finish,
     ) -> Result<(), String> {
         let owner = match handle {
             RawWindowHandle::Xlib(h) => h.window as Window,
             RawWindowHandle::Xcb(h) => h.window.get(),
-            _ => return Err("需要 X11 窗口才能拖出文件".into()),
+            _ => return Err("需要 X11 窗口才能拖出".into()),
         };
-        let url = if path.is_dir() {
-            url::Url::from_directory_path(path)
-        } else {
-            url::Url::from_file_path(path)
-        }
-        .map_err(|_| "无法识别文件路径")?;
-        let uri = format!("{url}\r\n");
+        let (data, kind) = encode(payload)?;
         thread::Builder::new()
             .name("clipline-xdnd".into())
             .spawn(move || {
-                let success = Drag::new(owner)
-                    .and_then(|drag| drag.run(uri.as_bytes()))
+                let success = Drag::new(owner, kind)
+                    .and_then(|drag| drag.run(data.as_bytes()))
                     .unwrap_or(false);
                 done.finish(success);
             })
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+enum Kind {
+    File,
+    Text,
+}
+
+fn encode(payload: Payload<'_>) -> Result<(String, Kind), String> {
+    Ok(match payload {
+        Payload::File(path) => {
+            let url = if path.is_dir() {
+                url::Url::from_directory_path(path)
+            } else {
+                url::Url::from_file_path(path)
+            }
+            .map_err(|_| "无法识别文件路径")?;
+            (format!("{url}\r\n"), Kind::File)
+        }
+        Payload::Text(text) => (text.to_owned(), Kind::Text),
+    })
+}
+
+impl Kind {
+    // XdndEnter carries up to three inline types. Keep the advertised list
+    // identical to the formats subsequently served through XdndSelection.
+    fn formats(self, a: &Atoms) -> [Atom; 3] {
+        match self {
+            Self::File => [a.uri, NONE, NONE],
+            Self::Text => [a.UTF8_STRING, a.utf8, a.plain],
+        }
     }
 }
 
@@ -90,11 +117,12 @@ struct Drag {
     owner: Window,
     source: Window,
     atoms: Atoms,
+    formats: [Atom; 3],
     escape: Option<usize>,
 }
 
 impl Drag {
-    fn new(owner: Window) -> XResult<Self> {
+    fn new(owner: Window, kind: Kind) -> XResult<Self> {
         let (conn, index) = x11rb::connect(None)?;
         let screen = &conn.setup().roots[index];
         let root = screen.root;
@@ -150,6 +178,7 @@ impl Drag {
             root,
             owner,
             source,
+            formats: kind.formats(&atoms),
             atoms,
             escape,
         })
@@ -221,7 +250,7 @@ impl Drag {
         Ok(())
     }
 
-    fn selection(&self, req: SelectionRequestEvent, uri: &[u8]) -> XResult<bool> {
+    fn selection(&self, req: SelectionRequestEvent, data: &[u8]) -> XResult<bool> {
         let a = &self.atoms;
         let mut property = if req.property == NONE {
             req.target
@@ -231,16 +260,29 @@ impl Drag {
         let to = req.requestor;
         if req.selection != a.XdndSelection || self.ours(to) {
             property = NONE;
-        } else if req.target == a.uri {
-            self.conn
-                .change_property8(PropMode::REPLACE, to, property, a.uri, uri)?;
+        } else if req.target != NONE && self.formats.contains(&req.target) {
+            // A long Unicode selection may exceed a single X11 request.
+            // Append all chunks before notifying the receiving application.
+            let limit = self.conn.maximum_request_bytes().saturating_sub(32).max(1);
+            let mut mode = PropMode::REPLACE;
+            for chunk in data.chunks(limit) {
+                self.conn
+                    .change_property8(mode, to, property, req.target, chunk)?;
+                mode = PropMode::APPEND;
+            }
         } else if req.target == a.TARGETS {
+            let [first, second, third] = self.formats;
+            let targets = [a.TARGETS, first, second, third];
             self.conn.change_property32(
                 PropMode::REPLACE,
                 to,
                 property,
                 AtomEnum::ATOM,
-                &[a.TARGETS, a.uri],
+                if second == NONE {
+                    &targets[..2]
+                } else {
+                    &targets
+                },
             )?;
         } else {
             property = NONE;
@@ -257,10 +299,10 @@ impl Drag {
         self.conn
             .send_event(false, to, EventMask::NO_EVENT, event)?;
         self.conn.flush()?;
-        Ok(property != NONE && req.target == a.uri)
+        Ok(property != NONE && req.target != a.TARGETS)
     }
 
-    fn run(&self, uri: &[u8]) -> XResult<bool> {
+    fn run(&self, data: &[u8]) -> XResult<bool> {
         let c = &self.conn;
         let a = &self.atoms;
         let start = Instant::now();
@@ -283,7 +325,7 @@ impl Drag {
                     Event::Expose(_) => self.draw()?,
                     Event::SelectionClear(_) => return Ok(false),
                     Event::SelectionRequest(req) if target != NONE => {
-                        served |= self.selection(req, uri)?
+                        served |= self.selection(req, data)?
                     }
                     Event::ClientMessage(e) if e.window == self.source && e.format == 32 => {
                         let data = e.data.as_data32();
@@ -331,7 +373,8 @@ impl Drag {
                     sent = None;
                     accepted = None;
                     if target != NONE {
-                        self.send(target, a.XdndEnter, [version << 24, a.uri, 0, 0])?;
+                        let [first, second, third] = self.formats;
+                        self.send(target, a.XdndEnter, [version << 24, first, second, third])?;
                     }
                 }
                 let xy = (p.root_x as u16 as u32) << 16 | p.root_y as u16 as u32;
@@ -380,5 +423,28 @@ impl Drag {
             self.send(target, a.XdndLeave, [0; 4])?;
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdnd_does_not_turn_a_link_into_a_uri_list_or_add_newlines_to_text() {
+        let atoms = Atoms {
+            uri: 1,
+            UTF8_STRING: 2,
+            utf8: 3,
+            plain: 4,
+            ..Default::default()
+        };
+        let text = "  https://example.com/资料\n最后一行 🌈  ";
+        let (data, kind) = encode(Payload::Text(text)).unwrap();
+        assert_eq!(kind.formats(&atoms), [2, 3, 4]);
+        assert_eq!(data, text);
+        let (data, kind) = encode(Payload::File(std::path::Path::new("/tmp/a #1.pdf"))).unwrap();
+        assert_eq!(kind.formats(&atoms), [1, NONE, NONE]);
+        assert_eq!(data, "file:///tmp/a%20%231.pdf\r\n");
     }
 }

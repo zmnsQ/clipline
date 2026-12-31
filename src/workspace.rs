@@ -94,6 +94,7 @@ pub(super) struct Windows {
     focus: bool,
     search: bool,
     bounds: Option<Rect>,
+    bounds_scale: f32,
     recover_library: Option<Rect>,
     #[cfg(windows)]
     corners: platform::desktop::LibraryCorners,
@@ -183,7 +184,7 @@ impl App {
                 self.recover_desktop(ctx, frame, true);
             }
             Summon => {
-                self.summon_line(ctx);
+                self.summon_here(ctx);
                 // The system menu is also the recovery route when neither
                 // desktop surface is reachable. Leave an open editor alone.
                 #[cfg(target_os = "macos")]
@@ -225,16 +226,23 @@ impl App {
         frame: &eframe::Frame,
         from_tray: bool,
     ) {
-        let work = platform::desktop::window_drag(ctx)
-            .and_then(|(point, _)| platform::desktop::work_at(ctx, point))
+        let index = self.desk.screens.cursor(ctx).unwrap_or(0);
+        let chosen = self.desk.screens.native.get(index);
+        let work = chosen
+            .map(|s| s.in_context(ctx).for_surface(ctx).work)
             .unwrap_or_else(|| platform::desktop::work_area(frame, ctx));
+        let pet_display = chosen.filter(|d| !d.primary).map(|s| s.id.clone());
+        self.desk.screens.summon_to(index);
         if from_tray {
             self.windows.recover_library = Some(work);
         }
         let mut occupied = self.pins.recenter(ctx, work);
         self.web.recenter(work, &mut occupied);
         self.stickies.recenter(work, &mut occupied);
-        if self.store.data.pet_position.is_none() || self.change(|s| s.pet_position = None) {
+        if self.change(|s| {
+            s.pet_position = None;
+            s.pet_display = pet_display;
+        }) {
             self.desk.reset_position(self.clock);
             self.message("桌面内容已复位");
         }
@@ -411,6 +419,7 @@ impl App {
         {
             self.edit_shot(editor::Editor::new(img, CJK));
         }
+        self.refresh_displays(ctx);
         self.native(ctx, frame);
         self.finish_drops(ctx);
         // Worker messages belong on the visible surface even before the
@@ -527,7 +536,15 @@ impl App {
 
     fn library_window(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let id = ViewportId::from_hash_of("clipline-library");
-        let work = self.desk.work_rect(ctx);
+        let work = self
+            .windows
+            .bounds
+            .and_then(|r| self.desk.screens.at(r.center() * self.windows.bounds_scale))
+            .and_then(|i| self.desk.screens.native.get(i))
+            .map_or_else(
+                || self.desk.work_rect(ctx),
+                |d| d.in_context(ctx).for_surface(ctx).work,
+            );
         let default_size = (work.size() - vec2(104., 256.))
             .min(vec2(1240., 812.))
             .max(vec2(850., 600.));
@@ -571,6 +588,7 @@ impl App {
             });
             if let Some(r) = bounds.filter(|r| r.width() >= 840. && r.height() >= 580.) {
                 self.windows.bounds = Some(r);
+                self.windows.bounds_scale = platform::desktop::scale(ctx);
             }
             if close {
                 // Preserve drafts even when the library is dismissed from the OS.
@@ -643,11 +661,10 @@ impl App {
             self.annotate(ctx);
         } else {
             if self.tools.dialog.is_none() {
-                for file in ctx.input(|i| i.raw.dropped_files.clone()) {
-                    if let Some(path) = file.path {
-                        self.import(&path);
-                    }
-                }
+                self.import_files(
+                    ctx,
+                    ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)),
+                );
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)

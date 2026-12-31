@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "clipline"
-version = "1.14.3"
+version = "1.15.0"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -327,6 +327,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "x11rb",
 ]

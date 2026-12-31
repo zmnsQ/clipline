@@ -8,6 +8,7 @@ pub(super) struct Lift {
     mirror: bool,
     caught: Option<f64>,
     last: Pos2,
+    previous: Option<usize>,
 }
 
 impl Lift {
@@ -17,6 +18,7 @@ impl Lift {
             mirror: false,
             caught: None,
             last: press,
+            previous: None,
         }
     }
 }
@@ -64,6 +66,7 @@ impl Desk {
                     mirror,
                     caught: Some(now),
                     last: press,
+                    previous: None,
                 },
                 ctx,
             );
@@ -142,13 +145,36 @@ impl App {
         let animate = motion::enabled(ctx);
         let free =
             animate && !self.store.data.pet_still && self.desk.rope_reachable(&self.store.data);
-        let down = ctx.input(|i| i.pointer.primary_down());
-        let hand = self.desk.grab.as_ref()?;
-        let pointer = mouse.unwrap_or(hand.last);
-        let size = self.desk.pet_space(size);
+        let screens = &self.desk.screens;
+        let global = (screens.native.len() > 1)
+            .then(|| desktop::window_drag(ctx))
+            .flatten()
+            .map(|(pt, held)| (pt * desktop::scale(ctx), held));
+        let down = global.map_or_else(|| ctx.input(|i| i.pointer.primary_down()), |(_, held)| held);
+        let target = global
+            .and_then(|(pt, _)| screens.at(pt))
+            .unwrap_or(screens.pet);
+        let crossed = target != screens.pet;
+        let display = screens.native.get(target);
+        let mut size = self.desk.pet_space(size);
+        let hand = self.desk.grab.as_mut()?;
+        let mut pointer = mouse.unwrap_or(hand.last);
+        if let (Some((pt, _)), Some(d)) = (global, display) {
+            let factor = screens::units(d, ctx);
+            pointer = ((pt - d.work.min) / factor).to_pos2();
+            if crossed {
+                size = d.work.size() / factor;
+                if cfg!(target_os = "macos") {
+                    size.y += (d.full.bottom() - d.work.bottom()) / factor;
+                }
+            }
+            let previous = hand.previous.replace(target).unwrap_or(screens.pet);
+            if previous != target {
+                hand.body.rebase(pointer - hand.last);
+            }
+        }
         let anchor = normalize(size, pointer - hand.body.offset());
         let home = position(size, anchor);
-        let hand = self.desk.grab.as_mut()?;
         hand.last = pointer;
         let width = ctx.screen_rect().width();
         if self
@@ -159,7 +185,18 @@ impl App {
         {
             self.desk.parcel = None;
         }
-        let spot = if free && !self.desk.folded && self.desk.parcel.is_none() {
+        let can_perch = if crossed {
+            animate
+                && !self.store.data.pet_still
+                && target == screens.line
+                && (!self.store.data.pet_on_top
+                    || self.store.data.desktop_on_top
+                    || self.desk.summon == summon::Summon::Focused)
+        } else {
+            free
+        };
+        let width = if crossed { size.x } else { width };
+        let spot = if can_perch && !self.desk.folded && self.desk.parcel.is_none() {
             perch_at(&self.desk.line, width, pointer)
         } else {
             None
@@ -174,9 +211,24 @@ impl App {
         };
         if !down {
             let speed = hand.body.velocity();
+            let display = display.map(|d| d.id.clone());
             self.desk.grab = None;
             self.desk.check_at = 0.;
             ctx.request_repaint();
+            ctx.request_repaint_of(ViewportId::ROOT);
+            if crossed || spot.is_none() {
+                self.change(|s| {
+                    s.pet_position = Some(anchor);
+                    s.pet_display = display;
+                });
+            }
+            if crossed {
+                self.desk.greeting = Some(now);
+                if let Some(x) = spot {
+                    self.desk.pending_perch = Some((x, pose, speed));
+                }
+                return None;
+            }
             if let Some(x) = spot {
                 self.desk
                     .visits
@@ -185,10 +237,22 @@ impl App {
             }
             self.desk.greeting = Some(now);
             self.desk.life.rest(home, now);
-            self.change(|s| s.pet_position = Some(anchor));
+
             return Some(home);
         }
         ctx.set_cursor_icon(CursorIcon::Grabbing);
+        if crossed && let Some(d) = display {
+            self.desk.crossing = Some(Crossing {
+                center: d.work.min + pose.at.to_vec2() * screens::units(d, ctx),
+                factor: screens::units(d, ctx),
+                pose,
+                mirror: hand.mirror,
+                animate,
+                perch: spot.is_some(),
+            });
+            ctx.request_repaint_of(ViewportId::ROOT);
+            return None;
+        }
         if let Some(x) = spot {
             guide(p, &self.desk.line, width, x, hits);
         }
@@ -242,6 +306,78 @@ impl App {
             hand.caught.map(|t| (now - t) as f32),
         );
         None
+    }
+}
+
+// Keep the pointer capture on its original native window. Only the small
+// transparent drawing surface follows the pointer to the other display.
+pub(super) struct Crossing {
+    center: Pos2,
+    factor: f32,
+    pose: carry::Pose,
+    mirror: bool,
+    animate: bool,
+    perch: bool,
+}
+
+impl Desk {
+    pub(super) fn draw_crossing(&mut self, root: &Context, kind: u8) {
+        let Some(crossing) = self.crossing.take() else {
+            return;
+        };
+        let id = ViewportId::from_hash_of("clipline-carry");
+        let mid = vec2(102., 134.);
+        let top_left = crossing.center - mid * crossing.factor;
+        let window = ViewportBuilder::default()
+            .with_title("Clipline · 拖动桌宠")
+            .with_position(top_left / crossing.factor)
+            .with_inner_size(vec2(204., 236.))
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_titlebar_shown(false)
+            .with_active(false)
+            .with_taskbar(false)
+            .with_mouse_passthrough(true)
+            .with_always_on_top();
+        root.show_viewport_immediate(id, window, |ctx, _| {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.grab = None;
+                self.check_at = 0.;
+                ctx.request_repaint_of(ViewportId::ROOT);
+                return;
+            }
+            let origin = top_left / desktop::scale(ctx);
+            if ctx
+                .input(|i| i.viewport().inner_rect)
+                .is_none_or(|r| r.min.distance(origin) > 1.)
+            {
+                ctx.send_viewport_cmd(View::OuterPosition(origin));
+            }
+            let p = ctx.layer_painter(LayerId::background());
+            let at = mid.to_pos2();
+            self.player.prepare(ctx, kind);
+            if crossing.animate {
+                self.player.carried(
+                    &p,
+                    kind,
+                    at,
+                    crossing.pose.angle,
+                    crossing.mirror,
+                    crossing.pose.paws,
+                );
+            } else {
+                self.player.still(&p, kind, at, 140., Default::default());
+            }
+            if crossing.perch {
+                let bubble = center(102., 26., 126., 30.);
+                p.rect_filled(bubble, 15, BLUE);
+                centered(&p, bubble.center(), "松手放上绳子", 13., WHITE);
+            }
+            #[cfg(windows)]
+            crate::graphics::present(ctx, true);
+        });
+        root.request_repaint_after(Duration::from_secs_f32(1. / 60.));
     }
 }
 

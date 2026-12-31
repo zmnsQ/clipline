@@ -6,8 +6,10 @@ use crate::{
     card::sticky_color,
     history::{Library, StickyData, Store, Task},
     motion, platform,
+    reference::screens,
 };
 use egui::{ViewportCommand as View, *};
+use platform::desktop::Display;
 use std::{
     collections::HashMap,
     io,
@@ -29,6 +31,8 @@ struct Paper {
     color: u8,
     thumbs: HashMap<u64, TextureHandle>,
     mounted: bool,
+    work: Rect,
+    scale: f32,
     relocate: Option<Rect>,
     focus: bool,
     focus_task: Option<usize>,
@@ -75,11 +79,32 @@ impl Notes {
     }
     pub fn recenter(&mut self, work: Rect, occupied: &mut Vec<Rect>) {
         for (index, paper) in self.papers.iter_mut().enumerate() {
+            paper.work = work;
             paper.data.position = None;
             let target = bounds(&paper.data, work, index);
             paper.relocate = Some(crate::workspace::recovery_slot(work, target, occupied));
         }
     }
+    pub fn displays_changed(&mut self, ctx: &Context, before: &[Display], after: &[Display]) {
+        let mut occupied = Vec::new();
+        for (index, paper) in self.papers.iter_mut().enumerate() {
+            if paper.mounted
+                && let Some(target) = screens::changed(ctx, before, after, paper.work)
+            {
+                if paper.data.display.as_deref() != Some(target.id.as_str()) {
+                    paper.data.position = None;
+                }
+                paper.work = target.work;
+                let r = bounds(&paper.data, target.work, index);
+                paper.relocate = Some(crate::workspace::recovery_slot(
+                    target.work,
+                    r,
+                    &mut occupied,
+                ));
+            }
+        }
+    }
+
     pub fn flush(&mut self, store: &mut Store) {
         for p in &mut self.papers {
             if store.data.find(p.id).is_some() && (p.modified.is_some() || p.data.is_blank(&p.text))
@@ -115,7 +140,7 @@ impl Notes {
         }
         let mut hung = false;
         let mut index = 0;
-        let mut work = None;
+        let mut displays = None;
         self.papers.retain_mut(|paper| {
             if store.data.find(paper.id).is_none() {
                 return false;
@@ -135,9 +160,31 @@ impl Notes {
                 } else {
                     WindowLevel::Normal
                 });
+            if !paper.mounted || paper.relocate.is_some() {
+                let displays = displays.get_or_insert_with(|| platform::desktop::displays(ctx));
+                let target = if paper.relocate.is_some() {
+                    screens::for_work(ctx, displays, paper.work)
+                } else {
+                    saved_display(ctx, displays, &paper.data)
+                        .or_else(|| screens::preferred(ctx, displays))
+                };
+                if let Some(target) = target {
+                    paper.work = target.work;
+                    paper.scale = target.scale;
+                    if paper.data.display.as_ref() != Some(&target.id) {
+                        paper.data.display = Some(target.id);
+                        paper.changed();
+                    }
+                } else if !paper.mounted {
+                    paper.work = platform::desktop::work_area(frame, ctx);
+                    paper.scale = screens::native_scale(ctx);
+                }
+            }
             if !paper.mounted {
-                let work = *work.get_or_insert_with(|| platform::desktop::work_area(frame, ctx));
-                let rect = bounds(&paper.data, work, index);
+                let rect = bounds(&paper.data, paper.work, index);
+                if cfg!(windows) || screens::to_window(ctx, paper.scale) != 1. {
+                    paper.relocate = Some(rect);
+                }
                 window = window
                     .with_active(paper.focus)
                     .with_position(rect.min)
@@ -159,6 +206,31 @@ impl Notes {
         });
         Ok(hung)
     }
+}
+
+// Sticky positions are persisted in the paper's own logical coordinates.
+// On mixed-DPI Windows displays these ranges may overlap. Prefer a known
+// display ID; legacy records fall back to the largest visible intersection.
+fn saved_display(ctx: &Context, displays: &[Display], note: &StickyData) -> Option<Display> {
+    let origin = Pos2::from(note.position?);
+    if let Some(id) = &note.display {
+        return displays
+            .iter()
+            .find(|d| &d.id == id)
+            .map(|d| d.for_surface(ctx));
+    }
+    let size = note.size.map(Vec2::from).unwrap_or(MIN);
+    let r = Rect::from_min_size(origin, size);
+    displays
+        .iter()
+        .map(|d| d.for_surface(ctx))
+        .filter(|d| d.work.intersect(r).is_positive())
+        .max_by(|a, b| {
+            a.work
+                .intersect(r)
+                .area()
+                .total_cmp(&b.work.intersect(r).area())
+        })
 }
 
 const MIN: Vec2 = vec2(302., 244.);
@@ -199,6 +271,8 @@ impl Paper {
             color: item.color,
             thumbs: HashMap::new(),
             mounted: false,
+            work: Rect::NOTHING,
+            scale: 1.,
             relocate: None,
             focus,
             focus_task: None,
@@ -246,7 +320,9 @@ impl Paper {
         if let Some(target) = self.relocate.take() {
             ctx.send_viewport_cmd(View::Minimized(false));
             ctx.send_viewport_cmd(View::InnerSize(target.size()));
-            ctx.send_viewport_cmd(View::OuterPosition(target.min));
+            ctx.send_viewport_cmd(View::OuterPosition(
+                target.min * screens::to_window(ctx, self.scale),
+            ));
             self.data.position = Some(target.min.into());
             self.data.size = Some(target.size().into());
             self.changed();
@@ -256,9 +332,20 @@ impl Paper {
             && s.y >= MIN.y - 1.
             && p.is_finite()
             && s.is_finite()
-            && (self.data.position != Some(p.into()) || self.data.size != Some(s.into()))
+            && (self.data.position != Some((p / screens::to_window(ctx, self.scale)).into())
+                || self.data.size != Some(s.into()))
         {
-            self.data.position = Some(p.into());
+            let center = p + s * 0.5;
+            if (!self.work.contains(center) || self.scale != screens::native_scale(ctx))
+                && let Some(target) = screens::at(ctx, &platform::desktop::displays(ctx), center)
+            {
+                self.work = target.work;
+                self.scale = target.scale;
+                self.data.display = Some(target.id);
+            }
+            // A monitor crossing may arrive one event before the native
+            // DPI change. Persist the origin in the destination's units.
+            self.data.position = Some((p / screens::to_window(ctx, self.scale)).into());
             self.data.size = Some(s.into());
             self.changed();
         }
@@ -308,6 +395,27 @@ mod tests {
         };
         assert_eq!(contents("周一\n", &note), "周一\n☑ 查资料\n☐ 画草稿");
     }
+    #[test]
+    fn sticky_respects_its_saved_monitor_including_legacy_positions() {
+        let ctx = Context::default();
+        let screens = [
+            screens::monitor("main", rect(0., 0., 1440., 900.)),
+            screens::monitor("other", rect(-1920., 0., 1920., 1080.)),
+        ];
+        let mut note = StickyData {
+            position: Some([-1050., 122.]),
+            ..Default::default()
+        };
+        let saved = saved_display(&ctx, &screens, &note).unwrap();
+        assert_eq!(saved.id, "other");
+        assert_eq!(bounds(&note, saved.work, 0).min, pos2(-1050., 122.));
+        assert!(saved_display(&ctx, &screens[..1], &note).is_none());
+        note.display = Some("other".into());
+        note.position = Some([1180., 222.]);
+        assert_eq!(saved_display(&ctx, &screens, &note).unwrap().id, "other");
+        assert!(saved_display(&ctx, &screens[..1], &note).is_none());
+    }
+
     #[test]
     fn sticky_reopens_in_the_current_work_area() {
         let work = rect(-1440., 26., 1440., 780.);

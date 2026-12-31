@@ -21,6 +21,8 @@ pub struct StickyData {
     pub images: Vec<u64>,
     pub desktop: bool,
     pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
     pub position: Option<[f32; 2]>,
     pub size: Option<[f32; 2]>,
 }

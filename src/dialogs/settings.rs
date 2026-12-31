@@ -1,10 +1,10 @@
 //! One persistent navigation surface for both library and desktop settings.
 use super::*;
 
-const LINKS: [(&str, &str, f32); 11] = [
-    ("通用", "settings-2", 89.),
-    ("晾衣绳", "panel-top", 126.),
-    ("快捷键", "keyboard", 163.),
+const LINKS: [(&str, &str, f32); 12] = [
+    ("通用", "settings-2", 76.),
+    ("晾衣绳", "panel-top", 108.),
+    ("快捷键", "keyboard", 140.),
     ("我的桌宠", "house", 225.),
     ("自动上绳", "move-up-right", 258.),
     ("AI 额度", "circle", 291.),
@@ -13,6 +13,7 @@ const LINKS: [(&str, &str, f32); 11] = [
     ("生活提醒", "clock-3", 390.),
     ("番茄钟", "history", 423.),
     ("USB 存储", "hard-drive", 456.),
+    ("多显示器", "", 172.),
 ];
 
 fn navigation(
@@ -48,7 +49,7 @@ fn navigation(
         INK,
     );
     label(p, at(128., 18.), "设置", 14., SUB);
-    for (title, y) in [("工作区", 57.), ("桌宠", 200.)] {
+    for (title, y) in [("工作区", 49.), ("桌宠", 200.)] {
         label(p, at(6., y), title, 12.5, DIM);
     }
     let mut result = None;
@@ -66,7 +67,11 @@ fn navigation(
             );
         }
         let ink = mix(mix(rgb(0x3d506e), BLUE, hot), WHITE, selected);
-        icon(p, glyph, c - vec2(65., 0.), 17., ink);
+        if i == 11 {
+            screens::monitors(p, c - vec2(65., 0.), ink);
+        } else {
+            icon(p, glyph, c - vec2(65., 0.), 17., ink);
+        }
         label(p, c - vec2(43., 0.), title, 15., ink);
         if i == active {
             p.circle_filled(c + vec2(69., 0.), 2.6, WHITE);
@@ -80,7 +85,7 @@ fn navigation(
         Rect::from_center_size(at(79., 501.), vec2(172., 36.)),
         acceleration,
     ) {
-        result = Some(11);
+        result = Some(12);
     }
     result
 }
@@ -93,8 +98,9 @@ impl App {
             Dialog::PetSettings(7) => 1,
             Dialog::Shortcuts(_) => 2,
             Dialog::PetSettings(8) => 10,
+            Dialog::PetSettings(9) => 11,
             Dialog::PetSettings(i) => 3 + *i,
-            Dialog::Rendering => 11,
+            Dialog::Rendering => 12,
             _ => unreachable!(),
         };
         if let Some(next) = navigation(ui, r, index, &self.art, self.graphics.acceleration) {
@@ -105,7 +111,8 @@ impl App {
                 1 => Dialog::PetSettings(7),
                 2 => Dialog::Shortcuts(BindingsPanel::default()),
                 10 => Dialog::PetSettings(8),
-                11 => Dialog::Rendering,
+                11 => Dialog::PetSettings(9),
+                12 => Dialog::Rendering,
                 _ => Dialog::PetSettings(next - 3),
             };
             index = next;
@@ -154,6 +161,7 @@ impl App {
                 &p,
                 Rect::from_min_max(body.min + vec2(0., 60.), body.max),
             ),
+            Dialog::PetSettings(9) => self.display_settings(ui, body, dialog),
             Dialog::PetSettings(page) => self.library_pet_settings(ui, body, page),
             Dialog::Shortcuts(panel) => self.shortcut_settings(ui, body, panel),
             Dialog::Rendering => self.rendering_settings(ui, body),

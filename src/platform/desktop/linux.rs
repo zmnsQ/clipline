@@ -10,6 +10,10 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+#[path = "displays/linux.rs"]
+mod monitors;
+pub(super) use monitors::enumerate;
+
 struct Display {
     conn: RustConnection,
     root: Window,

@@ -415,14 +415,28 @@ impl App {
             || ctx.input(|i| i.pointer.primary_down());
         let life = &mut self.desk.life;
         let at = life.routine.at.unwrap_or(home);
-        let mut pointer = self.desk.watch.sample(ctx, ped, at);
-        if hover && let Some(pos) = desktop::pointer(frame, ctx) {
+        let mut pointer = self
+            .desk
+            .watch
+            .sample(ctx, ped, at, self.desk.screens.pet_scale(ctx));
+        let split = self.desk.screens.split();
+        if hover
+            && let Some(pos) = if split {
+                desktop::window_drag(ctx).map(|(pt, _)| {
+                    pt * (desktop::scale(ctx) / self.desk.screens.pet_scale(ctx))
+                        - ped.min.to_vec2()
+                })
+            } else {
+                desktop::pointer(frame, ctx)
+            }
+        {
             pointer = Some(Sample {
                 pos,
                 down: true,
                 drag: true,
             });
-        } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
+        } else if !split
+            && let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
             && pointer.is_none_or(|s| !s.down && s.pos.distance(pos) < 24.)
         {
             pointer = Some(Sample {

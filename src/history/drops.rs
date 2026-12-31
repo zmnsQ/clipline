@@ -71,10 +71,10 @@ impl Batch {
                 .as_deref()
                 .and_then(Path::to_str)
                 .and_then(local_reference);
-            // A folder can have an image-like extension or a preview
-            // supplied by Finder. Keep the folder itself in both cases.
+            // A file manager may also supply preview bytes. Keep the
+            // original path for a document or a folder (even "album.png").
             if let Some(bytes) = file.bytes
-                && !matches!(reference, Some((_, true)))
+                && reference.is_none_or(|(path, folder)| !folder && supported(path))
             {
                 // A provider may remove its temporary path immediately after
                 // the drop. Its supplied data takes precedence over that URL.
@@ -242,6 +242,62 @@ mod tests {
         assert!(store.image(id, true).unwrap().width() < image.width());
         let copy = store.export(id).unwrap();
         assert_eq!(image::open(copy.path()).unwrap().into_rgba8(), image);
+    }
+
+    #[test]
+    fn utf8_attachment_and_its_copied_text_remain_distinct_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let doc = temp.path().join("晾剪 拍摄清单 01.txt");
+        let contents = "  早上 🌈\n\n\t湖边空镜\r\n下一行\n";
+        fs::write(&doc, contents).unwrap();
+        let mut store = Store::open(root.clone()).unwrap();
+        let batch = Batch::new(vec![at(&doc)]);
+        let id = store
+            .accept_drop(batch.prepare(&store.drop_directory()).unwrap())
+            .unwrap()[0];
+        store
+            .change(|data| data.add_text(contents.into(), 0))
+            .unwrap();
+        let text_id = store.data.items[0].id;
+        drop(store);
+        let store = Store::open(root.clone()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(store.drag(id), Ok(Drag::File(Export::Original(p))) if p == doc));
+            assert!(matches!(store.drag(text_id), Ok(Drag::Text(s)) if s == contents));
+        }
+        assert_eq!(fs::read_to_string(&doc).unwrap(), contents);
+        assert!(!root.join("outgoing").exists());
+        fs::rename(&doc, temp.path().join("moved.txt")).unwrap();
+        assert!(store.drag(id).is_err());
+        assert!(matches!(store.drag(text_id), Ok(Drag::Text(s)) if s == contents));
+    }
+
+    #[test]
+    fn document_drop_keeps_original_even_with_preview_or_non_utf8_content() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(root.path().join("db")).unwrap();
+        let doc = root.path().join("旅行 计划.txt");
+        fs::write(&doc, b"\xff\xfe\x00").unwrap();
+        let mut file = at(&doc);
+        file.bytes = Some(Arc::from(
+            &include_bytes!("../../assets/samples/chart.png")[..],
+        ));
+        let batch = Batch::new(vec![file, at(&doc)]);
+        let ids = store
+            .accept_drop(batch.prepare(&store.drop_directory()).unwrap())
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(store.data.items[0].kind, Kind::File);
+        let Drag::File(Export::Original(path)) = store.drag(ids[0]).unwrap() else {
+            panic!("expected document")
+        };
+        assert_eq!(path, doc);
+        assert_eq!(fs::read(&doc).unwrap(), b"\xff\xfe\x00");
+        store.data.add_text(doc.to_str().unwrap().to_owned(), 0);
+        assert!(
+            matches!(store.drag(store.data.items[0].id),Ok(Drag::Text(text)) if text==doc.to_str().unwrap())
+        );
     }
 
     #[test]

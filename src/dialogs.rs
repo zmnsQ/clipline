@@ -10,6 +10,7 @@ mod bindings;
 mod card_menu;
 mod rail_opacity;
 mod rendering;
+mod screens;
 mod settings;
 use rail_opacity::rope_slider;
 mod welcome;
@@ -505,7 +506,13 @@ impl App {
                     ) && let Some(path) =
                         rfd::FileDialog::new().set_title("导入文件").pick_file()
                     {
-                        self.import(&path);
+                        self.import_files(
+                            ctx,
+                            vec![egui::DroppedFile {
+                                path: Some(path),
+                                ..Default::default()
+                            }],
+                        );
                         // Importing a separate file must not discard a draft.
                         close = text.is_empty();
                     }

@@ -3,8 +3,10 @@
 use egui::{Context, Pos2, Rect};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+mod displays;
 #[cfg(any(target_os = "macos", test))]
 mod picker;
+pub(crate) use displays::{Display, displays, native_displays};
 
 #[cfg_attr(windows, path = "desktop/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
@@ -40,7 +42,7 @@ fn handle(frame: &eframe::Frame) -> Option<RawWindowHandle> {
     Some(frame.window_handle().ok()?.as_raw())
 }
 
-pub(super) fn scale(ctx: &Context) -> f32 {
+pub(crate) fn scale(ctx: &Context) -> f32 {
     // AppKit works in Cocoa points, before the backing scale is applied.
     if cfg!(target_os = "macos") {
         ctx.zoom_factor()

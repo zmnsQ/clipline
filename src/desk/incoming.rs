@@ -23,11 +23,11 @@ pub(super) struct Offer {
 }
 struct Pending {
     batch: Batch,
-    offer: Offer,
+    offer: Option<Offer>,
 }
 struct Active {
     receive: mpsc::Receiver<io::Result<Prepared>>,
-    offer: Offer,
+    offer: Option<Offer>,
 }
 
 #[derive(Default)]
@@ -58,51 +58,65 @@ impl Queue {
     pub(super) fn offer(&self) -> Option<&Offer> {
         self.active
             .as_ref()
-            .map(|a| &a.offer)
-            .or_else(|| self.waiting.front().map(|v| &v.offer))
+            .and_then(|a| a.offer.as_ref())
+            .or_else(|| self.waiting.front()?.offer.as_ref())
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.active.is_some() || !self.waiting.is_empty()
+        self.offer().is_some()
     }
 }
 
 impl App {
+    pub(crate) fn import_files(&mut self, ctx: &Context, files: Vec<DroppedFile>) {
+        self.enqueue_files(ctx, files, None);
+    }
+
     pub(super) fn receive_drop(&mut self, ctx: &Context, files: Vec<DroppedFile>, origin: Pos2) {
-        let queue = &mut self.desk.incoming;
-        if queue.waiting.len() >= 4 {
+        self.enqueue_files(ctx, files, Some(origin));
+    }
+
+    // Picker, library, desktop line and pet all retain original documents.
+    // Only a desktop delivery should animate the pet.
+    fn enqueue_files(&mut self, ctx: &Context, files: Vec<DroppedFile>, origin: Option<Pos2>) {
+        if files.is_empty() || self.outgoing.active() {
+            return;
+        }
+        if self.desk.incoming.waiting.len() >= 4 {
             self.error("正在接收多批文件，请稍后再试");
             return;
         }
-        let name = files
-            .first()
-            .map(|f| {
-                f.path
-                    .as_deref()
-                    .and_then(|p| p.file_name())
+        let offer = origin.map(|origin| {
+            let name = files
+                .first()
+                .map(|f| {
+                    f.path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&f.name)
+                        .to_owned()
+                })
+                .unwrap_or_default();
+            let folder = files
+                .first()
+                .and_then(|f| f.path.as_deref())
+                .is_some_and(|p| p.is_dir());
+            let image = files
+                .first()
+                .is_some_and(|f| f.bytes.is_some() || f.mime.starts_with("image/"))
+                || std::path::Path::new(&name)
+                    .extension()
                     .and_then(|s| s.to_str())
-                    .unwrap_or(&f.name)
-                    .to_owned()
-            })
-            .unwrap_or_default();
-        let folder = files
-            .first()
-            .and_then(|f| f.path.as_deref())
-            .is_some_and(|p| p.is_dir());
-        let image = files
-            .first()
-            .is_some_and(|f| f.bytes.is_some() || f.mime.starts_with("image/"))
-            || std::path::Path::new(&name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| {
-                    ["jpg", "jpeg", "jfif", "png"]
-                        .iter()
-                        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-                });
-        let flair = queue.next_flair(self.store.data.pet);
-        queue.waiting.push_back(Pending {
-            offer: Offer {
+                    .is_some_and(|ext| {
+                        ["jpg", "jpeg", "jfif", "png"]
+                            .iter()
+                            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                    });
+            let flair = self.desk.incoming.next_flair(self.store.data.pet);
+            self.desk.pat = None;
+            self.desk.play = None;
+            Offer {
                 count: files.len(),
                 origin,
                 start: self.clock,
@@ -110,11 +124,12 @@ impl App {
                 folder,
                 name,
                 flair,
-            },
+            }
+        });
+        self.desk.incoming.waiting.push_back(Pending {
+            offer,
             batch: Batch::new(files),
         });
-        self.desk.pat = None;
-        self.desk.play = None;
         self.tools.toast = None;
         ctx.request_repaint_of(ViewportId::ROOT);
     }
@@ -123,12 +138,13 @@ impl App {
         if let Some(active) = &mut self.desk.incoming.active {
             // Hold a rapid second delivery in the decoder channel until the
             // last visible clip closes. Files were already opened on drop.
-            if motion::enabled(ctx)
+            if let Some(offer) = &mut active.offer
+                && motion::enabled(ctx)
                 && !self.store.data.pet_still
                 && let Some(previous) = &self.desk.parcel
             {
                 let ready = previous.ready_at();
-                active.offer.start = active.offer.start.max(ready);
+                offer.start = offer.start.max(ready);
                 if ready > self.clock {
                     ctx.request_repaint_after(Duration::from_secs_f64(ready - self.clock));
                     return;
@@ -139,18 +155,24 @@ impl App {
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::other("图片读取中断")),
             };
-            let Offer {
-                count,
-                origin,
-                start,
-                flair,
-                ..
-            } = active.offer;
+            let offer = active.offer.take();
             self.desk.incoming.active = None;
-            match prepared.and_then(|batch| self.store.accept_drop(batch)) {
-                Err(e) => self.error(format!("无法接收文件，{e}")),
-                Ok(ids) if ids.is_empty() => self.error("请拖入可读取的图片、文件或文件夹"),
-                Ok(ids) if self.store.data.immersive => {
+            match (
+                prepared.and_then(|batch| self.store.accept_drop(batch)),
+                offer,
+            ) {
+                (Err(e), _) => self.error(format!("无法接收文件，{e}")),
+                (Ok(ids), _) if ids.is_empty() => self.error("请拖入可读取的图片、文件或文件夹"),
+                (
+                    Ok(ids),
+                    Some(Offer {
+                        count,
+                        origin,
+                        start,
+                        flair,
+                        ..
+                    }),
+                ) if self.store.data.immersive => {
                     for &id in ids.iter().take(delivery::PREVIEWS) {
                         if self
                             .store
@@ -174,7 +196,13 @@ impl App {
                     self.desk.play = None;
                     self.desk.pat = None;
                 }
-                Ok(ids) => self.message(format!("已挂好 {} 份内容", ids.len())),
+                (Ok(ids), _) => {
+                    self.show_latest();
+                    if self.store.data.immersive {
+                        self.desk.reveal_latest();
+                    }
+                    self.message(format!("已挂好 {} 份内容", ids.len()));
+                }
             }
             ctx.request_repaint_of(ViewportId::ROOT);
         }

@@ -76,6 +76,12 @@ impl Carry {
         }
     }
 
+    // Changing work-area origins must not inject a screen-width impulse.
+    pub fn rebase(&mut self, delta: Vec2) {
+        self.pointer += delta;
+        self.pose.at += delta;
+    }
+
     pub fn offset(&self) -> Vec2 {
         self.offset
     }

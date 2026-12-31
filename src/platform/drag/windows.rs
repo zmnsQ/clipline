@@ -1,7 +1,7 @@
-//! Copy a file out through the Windows Shell's OLE drag loop. The Shell builds
-//! the real filesystem IDataObject (including CF_HDROP) and supplies the native
-//! drag image. No clipboard writes, thumbnail decoding, or file moves.
-use super::Finish;
+//! The Windows Shell's OLE drag loop gets an IDataObject with a real
+//! filesystem item (CF_HDROP) or plain text (CF_UNICODETEXT). No clipboard
+//! writes, temporary text files, or file moves.
+use super::{Finish, Payload};
 use raw_window_handle::RawWindowHandle;
 use std::{
     ffi::c_void,
@@ -54,17 +54,19 @@ impl Source {
         }
     }
 
-    pub fn start(
+    pub(super) fn start_payload(
         &mut self,
         handle: RawWindowHandle,
         secondary: bool,
-        path: &Path,
+        payload: Payload<'_>,
         done: Finish,
     ) -> Result<(), String> {
         let RawWindowHandle::Win32(window) = handle else {
             return Err("无法获取拖动窗口".into());
         };
-        if !path.is_absolute() || !path.metadata().is_ok_and(|m| m.is_file() || m.is_dir()) {
+        if let Payload::File(path) = &payload
+            && (!path.is_absolute() || !path.metadata().is_ok_and(|m| m.is_file() || m.is_dir()))
+        {
             return Err("找不到原文件或文件夹，请重新拖入".into());
         }
         if !self.pressed() {
@@ -95,19 +97,24 @@ impl Source {
         } else {
             root
         };
-        let copied = self.drag(hwnd, path)?;
+        let copied = self.drag(hwnd, payload)?;
         done.finish(copied);
         Ok(())
     }
 
-    fn drag(&self, hwnd: HWND, path: &Path) -> Result<bool, String> {
+    fn drag(&self, hwnd: HWND, payload: Payload<'_>) -> Result<bool, String> {
         // winit also initializes OLE for incoming drops. S_FALSE is success
         // and requires the same balancing OleUninitialize as S_OK.
         if unsafe { OleInitialize(null()) } < 0 {
             return Err("无法初始化 Windows 拖放服务".into());
         }
         let _ole = Apartment;
-        let data = file_data(path)?;
+        let data = match payload {
+            Payload::File(path) => file_data(path)?,
+            Payload::Text(value) => {
+                Interface(windows_core::Interface::into_raw(text::object(value)))
+            }
+        };
         let source = Interface(
             Box::into_raw(Box::new(DropSource {
                 vtable: &DROP_SOURCE,
@@ -200,6 +207,9 @@ fn file_data(path: &Path) -> Result<Interface, String> {
     }
     Ok(Interface(data))
 }
+
+#[path = "windows/text.rs"]
+mod text;
 
 // IDropSource, per oleidl.h. OLE can retain this interface via AddRef, so
 // the callbacks use a reference-counted allocation, never stack addresses.
@@ -297,24 +307,16 @@ unsafe extern "system" fn give_feedback(_: Raw, _: u32) -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::{
-        Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL},
-        Ole::CF_HDROP,
+    use ::windows::Win32::System::Com::IDataObject;
+    use windows_sys::Win32::{
+        System::Ole::{CF_HDROP, ReleaseStgMedium},
+        UI::Shell::DragQueryFileW,
     };
-
     #[test]
     fn shell_advertises_file_drop_for_unicode_paths() {
-        #[repr(C)]
-        struct DataObjectVtable {
-            unknown: IUnknown_Vtbl,
-            get_data: unsafe extern "system" fn(Raw, *mut FORMATETC, Raw) -> HRESULT,
-            get_data_here: unsafe extern "system" fn(Raw, *mut FORMATETC, Raw) -> HRESULT,
-            query_get_data: unsafe extern "system" fn(Raw, *mut FORMATETC) -> HRESULT,
-        }
-
         let tmp = tempfile::Builder::new()
             .prefix("晾剪 拖放 ")
-            .suffix(".png")
+            .suffix(".txt")
             .tempfile()
             .unwrap();
         // SAFETY: The test holds one OLE initialization until the data object
@@ -322,19 +324,34 @@ mod tests {
         assert!(unsafe { OleInitialize(null()) } >= 0);
         let _ole = Apartment;
         let data = file_data(tmp.path()).unwrap();
-        let mut format = FORMATETC {
-            cfFormat: CF_HDROP,
-            ptd: null_mut(),
-            dwAspect: DVASPECT_CONTENT,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL as u32,
-        };
-        // SAFETY: The returned interface is IDataObject, and the prefix up to
-        // QueryGetData matches objidl.h. The format lives throughout the call.
-        let result = unsafe {
-            let methods = &**data.0.cast::<*const DataObjectVtable>();
-            (methods.query_get_data)(data.0, &mut format)
-        };
-        assert_eq!(result, S_OK);
+        let format = text::format(CF_HDROP);
+        // SAFETY: the Shell returned IID_IDataObject. Interface owns the
+        // reference until the end of this scope.
+        unsafe {
+            let object =
+                <IDataObject as windows_core::Interface>::from_raw_borrowed(&data.0).unwrap();
+            assert!(object.QueryGetData(&format).is_ok());
+            // Query success alone does not prove a chat client receives a path.
+            // Simulate a preview followed by a fresh read on drop.
+            for _ in 0..2 {
+                let mut medium = object.GetData(&format).unwrap();
+                let files = medium.u.hGlobal.0;
+                let count = DragQueryFileW(files, u32::MAX, null_mut(), 0);
+                let len = DragQueryFileW(files, 0, null_mut(), 0);
+                let mut buf = vec![0u16; len as usize + 1];
+                let read = DragQueryFileW(files, 0, buf.as_mut_ptr(), len + 1);
+                ReleaseStgMedium((&raw mut medium).cast());
+                assert_eq!(count, 1);
+                assert_eq!(read, len);
+                assert_eq!(
+                    &buf[..len as usize],
+                    tmp.path()
+                        .as_os_str()
+                        .encode_wide()
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                );
+            }
+        }
     }
 }
