@@ -131,6 +131,27 @@ impl App {
                 13.,
                 DIM,
             );
+            let check = area(
+                ui,
+                "check-updates",
+                Rect::from_center_size(top + vec2(260., 2.), vec2(159., 32.)),
+                "检查 GitHub 正式版；点击新版本会下载、替换并重启",
+            );
+            let title = self.updates.label();
+            centered(
+                &p,
+                check.rect.center(),
+                &title,
+                if title.chars().count() > 13 {
+                    11.5
+                } else {
+                    13.
+                },
+                BLUE,
+            );
+            if check.clicked() {
+                self.updates.click(ctx);
+            }
         }
         let close = tool(
             ui,
@@ -202,23 +223,29 @@ impl App {
                 "暂停桌宠互动与过渡动画",
                 self.store.data.reduce_motion,
             ),
+            (
+                "download",
+                "自动检查更新",
+                "定时查询 GitHub，点击后才下载",
+                self.store.data.auto_update,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
-            let c = at(255., 219. + 47. * i as f32);
-            let hit = Rect::from_center_size(c, vec2(504., 45.));
+            let c = at(255., 214. + 37.5 * i as f32);
+            let hit = Rect::from_center_size(c, vec2(504., 37.));
             let row = area(ui, ("general", i), hit, "");
             let hot = hover(ctx, row.id.with("hot"), row.hovered());
             p.rect_filled(hit, 12, FAINT.gamma_multiply(0.8 * hot));
-            let tint = rgb([0x3978db, 0x0c998b, 0x7861cc, 0xc46b25][i]);
+            let tint = rgb([0x3978db, 0x0c998b, 0x7861cc, 0xc46b25, 0x3978db][i]);
             icon(p, glyph, c - vec2(227., 0.), 18., tint);
             label(p, c - vec2(205., 0.), title, 15., INK);
             label(p, c - vec2(94., 0.), desc, 13., DIM);
             if i > 0 {
                 p.hline(
                     r.left() + 48. ..=r.right() - 16.,
-                    c.y - 23.5,
+                    c.y - 18.75,
                     Stroke::new(1_f32, rgb(0xeef2f8)),
                 );
             }
@@ -228,6 +255,9 @@ impl App {
                     0 => self.monitor(),
                     1 => self.toggle_autostart(),
                     2 => self.on_top(ctx),
+                    4 => {
+                        self.change(|s| s.auto_update = !active);
+                    }
                     _ => {
                         self.change(|s| s.reduce_motion = !active);
                     }

@@ -170,6 +170,8 @@ pub struct Library {
     pub shortcuts: crate::shortcuts::Shortcuts,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default = "default_enabled")]
+    pub auto_update: bool,
     #[serde(default)]
     pub transparent_compat: bool,
     #[serde(default)]
@@ -282,6 +284,7 @@ impl Default for Library {
             monitoring: true,
             shortcuts: Default::default(),
             reduce_motion: false,
+            auto_update: true,
             transparent_compat: false,
             pet: 0,
             pet_position: None,

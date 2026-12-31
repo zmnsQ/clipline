@@ -23,6 +23,7 @@ mod sticky;
 mod storage;
 mod sweep;
 mod toolbox;
+mod update;
 mod web;
 mod workspace;
 use card::Operation;
@@ -38,7 +39,7 @@ const MOD: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if storage::helper() {
+    if update::helper() || storage::helper() {
         return Ok(());
     }
     #[cfg(windows)]
@@ -127,6 +128,7 @@ enum Remove {
     All,
 }
 struct App {
+    updates: update::Updates,
     autostart: bool,
     toolbox: toolbox::Toolbox,
     web: web::Pages,
@@ -164,6 +166,7 @@ impl App {
         platform.set_monitoring(store.data.monitoring);
         let welcome = store.data.first_launch && !store.data.immersive;
         Self {
+            updates: update::Updates::default(),
             autostart: autostart::enabled(),
             toolbox: toolbox::Toolbox::default(),
             web: web::Pages::default(),
@@ -512,6 +515,7 @@ impl eframe::App for App {
         self.toolbox.reset();
         self.stickies.flush(&mut self.store);
         self.finish_sweep();
+        self.updates.exit();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -519,7 +523,20 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(update::started);
         self.clock = ctx.input(|i| i.time);
+        let (quit, note) =
+            self.updates
+                .tick(ctx, self.store.data.auto_update, self.busy_for_update());
+        if let Some(note) = note {
+            self.message(note);
+        }
+        if quit {
+            #[cfg(any(windows, target_os = "macos"))]
+            self.system_menu(ctx, frame, platform::Action::Quit);
+            return;
+        }
         motion::set_enabled(ctx, !self.store.data.reduce_motion);
         let usb_page = matches!(self.tools.dialog, Some(Dialog::PetSettings(8)));
         self.storage.sync(

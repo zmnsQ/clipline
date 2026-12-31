@@ -8,8 +8,10 @@ use std::{
 };
 
 pub(crate) mod controls;
+mod resize;
 pub(crate) mod screens;
 use platform::desktop::Display;
+use resize::{Grip, Resize};
 
 #[derive(Default)]
 pub(super) struct Pins {
@@ -166,7 +168,7 @@ struct Photo {
     opacity: f32,
     shown_zoom: f32,
     shown_opacity: f32,
-    corner: Option<CornerDrag>,
+    resize: Option<Resize>,
     grab: Option<Vec2>,
     focus: bool,
     mounted: bool,
@@ -185,18 +187,6 @@ const PILL_INSET: Vec2 = vec2(WIDTH * 0.5 + 6., 28.);
 fn pill_center(desired: Pos2, visible: Rect) -> Pos2 {
     let min = visible.min + PILL_INSET;
     desired.clamp(min, (visible.max - PILL_INSET).max(min))
-}
-
-struct CornerDrag {
-    from: Pos2,
-    zoom: f32,
-    axis: Vec2,
-}
-
-impl CornerDrag {
-    fn at(&self, pos: Pos2) -> f32 {
-        self.zoom + (pos - self.from).dot(self.axis) / self.axis.length_sq().max(1.)
-    }
 }
 
 // Exponential following stays continuous on repeated shortcuts and when
@@ -329,7 +319,7 @@ impl Photo {
             shown_zoom: 1.,
             opacity: 100.,
             shown_opacity: 100.,
-            corner: None,
+            resize: None,
             grab: None,
             mounted: false,
             relocate: false,
@@ -364,7 +354,7 @@ impl Photo {
         // Recover the visible photo, not the often much larger blank canvas.
         self.work = work;
         self.grab = None;
-        self.corner = None;
+        self.resize = None;
         self.relocate = true;
         let usable = Rect::from_min_max(work.min, work.max - vec2(0., FOOTER));
         // A disconnected larger screen may have allowed a much bigger photo.
@@ -415,7 +405,15 @@ impl Photo {
         let visible = work.intersect(photo);
         let pill = pill_center(
             pos2(
-                if visible.is_positive() {
+                if self.resize.is_some() && visible.is_positive() {
+                    // Hold the toolbar steady only while it still fits with the
+                    // visible pixels. At maximum zoom the grip, not the toolbar,
+                    // owns the anchor.
+                    let room = (self.surface.width() - PILL_INSET.x - visible.width() * 0.5)
+                        .clamp(0., visible.width() * 0.5);
+                    let mid = visible.center().x;
+                    (self.surface.left() + self.pill_x).clamp(mid - room, mid + room)
+                } else if visible.is_positive() {
                     visible.center().x
                 } else {
                     bottom.x
@@ -429,16 +427,20 @@ impl Photo {
             work,
         );
         let canvas = self.surface.size();
-        let preferred = pos2(
-            (bottom.x - canvas.x * 0.5).round(),
-            if above {
-                photo.top() - FOOTER
-            } else {
-                (bottom.y + FOOTER - canvas.y)
-                    .max(work.top())
-                    .min(photo.top())
-            },
-        );
+        let preferred = if self.resize.is_some() {
+            self.surface.min
+        } else {
+            pos2(
+                (bottom.x - canvas.x * 0.5).round(),
+                if above {
+                    photo.top() - FOOTER
+                } else {
+                    (bottom.y + FOOTER - canvas.y)
+                        .max(work.top())
+                        .min(photo.top())
+                },
+            )
+        };
         // Clamp the canvas, never the picture. If their union is wider
         // than the canvas, give the full control strip priority over pixels
         // already outside the display.
@@ -452,13 +454,17 @@ impl Photo {
         origin
     }
 
-    fn move_picture(&mut self, ctx: &Context, picture: Rect, corners: &[Rect; 4], held: bool) {
+    fn move_picture(&mut self, ctx: &Context, picture: Rect, held: bool) -> bool {
         let mut motion = None;
         let mut released = false;
+        let origin = self.surface.min.to_vec2();
         ctx.input(|i| {
             for event in &i.events {
                 match *event {
-                    Event::WindowFocused(false) => self.grab = None,
+                    Event::WindowFocused(false) => {
+                        self.grab = None;
+                        self.resize = None;
+                    }
                     Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
@@ -467,15 +473,25 @@ impl Photo {
                     } => {
                         released = !pressed;
                         if pressed {
-                            let body = picture.contains(pos)
-                                && !self.bar(i.screen_rect()).contains(pos)
-                                && !corners.iter().any(|r| r.contains(pos));
-                            // The picture can move *inside* its native window.
-                            // Keep the point on the picture, not on the window.
-                            let handle = self.bar(i.screen_rect()).left_center() + vec2(184., 0.);
+                            let bar = self.bar(i.screen_rect());
+                            let on_photo = picture.contains(pos) && !bar.contains(pos);
+                            self.resize =
+                                Grip::hit(picture, pos).filter(|_| on_photo).map(|grip| {
+                                    self.zoom = self.shown_zoom;
+                                    Resize::new(
+                                        grip,
+                                        pos + origin,
+                                        picture.translate(origin),
+                                        self.shown_zoom,
+                                    )
+                                });
+                            let handle = bar.left_center() + vec2(184., 0.);
                             let grip = Rect::from_center_size(handle, vec2(49., 36.)).contains(pos);
-                            self.grab = (body || grip).then(|| pos - picture.center_bottom());
+                            self.grab = ((on_photo && self.resize.is_none()) || grip)
+                                .then(|| pos - picture.center_bottom());
                             motion = None;
+                        } else if self.resize.is_some() {
+                            motion = Some(pos);
                         }
                     }
                     Event::PointerMoved(pos) if !released => motion = Some(pos),
@@ -483,31 +499,49 @@ impl Photo {
                 }
             }
         });
-        let Some(grab) = self.grab else { return };
-        let live = platform::desktop::reference_drag(ctx);
-        // Stop at the last motion before mouse-up, even if the same frame
-        // contains more hovering. A lost release outside the view also ends
-        // the grab. Never accumulate the window's own motion as a mouse delta.
-        let ratio = screens::to_window(ctx, self.scale);
-        let pointer = if released || !held || live.is_some_and(|(_, down)| !down) {
-            self.grab = None;
-            motion.map(|p| self.surface.min * ratio + p.to_vec2())
-        } else {
-            ctx.set_cursor_icon(CursorIcon::Grabbing);
-            live.map(|(p, _)| p)
-                .or_else(|| motion.map(|p| self.surface.min * ratio + p.to_vec2()))
-        };
-        let Some(pointer) = pointer else { return };
-        let (work, scale, pointer) = screens::drag(ctx, pointer, self.work, self.scale);
-        self.work = work;
-        self.scale = scale;
-        let target = self.place_drag(pointer - grab, picture.size());
-        if (target - self.surface.min).abs().max_elem() * ctx.pixels_per_point() >= 0.5 {
-            self.surface = Rect::from_min_size(target, self.surface.size());
-            ctx.send_viewport_cmd(View::OuterPosition(
-                target * screens::to_window(ctx, self.scale),
-            ));
+        let resize = self.resize;
+        if self.grab.is_none() && resize.is_none() {
+            return false;
         }
+        let live = platform::desktop::reference_drag(ctx);
+        let ratio = screens::to_window(ctx, self.scale);
+        let ended = released || !held || live.is_some_and(|(_, down)| !down);
+        let local = motion.map(|p| self.surface.min * ratio + p.to_vec2());
+        let pointer = if ended {
+            local
+        } else {
+            ctx.set_cursor_icon(resize.map_or(CursorIcon::Grabbing, |r| r.grip.cursor()));
+            live.map(|(p, _)| p).or(local)
+        };
+        if let Some(pointer) = pointer {
+            let target = if let Some(resize) = resize {
+                // Keep the press display's coordinate space until mouse-up.
+                let (zoom, photo) = resize.at(pointer / ratio, self.initial, self.limits);
+                self.zoom = zoom;
+                self.shown_zoom = zoom;
+                self.place_drag(photo.center_bottom(), photo.size())
+            } else {
+                let (work, scale, pointer) = screens::drag(ctx, pointer, self.work, self.scale);
+                self.work = work;
+                self.scale = scale;
+                self.place_drag(pointer - self.grab.unwrap(), picture.size())
+            };
+            let shift = target - self.surface.min;
+            if shift.abs().max_elem() * ctx.pixels_per_point() >= 0.5 {
+                self.surface = Rect::from_min_size(target, self.surface.size());
+                ctx.send_viewport_cmd(View::OuterPosition(
+                    target * screens::to_window(ctx, self.scale),
+                ));
+            } else {
+                self.anchor += shift;
+                self.pill_x += shift.x;
+            }
+        }
+        if ended {
+            self.grab = None;
+            self.resize = None;
+        }
+        resize.is_some()
     }
 
     fn render(&mut self, ctx: &Context, title: &str) {
@@ -563,50 +597,21 @@ impl Photo {
         );
         let mut hits = Vec::new();
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-            let corners = self.corners(before);
+            let cursor = pos
+                .and_then(|p| Grip::hit(before, p))
+                .map_or(CursorIcon::Grab, Grip::cursor);
             ui.interact(before, id.with("move"), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::Grab);
-            self.move_picture(ctx, before, &corners, held);
+                .on_hover_cursor(cursor);
+            let direct = self.move_picture(ctx, before, held);
             let bar = self.bar(frame);
-            for (index, hit) in corners.into_iter().enumerate() {
-                let res = ui
-                    .interact(hit, id.with(("corner", index)), Sense::drag())
-                    .on_hover_cursor(if index == 0 || index == 3 {
-                        CursorIcon::ResizeNwSe
-                    } else {
-                        CursorIcon::ResizeNeSw
-                    });
-                if res.drag_started_by(PointerButton::Primary)
-                    && let Some(from) = ctx.input(|i| i.pointer.press_origin())
-                {
-                    let sign = if index % 2 == 0 { -1. } else { 1. };
-                    // The top grips follow the diagonal; pulling the bottom
-                    // corners horizontally keeps the lower edge stationary.
-                    let axis = vec2(
-                        sign * self.initial.x * 0.5,
-                        if index < 2 { -self.initial.y } else { 0. },
-                    );
-                    self.corner = Some(CornerDrag {
-                        from,
-                        zoom: self.shown_zoom,
-                        axis,
-                    });
-                }
-            }
-            if let Some(ref corner) = self.corner
-                && let Some(point) = ui.input(|i| i.pointer.interact_pos())
-            {
-                self.zoom = corner.at(point);
-            }
-            let mut adjusting = self.corner.is_some();
-            if !held {
-                self.corner = None;
-            }
+            let mut adjusting = false;
             if alpha > 0.001 {
                 adjusting |= self.controls(ui, bar, alpha, &mut input);
                 crate::desk::rounded_hits(&mut hits, bar, 22., ctx.pixels_per_point());
             }
-            if input.reset {
+            if direct {
+                self.zoom = self.shown_zoom;
+            } else if input.reset {
                 self.zoom = 1.;
             } else if input.steps != 0. {
                 self.zoom *= 1.15_f32.powf(input.steps);
@@ -631,7 +636,7 @@ impl Photo {
                 && self.pivot.y == 1.
                 && self.anchor.y < min_bottom
             {
-                // A slider or corner can expand the picture past the old
+                // A slider can expand the picture past the old
                 // footer. Settle below it only after the pointer is released.
                 follow(&mut self.anchor.y, min_bottom, dt, tau, 0.25);
                 ctx.request_repaint();
@@ -684,6 +689,7 @@ impl Photo {
 
 #[cfg(test)]
 mod tests {
+    mod resize;
     use super::*;
 
     #[test]
@@ -1093,6 +1099,12 @@ mod tests {
                 None
             );
         }
+        // The same-frame corner drag above now scales, keeping the far corner
+        // stationary. Start the body drag from the new center, not the grip.
+        let resized = photo.picture(frame);
+        assert!(resized.width() < picture.width());
+        assert!(resized.right_bottom().distance(picture.right_bottom()) < 0.01);
+        let at = resized.center();
         let delta = vec2(-35., -160.);
         let events = vec![
             press(at, true),

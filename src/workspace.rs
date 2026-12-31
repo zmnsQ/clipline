@@ -398,6 +398,14 @@ impl App {
         tools.toast = Some(toast);
     }
 
+    pub(super) fn busy_for_update(&self) -> bool {
+        self.windows.capture.is_some()
+            || self.selection.is_some()
+            || [&self.tools, &self.windows.desktop]
+                .iter()
+                .any(|t| t.editor.is_some() || matches!(t.dialog, Some(Dialog::Write { .. })))
+    }
+
     pub(super) fn busy_for_sweep(&self) -> bool {
         self.tools.busy()
             || self.windows.desktop.busy()

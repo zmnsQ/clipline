@@ -1,6 +1,6 @@
 [package]
 name = "clipline"
-version = "1.15.0"
+version = "1.15.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/zmnsQ/clipline"
@@ -8,6 +8,8 @@ description = "晾剪 · 本地剪贴板与截图标注工具"
 
 [dependencies]
 fastrand = "2"
+ring = "0.17"
+zip = { version = "8", default-features = false, features = ["deflate"] }
 eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui = "0.32.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

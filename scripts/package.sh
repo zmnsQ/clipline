@@ -67,16 +67,29 @@ build_windows() {
   local dest="$work/Clipline"
   mkdir "$dest"
   sed "s/@VERSION@/$version/g; s/@NUMERIC_VERSION@/${version//./,},0/g" scripts/Clipline.rc > "$work/icon.rc"
-  x86_64-w64-mingw32-windres -i "$work/icon.rc" -O coff -o "$work/icon.o"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-x86_64-w64-mingw32-clang}"
   # Match the TLS backend's build tools to the Rust target.
   export CC_x86_64_pc_windows_gnullvm="${CC_x86_64_pc_windows_gnullvm:-x86_64-w64-mingw32-clang}"
   export AR_x86_64_pc_windows_gnullvm="${AR_x86_64_pc_windows_gnullvm:-x86_64-w64-mingw32-ar}"
-  cargo rustc --locked --release --target "$target" --bin clipline -- -C "link-arg=$work/icon.o"
-  cp "$CARGO_TARGET_DIR/$target/release/clipline.exe" "$dest/Clipline.exe"
   copy_webview_loader "$target" "$dest"
   write_notices "$target" "$dest"
-  archive win32-x64 Clipline
+  # Keep the distributable to one executable, including all license notices
+  # as RCDATA. No installer, sidecar loader, or user-side extraction step.
+  cat "$dest"/LICENSE "$dest"/*.txt > "$work/notices.txt"
+  printf '\n101 RCDATA "%s"\n' "$work/notices.txt" >> "$work/icon.rc"
+  x86_64-w64-mingw32-windres -i "$work/icon.rc" -O coff -o "$work/icon.o"
+  export CLIPLINE_WEBVIEW2_LOADER="$dest/WebView2Loader.dll"
+  cargo rustc --locked --release --target "$target" --bin clipline -- -C "link-arg=$work/icon.o"
+  local exe="Clipline-$version-win32-x64.exe"
+  cp "$CARGO_TARGET_DIR/$target/release/clipline.exe" "$work/$exe"
+  llvm-readobj --coff-imports "$work/$exe" > "$work/imports.txt"
+  grep -qi 'Name: KERNEL32.dll' "$work/imports.txt"
+  if grep -Eqi 'Name: (webview2loader|libunwind|libc\+\+|libwinpthread).*dll' "$work/imports.txt"; then
+    echo 'Unexpected external dependency in Windows portable build.' >&2
+    exit 1
+  fi
+  mv "$work/$exe" "$out/"
+  (cd "$out" && shasum -a 256 "$exe" > "$exe.sha256" && shasum -a 256 -c "$exe.sha256")
 }
 
 build_mac() {

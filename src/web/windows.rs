@@ -19,7 +19,7 @@ use windows::{
         Foundation::{E_POINTER, HWND as ComWindow, RECT},
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
     },
-    core::{Error, HSTRING, Interface, PCWSTR, PWSTR, Result as ComResult},
+    core::{Error, HSTRING, Interface, PWSTR, Result as ComResult},
 };
 use windows_sys::Win32::{
     Foundation::HWND,
@@ -32,6 +32,9 @@ use windows_sys::Win32::{
         ShowWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
     },
 };
+
+#[cfg(clipline_portable)]
+mod loader;
 
 const RUNTIME: &str = "请安装或更新 Microsoft Edge WebView2 运行时";
 
@@ -151,10 +154,13 @@ impl Browser {
                 }
                 Ok(())
             }));
+        #[cfg(clipline_portable)]
+        loader::create(&directory, &handler)?;
+        #[cfg(not(clipline_portable))]
         // SAFETY: WebView2 retains its callback and copies the folder string.
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
-                PCWSTR::null(),
+                windows::core::PCWSTR::null(),
                 &HSTRING::from(directory.as_os_str()),
                 None,
                 &handler,
