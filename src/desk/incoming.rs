@@ -18,6 +18,7 @@ pub(super) struct Offer {
     pub start: f64,
     pub name: String,
     pub image: bool,
+    pub folder: bool,
     pub(super) flair: Flair,
 }
 struct Pending {
@@ -84,6 +85,10 @@ impl App {
                     .to_owned()
             })
             .unwrap_or_default();
+        let folder = files
+            .first()
+            .and_then(|f| f.path.as_deref())
+            .is_some_and(|p| p.is_dir());
         let image = files
             .first()
             .is_some_and(|f| f.bytes.is_some() || f.mime.starts_with("image/"))
@@ -101,7 +106,8 @@ impl App {
                 count: files.len(),
                 origin,
                 start: self.clock,
-                image,
+                image: image && !folder,
+                folder,
                 name,
                 flair,
             },
@@ -143,7 +149,7 @@ impl App {
             self.desk.incoming.active = None;
             match prepared.and_then(|batch| self.store.accept_drop(batch)) {
                 Err(e) => self.error(format!("无法接收文件，{e}")),
-                Ok(ids) if ids.is_empty() => self.error("请拖入可读取的图片或本地文件"),
+                Ok(ids) if ids.is_empty() => self.error("请拖入可读取的图片、文件或文件夹"),
                 Ok(ids) if self.store.data.immersive => {
                     for &id in ids.iter().take(delivery::PREVIEWS) {
                         if self

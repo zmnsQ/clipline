@@ -29,6 +29,7 @@ struct Paper {
     color: u8,
     thumbs: HashMap<u64, TextureHandle>,
     mounted: bool,
+    relocate: Option<Rect>,
     focus: bool,
     focus_task: Option<usize>,
     modified: Option<Instant>,
@@ -71,6 +72,13 @@ impl Notes {
     }
     pub fn open(&mut self, id: u64) {
         self.pending.push(Some(id));
+    }
+    pub fn recenter(&mut self, work: Rect, occupied: &mut Vec<Rect>) {
+        for (index, paper) in self.papers.iter_mut().enumerate() {
+            paper.data.position = None;
+            let target = bounds(&paper.data, work, index);
+            paper.relocate = Some(crate::workspace::recovery_slot(work, target, occupied));
+        }
     }
     pub fn flush(&mut self, store: &mut Store) {
         for p in &mut self.papers {
@@ -191,6 +199,7 @@ impl Paper {
             color: item.color,
             thumbs: HashMap::new(),
             mounted: false,
+            relocate: None,
             focus,
             focus_task: None,
             modified: None,
@@ -234,7 +243,15 @@ impl Paper {
             let v = i.viewport();
             (v.outer_rect.map(|r| r.min), v.inner_rect.map(|r| r.size()))
         });
-        if let (Some(p), Some(s)) = (pos, size)
+        if let Some(target) = self.relocate.take() {
+            ctx.send_viewport_cmd(View::Minimized(false));
+            ctx.send_viewport_cmd(View::InnerSize(target.size()));
+            ctx.send_viewport_cmd(View::OuterPosition(target.min));
+            self.data.position = Some(target.min.into());
+            self.data.size = Some(target.size().into());
+            self.changed();
+            ctx.request_repaint();
+        } else if let (Some(p), Some(s)) = (pos, size)
             && s.x >= MIN.x - 1.
             && s.y >= MIN.y - 1.
             && p.is_finite()

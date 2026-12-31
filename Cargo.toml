@@ -1,6 +1,6 @@
 [package]
 name = "clipline"
-version = "1.14.2"
+version = "1.14.3"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/zmnsQ/clipline"
@@ -53,7 +53,7 @@ objc2 = "0.6"
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "objc2-core-foundation", "block2", "WKWebView", "WKWebViewConfiguration", "WKNavigation", "WKNavigationDelegate", "WKNavigationAction", "WKNavigationResponse", "WKFrameInfo", "WKPreferences", "WKWebsiteDataStore", "WKBackForwardList"] }
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features=false, features=["std","NSPasteboard","NSView","NSWindow","NSPanel","NSGraphics","NSColor","NSImageView","NSResponder","NSScreen","NSEvent","block2","NSDragging","NSDraggingItem","NSDraggingSession","NSImage","NSWorkspace","NSApplication","NSStatusBar","NSStatusItem","NSStatusBarButton","NSRunningApplication","libc","NSButton","NSControl","NSCell","NSMenu","NSMenuItem","NSBitmapImageRep","NSImageRep","NSFilePromiseReceiver","NSPasteboardItem","objc2-core-foundation"] }
-objc2-foundation = {version="0.3", default-features=false, features=["std","NSArray","NSGeometry","NSObject","NSString","NSURL","NSData","NSDictionary","NSDistributedNotificationCenter","NSNotification","NSValue","NSOperation","NSError","NSTimer","block2"]}
+objc2-foundation = {version="0.3", default-features=false, features=["std","NSArray","NSGeometry","NSBundle","NSObject","NSString","NSURL","NSData","NSDictionary","NSDistributedNotificationCenter","NSNotification","NSValue","NSOperation","NSError","NSTimer","block2"]}
 
 [dev-dependencies]
 plist = "1.11"

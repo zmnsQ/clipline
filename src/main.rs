@@ -264,7 +264,15 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let success = if path
+        let success = if path.is_dir() {
+            let Some(dir) = path.to_str().filter(|s| history::local_file(s).is_some()) else {
+                self.error("请拖入可访问的本地文件夹");
+                return;
+            };
+            self.change(|s| {
+                s.add_file(dir);
+            })
+        } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
         {
@@ -287,7 +295,7 @@ impl App {
                 Err(_) => {
                     let Some(path) = path.to_str().filter(|s| history::local_file(s).is_some())
                     else {
-                        self.error("请拖入可访问的本地文件，暂不支持文件夹");
+                        self.error("请拖入可访问的本地文件或文件夹");
                         return;
                     };
                     self.change(|s| {
@@ -349,6 +357,11 @@ impl App {
         use platform::Event;
         for event in self.platform.poll() {
             match event {
+                Event::Files(paths) => {
+                    self.change(|data| {
+                        data.add_files(&paths);
+                    });
+                }
                 Event::Text(text) => {
                     self.add_text(text, 0);
                 }

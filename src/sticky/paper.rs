@@ -26,7 +26,7 @@ fn dropped(file: &DroppedFile) -> Option<RgbaImage> {
         return Some(img);
     }
     let path = file.path.as_ref()?;
-    let path = crate::history::local_file(path.to_str()?)?;
+    let path = crate::history::local_file(path.to_str()?).filter(|p| p.is_file())?;
     decode(io::BufReader::new(std::fs::File::open(path).ok()?))
 }
 

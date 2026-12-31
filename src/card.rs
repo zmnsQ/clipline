@@ -8,7 +8,7 @@ mod file;
 mod gesture;
 mod sticky;
 pub use file::file_icon;
-pub(crate) use file::{color as file_color, document};
+pub(crate) use file::{FOLDER, color as file_color, document};
 pub(crate) use sticky::{accent as sticky_accent, preview as sticky_preview, sticky_color};
 
 #[derive(Clone, Copy)]
@@ -27,6 +27,7 @@ pub enum Operation {
 
 pub fn kind_icon(c: &Item) -> (&'static str, Color32) {
     match c.kind {
+        Kind::File if c.is_folder() => ("folder-open", file::FOLDER),
         Kind::File => ("file-text", file::color(&c.name)),
         Kind::Shot => ("scan", rgb(0x337df4)),
         Kind::Image => ("image", rgb(0x9165e7)),
@@ -68,6 +69,7 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
         (
             "copy",
             match entry.kind {
+                Kind::File if entry.is_folder() => "复制文件夹",
                 Kind::File => "复制文件",
                 Kind::Sticky => "复制内容",
                 _ => "复制",
@@ -334,7 +336,7 @@ impl Tile<'_> {
                 8,
                 mix(WHITE, hue, 0.1),
             );
-            file_icon(p, at, 36., &entry.name);
+            file_icon(p, at, 36., entry);
         } else {
             p.rect_filled(
                 center(r.left() + 46., y, 64., 48.),
@@ -360,7 +362,17 @@ impl Tile<'_> {
             );
         }
         icon(p, ic, pos2(r.right() - 314., y), 17., hue);
-        label(p, pos2(r.right() - 297., y), entry.kind.label(), 14., SUB);
+        label(
+            p,
+            pos2(r.right() - 297., y),
+            if entry.is_folder() {
+                "文件夹"
+            } else {
+                entry.kind.label()
+            },
+            14.,
+            SUB,
+        );
         label(p, pos2(r.right() - 218., y), &entry.age(), 14., DIM);
         let op = actions(
             ui,

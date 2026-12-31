@@ -13,6 +13,7 @@ use std::{
 };
 
 pub mod approach;
+mod clipboard;
 pub mod desktop;
 pub mod drag;
 mod keys;
@@ -39,6 +40,7 @@ pub struct CopySource {
 }
 
 pub enum Event {
+    Files(Vec<PathBuf>),
     Text(String),
     Image(RgbaImage),
     Show,
@@ -129,7 +131,7 @@ impl Platform {
     }
 }
 
-fn read_entry(clipboard: &mut Clipboard) -> Result<Option<Event>, arboard::Error> {
+fn read_preview(clipboard: &mut Clipboard) -> Result<Option<Event>, arboard::Error> {
     match clipboard.get_image() {
         Ok(image) => {
             let image = RgbaImage::from_raw(
@@ -171,7 +173,7 @@ fn clipboard_worker(commands: Receiver<Command>, output: Output) {
                     continue;
                 }
                 if !native::private_entry() {
-                    let Ok(entry) = read_entry(&mut clipboard) else {
+                    let Ok(entry) = clipboard::read(&mut clipboard, read_preview) else {
                         continue;
                     };
                     // Another program might have copied a password mid-read.
@@ -197,10 +199,13 @@ fn clipboard_worker(commands: Receiver<Command>, output: Output) {
             }
             Ok(Command::File(path, source)) => {
                 let Some(file) = crate::history::local_file(&path) else {
-                    output.send(Event::Copied(source, Err("找不到原文件，请重新拖入。")));
+                    output.send(Event::Copied(
+                        source,
+                        Err("找不到原文件或文件夹，请重新拖入。"),
+                    ));
                     continue;
                 };
-                (source, clipboard.set().file_list(&[file]))
+                (source, clipboard::write(&mut clipboard, file))
             }
             Ok(Command::Text(text, source)) => (source, clipboard.set_text(text)),
             Ok(Command::Image(image, source)) => (

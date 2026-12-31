@@ -149,16 +149,23 @@ impl Art {
     }
 }
 pub fn icon(p: &Painter, name: &str, c: Pos2, size: f32, color: Color32) {
-    let Some(idx) = include_str!("../assets/icons.txt")
+    if let Some((texture, uv)) = glyph(p, name) {
+        p.image(
+            texture.id(),
+            Rect::from_center_size(c, Vec2::splat(size)),
+            uv,
+            color,
+        );
+    }
+}
+
+fn glyph(p: &Painter, name: &str) -> Option<(TextureHandle, Rect)> {
+    let idx = include_str!("../assets/icons.txt")
         .lines()
-        .position(|s| s == name)
-    else {
-        return;
-    };
-    let tex = p
+        .position(|s| s == name)?;
+    let t = p
         .ctx()
-        .data(|d| d.get_temp::<TextureHandle>(Id::new("icon-atlas")));
-    let Some(t) = tex else { return };
+        .data(|d| d.get_temp::<TextureHandle>(Id::new("icon-atlas")))?;
     let step = vec2(64., 64.) / t.size_vec2();
     let uv = rect(
         (idx % 10) as f32 * step.x,
@@ -166,12 +173,7 @@ pub fn icon(p: &Painter, name: &str, c: Pos2, size: f32, color: Color32) {
         step.x,
         step.y,
     );
-    p.image(
-        t.id(),
-        Rect::from_center_size(c, Vec2::splat(size)),
-        uv,
-        color,
-    );
+    Some((t, uv))
 }
 pub fn image(p: &Painter, t: &TextureHandle, r: Rect) {
     p.image(t.id(), r, rect(0., 0., 1., 1.), WHITE);
@@ -321,6 +323,12 @@ pub struct Rotation {
     pub angle: f32,
 }
 impl Rotation {
+    pub fn icon(self, p: &Painter, name: &str, size: f32, ink: Color32) {
+        if let Some((texture, uv)) = glyph(p, name) {
+            let rect = Rect::from_center_size(self.origin, Vec2::splat(size));
+            self.quad(p, &texture, rect, uv, ink);
+        }
+    }
     pub fn at(self, point: Pos2) -> Pos2 {
         self.origin + Rot2::from_angle(self.angle) * (point - self.origin)
     }

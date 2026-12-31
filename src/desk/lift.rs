@@ -145,8 +145,9 @@ impl App {
         let down = ctx.input(|i| i.pointer.primary_down());
         let hand = self.desk.grab.as_ref()?;
         let pointer = mouse.unwrap_or(hand.last);
+        let size = self.desk.pet_space(size);
         let anchor = normalize(size, pointer - hand.body.offset());
-        let home = self.desk.allow_room(size, position(size, anchor));
+        let home = position(size, anchor);
         let hand = self.desk.grab.as_mut()?;
         hand.last = pointer;
         let width = ctx.screen_rect().width();

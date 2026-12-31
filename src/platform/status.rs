@@ -17,6 +17,7 @@ pub enum Action {
     Show,
     Capture,
     Summon,
+    Recover,
     Monitor,
     Desktop,
     PinLibrary,
@@ -43,10 +44,11 @@ impl From<&Library> for State {
 }
 
 impl Action {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Show,
         Self::Capture,
         Self::Summon,
+        Self::Recover,
         Self::Monitor,
         Self::Desktop,
         Self::PinLibrary,
@@ -58,6 +60,7 @@ impl Action {
             Self::Show => "打开主窗口",
             Self::Capture => "截图",
             Self::Summon => "唤起绳子",
+            Self::Recover => "复位桌面内容",
             Self::Monitor => "监听剪贴板",
             Self::Desktop => "桌宠与晾衣绳",
             Self::PinLibrary => "主窗口置顶",

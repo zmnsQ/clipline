@@ -59,9 +59,13 @@ impl Kind {
     }
 }
 
-/// A file record points to a local file. Never treat a URL, UNC share or
-/// device path as a document, even when reading a hand-edited history.
+/// Only local files and folders can be copied or dragged out. Recheck the
+/// reference at use time, including when reading a hand-edited history.
 pub fn local_file(path: &str) -> Option<&Path> {
+    local_reference(path).map(|(file, _)| file)
+}
+
+fn local_reference(path: &str) -> Option<(&Path, bool)> {
     let file = Path::new(path);
     if !file.is_absolute() || path.starts_with("//") || file.file_name().is_none() {
         return None;
@@ -76,13 +80,18 @@ pub fn local_file(path: &str) -> Option<&Path> {
             return None;
         }
     }
-    file.is_file().then_some(file)
+    let meta = file.metadata().ok()?;
+    (meta.is_file() || meta.is_dir()).then_some((file, meta.is_dir()))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: u64,
     pub kind: Kind,
+    // Snapshot the type on import. Painting a card must never stat the
+    // original path (which may be on a sleeping or disconnected drive).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    folder: bool,
     pub created: u64,
     pub text: String,
     pub name: String,
@@ -91,6 +100,10 @@ pub struct Item {
     pub color: u8,
 }
 impl Item {
+    pub fn is_folder(&self) -> bool {
+        self.kind == Kind::File && self.folder
+    }
+
     fn counts_toward_limit(&self) -> bool {
         !self.star && !self.sample && self.kind != Kind::Sticky
     }
@@ -133,7 +146,11 @@ impl Item {
         }
         let haystack = format!(
             "{} {} {} {}",
-            self.kind.label(),
+            if self.is_folder() {
+                "文件夹"
+            } else {
+                self.kind.label()
+            },
             self.name,
             self.text,
             if self.star { "收藏" } else { "" }
@@ -360,6 +377,7 @@ impl Library {
             Item {
                 id,
                 kind,
+                folder: false,
                 created: now(),
                 text,
                 name,
@@ -389,25 +407,45 @@ impl Library {
     /// Keep references distinct from plain text containing the same path.
     /// The ID zero signals that the dropped file is no longer available.
     pub fn add_file(&mut self, path: &str) -> u64 {
-        let Some(name) = local_file(path)
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-        else {
+        let Some((file, folder)) = local_reference(path) else {
+            return 0;
+        };
+        let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
             return 0;
         };
         if let Some(index) = self
             .items
             .iter()
-            .position(|i| i.kind == Kind::File && i.text == path)
+            .position(|i| i.kind == Kind::File && Path::new(&i.text) == file)
         {
             let mut item = self.items.remove(index);
             item.created = now();
+            item.folder = folder;
+            item.text = path.to_owned();
             let id = item.id;
             self.items.insert(0, item);
             id
         } else {
-            self.push(Kind::File, name.to_owned(), path.to_owned(), 0)
+            let id = self.push(Kind::File, name.to_owned(), path.to_owned(), 0);
+            self.items[0].folder = folder;
+            id
         }
+    }
+    /// Native clipboard lists are already ordered. Keep the first occurrence
+    /// of a path and prepend the whole selection in a single history edit.
+    pub fn add_files(&mut self, paths: &[PathBuf]) -> usize {
+        let mut seen = BTreeSet::new();
+        let unique: Vec<_> = paths
+            .iter()
+            .take(Self::LIMIT)
+            .filter(|p| seen.insert(p.as_path()))
+            .filter_map(|p| p.to_str())
+            .collect();
+        unique
+            .into_iter()
+            .rev()
+            .filter(|path| self.add_file(path) != 0)
+            .count()
     }
     fn prune(&mut self) {
         let mut count = 0;
@@ -532,7 +570,13 @@ impl Store {
         if item.kind == Kind::File {
             return local_file(&item.text)
                 .map(|p| Export::Original(p.into()))
-                .ok_or_else(|| "原文件已移动或无法访问".into());
+                .ok_or_else(|| {
+                    if item.is_folder() {
+                        "原文件夹已移动或无法访问".into()
+                    } else {
+                        "原文件已移动或无法访问".into()
+                    }
+                });
         }
         if !item.kind.image() {
             return Err("仅图片、截图和文件支持拖出".into());
@@ -781,6 +825,76 @@ mod tests {
         assert!(data.items[0].matches("文件 报告 pdf"));
         assert_eq!(data.items.iter().filter(|i| i.text == path).count(), 2);
     }
+
+    #[test]
+    fn native_file_lists_keep_first_occurrences_order_and_starred_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("项目 A");
+        let file = root.path().join("附件.pdf");
+        let other = root.path().join("归档").join("项目 A");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(&file, b"document").unwrap();
+        let mut data = Library::default();
+        let id = data.add_file(folder.to_str().unwrap());
+        data.get_mut(id).unwrap().star = true;
+        data.add_text("项目 A".into(), 0);
+        data.add_text(folder.to_str().unwrap().into(), 0);
+        let paths = [
+            folder.join(""),
+            file.clone(),
+            folder.clone(),
+            root.path().join("missing"),
+            other.clone(),
+        ];
+        for _ in 0..2 {
+            assert_eq!(data.add_files(&paths), 3);
+            assert_eq!(data.items.len(), 5);
+            let records = &data.items[..3];
+            assert!(records.iter().all(|item| item.kind == Kind::File));
+            assert_eq!(Path::new(&records[0].text), folder);
+            assert_eq!(Path::new(&records[1].text), file);
+            assert_eq!(Path::new(&records[2].text), other);
+            assert_eq!(records[0].id, id);
+            assert!(records[0].star && records[0].matches("文件夹 项目"));
+            assert!(records[0].is_folder() && records[2].is_folder());
+            assert!(!records[1].is_folder());
+            assert!(data.items[3..].iter().all(|i| i.kind == Kind::Text));
+        }
+    }
+
+    #[test]
+    fn folders_reopen_export_and_clear_as_references_without_touching_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("store");
+        let folder = temp.path().join("素材 01");
+        fs::create_dir(&folder).unwrap();
+        let original = folder.join("未展开.txt");
+        fs::write(&original, b"original").unwrap();
+        let mut db = Store::open(root.clone()).unwrap();
+        db.change(|s| {
+            s.add_file(folder.to_str().unwrap());
+        })
+        .unwrap();
+        drop(db);
+        let mut db = Store::open(root.clone()).unwrap();
+        assert_eq!(db.data.items.len(), 1);
+        let record = &db.data.items[0];
+        assert_eq!(record.name, "素材 01");
+        assert!(record.is_folder());
+        let id = record.id;
+        let export = db.export(id).unwrap();
+        assert_eq!(export.path(), folder);
+        export.accepted().unwrap();
+        assert!(!root.join("outgoing").exists());
+        let moved = temp.path().join("素材 02");
+        fs::rename(folder, &moved).unwrap();
+        assert!(db.data.find(id).unwrap().is_folder());
+        assert!(db.export(id).is_err());
+        db.change(|s| s.items.clear()).unwrap();
+        assert_eq!(fs::read(moved.join("未展开.txt")).unwrap(), b"original");
+    }
+
     #[test]
     fn file_references_survive_restart_and_never_delete_originals() {
         let temp = tempfile::tempdir().unwrap();
@@ -806,7 +920,9 @@ mod tests {
             file.to_str().unwrap(),
             "relative",
             "https://example.org/a",
-            temp.path().to_str().unwrap(),
+            "file:///example",
+            "//server/share/dir",
+            "/",
         ] {
             assert_eq!(db.data.add_file(invalid), 0);
         }

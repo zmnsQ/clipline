@@ -15,6 +15,8 @@ use std::{
 
 #[path = "drop_images.rs"]
 mod drops;
+#[path = "macos/reference.rs"]
+mod reference;
 #[path = "macos/screenshot.rs"]
 mod screenshot;
 pub(crate) use drops::offered as offered_drop;
@@ -34,17 +36,47 @@ fn view(handle: RawWindowHandle) -> Option<Retained<NSView>> {
 
 pub fn work_area(handle: RawWindowHandle) -> Option<Rect> {
     let screen = view(handle)?.window()?.screen()?;
-    let visible = screen.visibleFrame();
     // Cocoa has a bottom-left origin. winit's origin is the top-left of
     // the primary screen, even when the current screen has another scale.
     let primary = NSScreen::screens(MainThreadMarker::new()?)
         .firstObject()?
         .frame();
-    let top = primary.origin.y + primary.size.height - visible.origin.y - visible.size.height;
-    Some(Rect::from_min_size(
+    Some(visible_work(
+        &screen,
+        primary.origin.y + primary.size.height,
+    ))
+}
+
+pub(super) fn dock_height(handle: RawWindowHandle) -> Option<f32> {
+    let screen = view(handle)?.window()?.screen()?;
+    Some((screen.visibleFrame().origin.y - screen.frame().origin.y).max(0.) as f32)
+}
+
+fn visible_work(screen: &NSScreen, ceiling: f64) -> Rect {
+    let visible = screen.visibleFrame();
+    let top = ceiling - visible.origin.y - visible.size.height;
+    Rect::from_min_size(
         pos2(visible.origin.x as f32, top as f32),
         vec2(visible.size.width as f32, visible.size.height as f32),
-    ))
+    )
+}
+
+// The window can still be mostly on the previous screen while the user
+// drags a picture across displays. Use the cursor's screen in Quartz points
+// (including negative origins), independent of either display's Retina scale.
+pub(super) fn reference_work(cursor: Pos2) -> Option<Rect> {
+    let screens = NSScreen::screens(MainThreadMarker::new()?);
+    let primary = screens.firstObject()?.frame();
+    let ceiling = primary.origin.y + primary.size.height;
+    for screen in screens.iter() {
+        let f = screen.frame();
+        let x = cursor.x as f64 - f.origin.x;
+        let y = cursor.y as f64 - (ceiling - f.origin.y - f.size.height);
+        if (0.0..f.size.width).contains(&x) && (0.0..f.size.height).contains(&y) {
+            return Some(visible_work(&screen, ceiling));
+        }
+    }
+    None
 }
 
 fn mouse(view: &NSView, window: &NSWindow) -> Pos2 {
@@ -214,6 +246,9 @@ impl Monitors {
         let view = view(handle)?;
         let window = view.window()?;
         let shadow = window.hasShadow();
+        if reference {
+            reference::allow_free_placement(&window);
+        }
         window.setHasShadow(false);
         // Keep desktop surfaces in place during Show Desktop. Bringing them
         // forward explicitly should work in the user's current Space.

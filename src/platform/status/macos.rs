@@ -26,12 +26,12 @@ thread_local! {
 fn dispatch(app: &NSApplication, output: &Output, action: Action) {
     if matches!(
         action,
-        Action::Show | Action::Capture | Action::Summon | Action::Desktop
+        Action::Show | Action::Capture | Action::Summon | Action::Desktop | Action::Recover
     ) && app.isHidden()
     {
         app.unhide(None);
     }
-    if action == Action::Summon {
+    if matches!(action, Action::Summon | Action::Recover) {
         // A fully transparent or minimized root may receive no egui frames.
         // Restore it here, before asking the event loop to process the menu.
         crate::platform::desktop::wake_desktop();

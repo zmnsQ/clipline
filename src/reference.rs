@@ -20,6 +20,17 @@ impl Pins {
         self.pending = Some((id, desktop));
     }
 
+    pub fn recenter(&mut self, ctx: &Context, work: Rect) -> Vec<Rect> {
+        let mut occupied = Vec::with_capacity(self.open.len());
+        for (id, photo) in &self.open {
+            let mut photo = photo.lock().unwrap();
+            photo.recenter(work, &occupied);
+            occupied.push(photo.occupied());
+            ctx.request_repaint_of(ViewportId::from_hash_of(("reference", id)));
+        }
+        occupied
+    }
+
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -116,7 +127,11 @@ struct Photo {
     // A stable transparent surface contains both the image and its controls.
     // Only these two shapes participate in native hit testing.
     surface: Rect,
-    foot: Pos2,
+    work: Rect,
+    // Local fixed point and normalized point on the photo used for zoom.
+    anchor: Pos2,
+    pivot: Vec2,
+    pill_x: f32,
     initial: Vec2,
     limits: [f32; 2],
     zoom: f32,
@@ -124,9 +139,10 @@ struct Photo {
     shown_zoom: f32,
     shown_opacity: f32,
     corner: Option<CornerDrag>,
-    grab: Option<Pos2>,
+    grab: Option<Vec2>,
     focus: bool,
     mounted: bool,
+    relocate: bool,
     closed: bool,
     controls_until: f64,
     over: bool,
@@ -136,6 +152,12 @@ const MIN_SIZE: Vec2 = vec2(174., 76.);
 const MIN_OPACITY: f32 = 15.;
 const FOOTER: f32 = 64.;
 const WIDTH: f32 = 438.;
+const PILL_INSET: Vec2 = vec2(WIDTH * 0.5 + 6., 28.);
+
+fn pill_center(desired: Pos2, visible: Rect) -> Pos2 {
+    let min = visible.min + PILL_INSET;
+    desired.clamp(min, (visible.max - PILL_INSET).max(min))
+}
 
 struct CornerDrag {
     from: Pos2,
@@ -268,7 +290,10 @@ impl Photo {
         Self {
             image,
             surface,
-            foot,
+            work,
+            anchor: foot,
+            pivot: vec2(0.5, 1.),
+            pill_x: foot.x,
             initial,
             limits: [min, max],
             zoom: 1.,
@@ -278,6 +303,7 @@ impl Photo {
             corner: None,
             grab: None,
             mounted: false,
+            relocate: false,
             closed: false,
             focus: true,
             controls_until: 0.,
@@ -287,12 +313,45 @@ impl Photo {
 
     fn picture(&self, frame: Rect) -> Rect {
         let size = (self.initial * self.shown_zoom).min(frame.size());
-        let half = 0.5 * size.x;
-        let x = self.foot.x.clamp(
-            frame.left() + half,
-            (frame.right() - half).max(frame.left() + half),
+        let mut start = self.anchor - size * self.pivot;
+        // When a side is offscreen, zoom away from the edge still in view.
+        // The clipped part can extend beyond the transparent canvas, too.
+        if self.pivot.x == 0.5 {
+            start.x = start
+                .x
+                .clamp(frame.left(), (frame.right() - size.x).max(frame.left()));
+        }
+        // If the top edge is already out of view, keep the bottom edge
+        // and slider reachable even when the user magnifies the picture.
+        if self.surface.top() >= self.work.top() || self.pivot.y == 0. {
+            start.y = start
+                .y
+                .clamp(frame.top(), (frame.bottom() - size.y).max(frame.top()));
+        }
+        Rect::from_min_size(start, size)
+    }
+
+    fn recenter(&mut self, work: Rect, occupied: &[Rect]) {
+        // Recover the visible photo, not the often much larger blank canvas.
+        self.work = work;
+        self.grab = None;
+        self.corner = None;
+        self.relocate = true;
+        let usable = Rect::from_min_max(work.min, work.max - vec2(0., FOOTER));
+        // A disconnected larger screen may have allowed a much bigger photo.
+        let fits = (usable.size() / self.initial)
+            .min_elem()
+            .max(self.limits[0]);
+        self.zoom = self.zoom.min(fits);
+        self.shown_zoom = self.shown_zoom.min(fits);
+        let size = self.initial * self.shown_zoom;
+        let slot = placement(usable, size, 0., occupied);
+        let center = slot.center().clamp(
+            usable.min + size * 0.5,
+            (usable.max - size * 0.5).max(usable.min + size * 0.5),
         );
-        Rect::from_center_size(pos2(x, self.foot.y - size.y * 0.5), size)
+        let origin = self.place_drag(center + vec2(0., size.y * 0.5), size);
+        self.surface = Rect::from_min_size(origin, self.surface.size());
     }
 
     fn occupied(&self) -> Rect {
@@ -303,18 +362,67 @@ impl Photo {
     }
 
     fn bar(&self, frame: Rect) -> Rect {
-        let pad = WIDTH * 0.5 + 6.;
-        let x = self.foot.x.clamp(
-            frame.left() + pad,
-            (frame.right() - pad).max(frame.left() + pad),
-        );
-        center(x, self.foot.y + 32., WIDTH, 44.)
+        let visible = frame.intersect(self.work.translate(-self.surface.min.to_vec2()));
+        let dy = if self.pivot.y == 0. { -32. } else { 32. };
+        let c = pill_center(pos2(self.pill_x, self.anchor.y + dy), visible);
+        center(c.x, c.y, WIDTH, 44.)
     }
 
-    // A pin reserves transparent space *above* the picture for zooming.
-    // A native title-bar drag can hit the menu bar before the image moves,
-    // or consume the release and leave the next gesture without a press.
-    // Translate the borderless window directly, including negative origins.
+    // Position the picture and the controls in desktop points first. Slide
+    // the fixed-size transparent canvas under them, without moving the point
+    // held by the cursor or forcing a window resize on every drag event.
+    fn place_drag(&mut self, bottom: Pos2, size: Vec2) -> Pos2 {
+        let work = self.work;
+        let photo = Rect::from_min_size(bottom - vec2(size.x * 0.5, size.y), size);
+        let above = photo.bottom() + 60. > work.bottom();
+        let x = if photo.left() < work.left() {
+            1.
+        } else if photo.right() > work.right() {
+            0.
+        } else {
+            0.5
+        };
+        self.pivot = vec2(x, if above { 0. } else { 1. });
+        let visible = work.intersect(photo);
+        let pill = pill_center(
+            pos2(
+                if visible.is_positive() {
+                    visible.center().x
+                } else {
+                    bottom.x
+                },
+                if above {
+                    photo.top() - 32.
+                } else {
+                    photo.bottom() + 32.
+                },
+            ),
+            work,
+        );
+        let canvas = self.surface.size();
+        let preferred = pos2(
+            (bottom.x - canvas.x * 0.5).round(),
+            if above {
+                photo.top() - FOOTER
+            } else {
+                (bottom.y + FOOTER - canvas.y)
+                    .max(work.top())
+                    .min(photo.top())
+            },
+        );
+        // Clamp the canvas, never the picture. If their union is wider
+        // than the canvas, give the full control strip priority over pixels
+        // already outside the display.
+        let strip = Rect::from_center_size(pill, PILL_INSET * 2.);
+        let slot = strip.union(photo);
+        let origin = preferred
+            .clamp((slot.max - canvas).min(slot.min), slot.min)
+            .clamp(strip.max - canvas, strip.min.max(strip.max - canvas));
+        self.anchor = photo.min + size * self.pivot - origin.to_vec2();
+        self.pill_x = pill.x - origin.x;
+        origin
+    }
+
     fn move_picture(&mut self, ctx: &Context, picture: Rect, corners: &[Rect; 4], held: bool) {
         let mut motion = None;
         let mut released = false;
@@ -330,9 +438,14 @@ impl Photo {
                     } => {
                         released = !pressed;
                         if pressed {
-                            let body =
-                                picture.contains(pos) && !corners.iter().any(|r| r.contains(pos));
-                            self.grab = body.then_some(pos);
+                            let body = picture.contains(pos)
+                                && !self.bar(i.screen_rect()).contains(pos)
+                                && !corners.iter().any(|r| r.contains(pos));
+                            // The picture can move *inside* its native window.
+                            // Keep the point on the picture, not on the window.
+                            let handle = self.bar(i.screen_rect()).left_center() + vec2(184., 0.);
+                            let grip = Rect::from_center_size(handle, vec2(49., 36.)).contains(pos);
+                            self.grab = (body || grip).then(|| pos - picture.center_bottom());
                             motion = None;
                         }
                     }
@@ -355,8 +468,12 @@ impl Photo {
                 .or_else(|| motion.map(|p| self.surface.min + p.to_vec2()))
         };
         let Some(pointer) = pointer else { return };
-        let target = pointer - grab.to_vec2();
+        if let Some(work) = platform::desktop::reference_work(ctx, pointer) {
+            self.work = work;
+        }
+        let target = self.place_drag(pointer - grab, picture.size());
         if (target - self.surface.min).abs().max_elem() * ctx.pixels_per_point() >= 0.5 {
+            self.surface = Rect::from_min_size(target, self.surface.size());
             ctx.send_viewport_cmd(View::OuterPosition(target));
         }
     }
@@ -376,7 +493,12 @@ impl Photo {
                 i.pointer.primary_down(),
             )
         });
-        if let Some(r) = actual.filter(|r| r.is_positive()) {
+        let relocating = std::mem::take(&mut self.relocate);
+        if relocating {
+            ctx.send_viewport_cmd(View::Minimized(false));
+            ctx.send_viewport_cmd(View::OuterPosition(self.surface.min));
+            ctx.request_repaint();
+        } else if let Some(r) = actual.filter(|r| r.is_positive()) {
             self.surface = Rect::from_min_size(r.min, self.surface.size());
         }
         let id = ctx.viewport_id().0;
@@ -384,8 +506,13 @@ impl Photo {
         let frame = ctx.screen_rect();
         let before = self.picture(frame);
         let bar = self.bar(frame);
-        let hover = pos.is_some_and(|p| before.contains(p) || bar.contains(p));
-        if focus || input.reset || input.steps != 0. {
+        let shown = before
+            .translate(self.surface.min.to_vec2())
+            .intersect(self.work);
+        // Keep a handle available when there is too little image to grab.
+        let hover = shown.size().min_elem() < 24.
+            || pos.is_some_and(|p| before.contains(p) || bar.contains(p));
+        if focus || relocating || input.reset || input.steps != 0. {
             self.controls_until = now + 1.35;
         } else if self.over && !hover {
             // Keep controls alive while crossing the click-through gap.
@@ -407,6 +534,7 @@ impl Photo {
             ui.interact(before, id.with("move"), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab);
             self.move_picture(ctx, before, &corners, held);
+            let bar = self.bar(frame);
             for (index, hit) in corners.into_iter().enumerate() {
                 let res = ui
                     .interact(hit, id.with(("corner", index)), Sense::drag())
@@ -464,7 +592,21 @@ impl Photo {
                 ctx.request_repaint();
             }
             let photo = self.picture(frame);
-            hits.push(photo);
+            let min_bottom = (self.initial.y * self.shown_zoom).min(frame.height());
+            if !held
+                && self.surface.top() >= self.work.top()
+                && self.pivot.y == 1.
+                && self.anchor.y < min_bottom
+            {
+                // A slider or corner can expand the picture past the old
+                // footer. Settle below it only after the pointer is released.
+                follow(&mut self.anchor.y, min_bottom, dt, tau, 0.25);
+                ctx.request_repaint();
+            }
+            let hit = photo.intersect(frame);
+            if hit.is_positive() {
+                hits.push(hit);
+            }
             let mut p = ui.painter().clone();
             p.set_opacity(self.shown_opacity / 100.);
             image(&p, &self.image, photo);
@@ -546,6 +688,32 @@ mod tests {
             assert!(r.center().distance(anchor) < 1.);
         }
         assert_eq!(bounds(work, anchor, wide), first);
+    }
+
+    #[test]
+    fn reset_recovers_offscreen_pixels_and_controls_without_changing_the_view() {
+        let ctx = Context::default();
+        let img = ctx.load_texture(
+            "pin",
+            ColorImage::filled([350, 240], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let old = rect(0., 25., 1600., 875.);
+        let work = rect(-1440., -44., 1440., 820.);
+        let mut photo = Photo::new(img, old, 0., &[]);
+        photo.zoom = 1.15;
+        photo.shown_zoom = photo.zoom;
+        photo.opacity = 62.;
+        let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+        for target in [pos2(-900., -700.), pos2(3200., 2100.)] {
+            let origin = photo.place_drag(target, photo.picture(frame).size());
+            photo.surface = Rect::from_min_size(origin, frame.size());
+            photo.grab = Some(vec2(30., 40.));
+            photo.recenter(work, &[]);
+            assert!(work.contains_rect(photo.occupied()));
+            assert!(photo.relocate && photo.grab.is_none());
+            assert_eq!((photo.zoom, photo.opacity), (1.15, 62.));
+        }
     }
 
     #[test]
@@ -650,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_moves_up_after_down_even_with_the_surface_already_at_the_screen_top() {
+    fn pin_reaches_the_top_even_when_the_window_manager_refuses_negative_padding() {
         let ctx = Context::default();
         motion::set_enabled(&ctx, false);
         let img = ctx.load_texture(
@@ -663,40 +831,167 @@ mod tests {
             let mut origin = photo.surface.min;
             let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
             assert_eq!(origin.y, work.top());
-            for zoom in [1., 0.7, 1.] {
+            for zoom in [1., 0.7, 1.25, 1.] {
                 photo.zoom = zoom;
                 photo.shown_zoom = zoom;
-                let image = photo.picture(frame);
-                let bar = photo.bar(frame);
-                let at = image.center() + vec2(12., -8.);
-                for delta in [
-                    vec2(30., 100.),
-                    vec2(-30., work.top() + 14. - image.top() - origin.y - 100.),
-                ] {
-                    assert_eq!(
-                        drag_frame(&ctx, &mut photo, origin, vec![press(at, true)]),
-                        None
-                    );
-                    let next = drag_frame(
-                        &ctx,
-                        &mut photo,
-                        origin,
-                        vec![Event::PointerMoved(at + delta)],
-                    );
-                    origin += delta;
-                    assert_eq!(next, Some(origin));
-                    // The moved window catches up, with no new pointer event.
+                let offset = vec2(12., -8.);
+                let grip = photo.picture(frame).center() + offset;
+                assert_eq!(
+                    drag_frame(&ctx, &mut photo, origin, vec![press(grip, true)]),
+                    None
+                );
+                // Continuous reversals, including several steps inside the
+                // transparent canvas with no native window movement at all.
+                for top in [450., 128., 35., 0., 182., 9.] {
+                    let before = photo.picture(frame);
+                    let destination = work.min + vec2(612. + top * 0.25, top);
+                    let cursor = destination + before.size() * 0.5 + offset;
+                    let local = cursor - origin.to_vec2();
+                    let next =
+                        drag_frame(&ctx, &mut photo, origin, vec![Event::PointerMoved(local)]);
+                    origin = next.unwrap_or(origin);
+                    // Model AppKit clamping the frame to this screen's menu bar.
+                    origin.y = origin.y.max(work.top());
                     assert_eq!(drag_frame(&ctx, &mut photo, origin, vec![]), None);
-                    assert_eq!(
-                        drag_frame(&ctx, &mut photo, origin, vec![press(at, false)]),
-                        None
-                    );
-                    assert!(photo.grab.is_none());
-                    assert_eq!(photo.bar(frame), bar);
-                    assert_eq!(photo.picture(frame), image);
+                    let after = photo.picture(frame);
+                    assert!((after.size() - before.size()).length() < 0.01);
+                    assert!((after.min + origin.to_vec2()).distance(destination) < 0.01);
+                    assert!(after.bottom() < photo.bar(frame).top());
+                    assert!(frame.contains_rect(after) && frame.contains_rect(photo.bar(frame)));
                 }
-                assert!(origin.y < work.top());
-                assert!((photo.occupied().top() - work.top() - 14.).abs() < 0.01);
+                let end = photo.picture(frame).center() + offset;
+                assert_eq!(
+                    drag_frame(&ctx, &mut photo, origin, vec![press(end, false)]),
+                    None
+                );
+                assert!(photo.grab.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_grab_can_cross_the_menu_bar_and_return_from_a_higher_display() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let img = ctx.load_texture(
+            "pin",
+            ColorImage::filled([300, 180], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut photo = Photo::new(img, rect(0., 26., 1440., 880.), 0., &[]);
+        let mut origin = photo.surface.min;
+        let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+        let offset = vec2(162., 110.);
+        let at = photo.picture(frame).min + offset;
+        drag_frame(&ctx, &mut photo, origin, vec![press(at, true)]);
+        // First move the top of the image offscreen with the pointer still
+        // on the primary display. Then take the pointer across as well.
+        for y in [26., 0., -48., -108., -125., -440., -99., -6., 74., 377.] {
+            let cursor = pos2(488., y) + offset;
+            photo.work = rect(0., if cursor.y < 0. { -874. } else { 26. }, 1440., 880.);
+            let local = cursor - origin.to_vec2();
+            let next = drag_frame(&ctx, &mut photo, origin, vec![Event::PointerMoved(local)]);
+            origin = next.unwrap_or(origin);
+            if y < 0. {
+                assert!(origin.y < 0.);
+            }
+            assert_eq!(drag_frame(&ctx, &mut photo, origin, vec![]), None);
+            let picture = photo.picture(frame);
+            assert!((picture.min + offset + origin.to_vec2()).distance(cursor) < 0.01);
+            assert!(frame.contains_rect(picture));
+            assert!(photo.grab.is_some());
+        }
+        let end = photo.picture(frame).min + offset;
+        drag_frame(&ctx, &mut photo, origin, vec![press(end, false)]);
+        assert!(photo.grab.is_none());
+    }
+
+    #[test]
+    fn zoom_at_the_menu_bar_preserves_the_slider_until_release() {
+        let ctx = Context::default();
+        motion::set_enabled(&ctx, false);
+        let img = ctx.load_texture(
+            "pin",
+            ColorImage::filled([300, 180], WHITE),
+            TextureOptions::LINEAR,
+        );
+        let mut photo = Photo::new(img, rect(0., 25., 1440., 875.), 0., &[]);
+        let origin = photo.surface.min;
+        let frame = Rect::from_min_size(Pos2::ZERO, photo.surface.size());
+        let grip = photo.picture(frame).center();
+        drag_frame(&ctx, &mut photo, origin, vec![press(grip, true)]);
+        let top = pos2(grip.x, 90.);
+        assert_eq!(
+            drag_frame(&ctx, &mut photo, origin, vec![Event::PointerMoved(top)]),
+            None
+        );
+        drag_frame(&ctx, &mut photo, origin, vec![press(top, false)]);
+        let bar = photo.bar(frame);
+        let knob = bar.left_center() + vec2(61., 0.);
+        let moved = knob + vec2(52., 0.);
+        drag_frame(
+            &ctx,
+            &mut photo,
+            origin,
+            vec![Event::PointerMoved(knob), press(knob, true)],
+        );
+        drag_frame(&ctx, &mut photo, origin, vec![Event::PointerMoved(moved)]);
+        assert!(photo.shown_zoom > 1. && photo.grab.is_none());
+        assert_eq!(photo.bar(frame), bar);
+        assert!(frame.contains_rect(photo.picture(frame)));
+        drag_frame(&ctx, &mut photo, origin, vec![press(moved, false)]);
+        drag_frame(&ctx, &mut photo, origin, vec![]);
+        assert!(photo.picture(frame).bottom() < photo.bar(frame).top());
+        assert!(frame.contains_rect(photo.bar(frame)));
+    }
+
+    #[test]
+    fn only_the_controls_are_constrained_when_the_photo_leaves_a_display() {
+        let ctx = Context::default();
+        let image = ctx.load_texture(
+            "pin",
+            ColorImage::filled([300, 180], WHITE),
+            TextureOptions::LINEAR,
+        );
+        for work in [rect(0., 26., 1440., 820.), rect(-1600., -800., 1600., 755.)] {
+            let mut pin = Photo::new(image.clone(), work, 0., &[]);
+            let frame = Rect::from_min_size(Pos2::ZERO, pin.surface.size());
+            for zoom in [1., pin.limits[0], pin.limits[1]] {
+                let size = pin.initial * zoom;
+                let strip = size.min(Vec2::splat(40.)) * 0.8;
+                for x in [
+                    work.left() - size.x + strip.x,
+                    work.center().x - size.x * 0.5,
+                    work.right() - strip.x,
+                ] {
+                    for y in [
+                        work.top() - size.y + strip.y,
+                        work.center().y - size.y * 0.5,
+                        work.bottom() - strip.y,
+                    ] {
+                        pin.shown_zoom = zoom;
+                        let intended = Rect::from_min_size(pos2(x, y), size);
+                        let origin = pin.place_drag(intended.center_bottom(), size);
+                        pin.surface = Rect::from_min_size(origin, frame.size());
+                        let bar = pin.bar(frame);
+                        let photo = pin.picture(frame);
+                        let pos = origin.to_vec2();
+                        assert!((photo.min + pos).distance(intended.min) < 0.01);
+                        assert!(frame.contains_rect(bar) && work.contains_rect(bar.translate(pos)));
+                        assert!(
+                            pin.surface
+                                .expand(0.01)
+                                .contains_rect(intended.intersect(work))
+                        );
+                        assert!(bar.bottom() < photo.top() || bar.top() > photo.bottom());
+                        for next in [pin.limits[0], 1., pin.limits[1]] {
+                            pin.shown_zoom = next;
+                            assert_eq!(bar, pin.bar(frame));
+                            let visible = pin.picture(frame).translate(pos).intersect(work);
+                            assert!(visible.is_positive());
+                        }
+                    }
+                }
             }
         }
     }
@@ -741,13 +1036,13 @@ mod tests {
             press(at + delta, false),
             Event::PointerMoved(at + vec2(45., 120.)),
         ];
-        assert_eq!(
-            drag_frame(&ctx, &mut photo, origin, events),
-            Some(origin + delta)
-        );
+        let next = drag_frame(&ctx, &mut photo, origin, events).unwrap();
+        let local = photo.picture(frame).center();
+        let placed = local + next.to_vec2();
+        assert!(placed.distance(origin + at.to_vec2() + delta) < 0.01);
         assert!(photo.grab.is_none());
         assert_eq!(
-            drag_frame(&ctx, &mut photo, origin, vec![press(at, true)]),
+            drag_frame(&ctx, &mut photo, next, vec![press(local, true)]),
             None
         );
         assert!(photo.grab.is_some());
@@ -755,8 +1050,11 @@ mod tests {
             drag_frame(
                 &ctx,
                 &mut photo,
-                origin,
-                vec![Event::WindowFocused(false), Event::PointerMoved(at + delta)]
+                next,
+                vec![
+                    Event::WindowFocused(false),
+                    Event::PointerMoved(local + delta)
+                ]
             ),
             None
         );

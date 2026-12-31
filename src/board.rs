@@ -86,14 +86,47 @@ impl Grid {
     }
 }
 
-fn header_actions(w: f32, left: f32, end: f32, cy: f32) -> (Rect, Rect, Rect) {
+struct Header {
+    badge: Rect,
+    search: Rect,
+    shot: Rect,
+    add: Rect,
+    divider: f32,
+    recover: Rect,
+}
+
+fn header_actions(w: f32, left: f32, end: f32, cy: f32) -> Header {
     let width = remap_clamp(w, 850.0..=1000., 188.0..=205.);
-    let entry = rect(left, cy - 22., width, 44.);
-    let shot = center(end - 259., cy, 94., 40.);
-    let between = shot.left() - entry.right();
+    let badge = rect(left, cy - 22., width, 44.);
+    let compact = w < 1020.;
+    let recover = if w >= 1110. {
+        center(end - 136., cy, 78., 36.)
+    } else {
+        center(end - 103., cy, 36., 36.)
+    };
+    let divider = recover.left() - if compact { 12. } else { 16. };
+    let (shot, add) = if compact {
+        (
+            center(end - 268., cy, 76., 40.),
+            center(end - 184., cy, 74., 39.),
+        )
+    } else {
+        (
+            center(divider - 163., cy, 94., 40.),
+            center(divider - 63., cy, 84., 39.),
+        )
+    };
+    let between = shot.left() - badge.right();
     let sw = (w * 0.327).min(510.).min(between - 30.).max(98.);
-    let search = center(entry.right() + between * 0.5, cy, sw, 41.);
-    (entry, search, shot)
+    let search = center(badge.right() + between * 0.5, cy, sw, 41.);
+    Header {
+        badge,
+        search,
+        shot,
+        add,
+        divider,
+        recover,
+    }
 }
 
 // A single rounded mesh shares the rest of the toolbar's texture atlas.
@@ -237,7 +270,7 @@ impl App {
         let nav = if short { 65. } else { 78. };
         let toolbar = if short { 57. } else { 79. };
         let footer = launch::height(short, self.store.data.list);
-        image(ui.painter(), &self.art.sky, screen);
+        titlebar::sky(ui.painter(), screen, &self.art.sky);
         // Consume configured chords before the text editor handles them.
         let ctx = ui.ctx();
         if self.tools.dialog.is_none() && !Popup::is_any_open(ctx) {
@@ -646,7 +679,14 @@ impl App {
         let wide = w >= 1000.;
         let logo = if wide { 37. } else { 34. };
         let left = start + if wide { 145. } else { 47. };
-        let (badge, sr, shot) = header_actions(w, left, end, cy);
+        let Header {
+            badge,
+            search: sr,
+            shot,
+            add,
+            divider,
+            recover,
+        } = header_actions(w, left, end, cy);
         let tools = rect(shot.left(), cy - 22., end - shot.left() + 4., 44.);
         if titlebar::window(ui, bounds, &[badge, sr, tools]) {
             ui.ctx().send_viewport_cmd(View::Close);
@@ -764,10 +804,35 @@ impl App {
         ) {
             self.on_top(ui.ctx());
         }
-        p.vline(end - 96., cy - 11.0..=cy + 11., Stroke::new(1_f32, EDGE));
+        let reset = area(
+            ui,
+            "recover-desktop",
+            recover,
+            "复位桌宠、参考图、网页贴和便利贴",
+        );
+        let t = hover(ui.ctx(), reset.id.with("hot"), reset.hovered());
+        let ink = mix(SUB, BLUE, t);
+        p.rect_filled(recover, 10, FAINT.gamma_multiply(t));
+        let mut rotor = Rotation {
+            origin: recover.center(),
+            angle: if motion::enabled(ui.ctx()) {
+                -0.64 * t
+            } else {
+                0.
+            },
+        };
+        if recover.width() > 40. {
+            rotor.origin.x -= 18.;
+            centered(&p, recover.center() + vec2(12., 0.), "复位", 14., ink);
+        }
+        rotor.icon(&p, "rotate-ccw", 19. + t, ink);
+        if reset.clicked() {
+            self.recover_desktop(ui.ctx(), frame, false);
+        }
+        p.vline(divider, cy - 11.0..=cy + 11., Stroke::new(1_f32, EDGE));
         if button_with_hint(
             ui,
-            center(end - 159., cy, 84., 39.),
+            add,
             "plus",
             "添加",
             WHITE,
@@ -1065,7 +1130,17 @@ mod tests {
             for mac in [true, false] {
                 let (start, end) = titlebar::content(w, mac);
                 let left = start + if w >= 1000. { 145. } else { 47. };
-                let (entry, search, shot) = header_actions(w, left, end, 32.5);
+                let Header {
+                    badge: entry,
+                    search,
+                    shot,
+                    add,
+                    divider,
+                    recover,
+                } = header_actions(w, left, end, 32.5);
+                assert!(shot.right() + 8. <= add.left());
+                assert!(add.right() < divider && divider < recover.left());
+                assert!(recover.right() + 5. <= end - 79.);
                 assert!(entry.width() >= 187.99);
                 assert!(search.width() >= 109.);
                 assert!(entry.right() + 14.9 <= search.left());

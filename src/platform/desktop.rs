@@ -10,6 +10,8 @@ mod picker;
 #[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
 #[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
 mod native;
+#[cfg(windows)]
+pub(crate) use native::LibraryCorners;
 #[cfg(target_os = "macos")]
 pub(crate) use native::{offered_drop, wake_desktop};
 
@@ -60,6 +62,14 @@ pub fn work_area(frame: &eframe::Frame, ctx: &Context) -> Rect {
         Pos2::ZERO,
         monitor.unwrap_or_else(|| ctx.screen_rect().size()),
     )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn dock_height(frame: &eframe::Frame, ctx: &Context) -> f32 {
+    handle(frame)
+        .and_then(native::dock_height)
+        .unwrap_or_default()
+        / scale(ctx)
 }
 
 pub fn background(frame: &eframe::Frame, active: bool) {
@@ -237,6 +247,24 @@ pub(crate) fn reference_drag(ctx: &Context) -> Option<(Pos2, bool)> {
         return None;
     }
     window_drag(ctx)
+}
+
+/// Match the controls to the display under the grab, even when most of
+/// the native surface is outside that display. Do not limit the image.
+pub(crate) fn reference_work(ctx: &Context, pointer: Pos2) -> Option<Rect> {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        return None;
+    }
+    work_at(ctx, pointer)
+}
+
+pub(crate) fn work_at(ctx: &Context, pointer: Pos2) -> Option<Rect> {
+    if !pointer.is_finite() {
+        return None;
+    }
+    let factor = scale(ctx);
+    let area = native::reference_work(pointer * factor).filter(Rect::is_positive)?;
+    Some(Rect::from_min_max(area.min / factor, area.max / factor))
 }
 
 pub(crate) fn window_drag(ctx: &Context) -> Option<(Pos2, bool)> {

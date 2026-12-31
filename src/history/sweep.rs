@@ -281,18 +281,20 @@ mod tests {
     fn finish_deletes_only_managed_files_once_and_never_reuses_a_reserved_id() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(dir.path().into()).unwrap();
-        let source = dir.path().join("原始文件.txt");
+        let folder = dir.path().join("原文件夹");
+        fs::create_dir(&folder).unwrap();
+        let source = folder.join("原始文件.txt");
         fs::write(&source, b"untouched").unwrap();
-        db.data.add_file(source.to_str().unwrap());
+        assert_eq!(db.data.add_files(&[folder, source.clone()]), 2);
         let old = db
             .add_image(&RgbaImage::new(9, 5), Kind::Shot, String::new())
             .unwrap();
         let (hung, image) = note(&mut db, false);
         let (open, kept) = note(&mut db, true);
-        assert_eq!(db.sweep().unwrap(), 3);
+        assert_eq!(db.sweep().unwrap(), 4);
         db.change(|data| data.add_text("新复制".into(), 2)).unwrap();
         assert_eq!(db.sweep().unwrap(), 1);
-        assert_eq!(db.swept(), 4);
+        assert_eq!(db.swept(), 5);
         db.data.next_id = old;
         let new = db
             .add_image(&RgbaImage::new(7, 8), Kind::Image, String::new())

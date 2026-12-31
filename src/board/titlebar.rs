@@ -13,31 +13,82 @@ pub(super) fn content(width: f32, mac: bool) -> (f32, f32) {
     }
 }
 
-/// A semitransparent highlight picks up the sky below. There is no second
-/// band of chrome between the window controls and the library tools.
-pub(crate) fn glass(p: &Painter, r: Rect) {
-    let mut mesh = Mesh::default();
-    for (x, top, bottom) in [
-        (
-            r.left(),
-            white(246),
+/// Only library surfaces use these edges. A maximized or full-screen
+/// viewport must be flush with its display, including during transitions.
+pub(crate) fn radius(ctx: &Context) -> u8 {
+    if ctx.input(|i| i.viewport().maximized == Some(true) || i.viewport().fullscreen == Some(true))
+    {
+        0
+    } else {
+        17
+    }
+}
+
+pub(crate) fn band(radius: u8, top: bool) -> CornerRadius {
+    let (north, south) = if top { (radius, 0) } else { (0, radius) };
+    CornerRadius {
+        nw: north,
+        ne: north,
+        sw: south,
+        se: south,
+    }
+}
+
+pub(crate) fn backdrop(ctx: &Context, layer: LayerId, color: Color32) {
+    ctx.layer_painter(layer)
+        .rect_filled(ctx.screen_rect(), radius(ctx), color);
+}
+
+fn wallpaper(p: &Painter, r: Rect, corners: CornerRadius, tex: &TextureHandle, uv: Rect) {
+    p.add(epaint::RectShape::filled(r, corners, WHITE).with_texture(tex.id(), uv));
+}
+
+pub(super) fn sky(p: &Painter, r: Rect, texture: &TextureHandle) {
+    wallpaper(
+        p,
+        r,
+        CornerRadius::same(radius(p.ctx())),
+        texture,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+    );
+}
+
+// Cache the original three color stops in a two-row texture. The rounded
+// fill and gradient now share one anti-aliased outline at any backing scale.
+fn highlight(ctx: &Context) -> TextureHandle {
+    let key = Id::new("library-glass");
+    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return texture;
+    }
+    let mut pixels = Vec::with_capacity(202);
+    for [left, middle, right] in [
+        [white(246), WHITE, white(248)],
+        [
             Color32::from_rgba_unmultiplied(251, 247, 240, 225),
-        ),
-        (r.left() + r.width() * 0.39, WHITE, white(236)),
-        (
-            r.right(),
-            white(248),
+            white(236),
             Color32::from_rgba_unmultiplied(239, 246, 255, 223),
-        ),
+        ],
     ] {
-        mesh.colored_vertex(pos2(x, r.top()), top);
-        mesh.colored_vertex(pos2(x, r.bottom()), bottom);
+        pixels.extend((0..=100).map(|i| {
+            if i <= 39 {
+                mix(left, middle, i as f32 / 39.)
+            } else {
+                mix(middle, right, (i - 39) as f32 / 61.)
+            }
+        }));
     }
-    for i in [0, 2] {
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i + 1, i + 2, i + 3);
-    }
-    p.add(Shape::mesh(mesh));
+    let texture = ctx.load_texture(
+        "library-glass",
+        ColorImage::new([101, 2], pixels),
+        TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp(key, texture.clone()));
+    texture
+}
+
+pub(crate) fn glass(p: &Painter, r: Rect) {
+    let uv = Rect::from_min_max(pos2(0.5 / 101., 0.25), pos2(100.5 / 101., 0.75));
+    wallpaper(p, r, band(radius(p.ctx()), true), &highlight(p.ctx()), uv);
     p.hline(
         r.x_range(),
         r.bottom(),
@@ -344,6 +395,31 @@ pub(crate) fn window(ui: &Ui, header: Rect, tools: &[Rect]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_corners_follow_maximize_fullscreen_and_restore() {
+        let ctx = Context::default();
+        for (max, full, expected) in [
+            (false, false, 17),
+            (true, false, 0),
+            (false, true, 0),
+            (false, false, 17),
+        ] {
+            let mut input = RawInput::default();
+            let viewport = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            viewport.maximized = Some(max);
+            viewport.fullscreen = Some(full);
+            let _ = ctx.run(input, |ctx| {
+                let r = radius(ctx);
+                assert_eq!(r, expected);
+                let top = band(r, true);
+                assert_eq!([top.nw, top.ne, top.sw, top.se], [r, r, 0, 0]);
+                let bottom = band(r, false);
+                assert_eq!([bottom.nw, bottom.ne, bottom.sw, bottom.se], [0, 0, r, r]);
+                assert_eq!(highlight(ctx).id(), highlight(ctx).id());
+            });
+        }
+    }
 
     #[test]
     fn resizing_keeps_opposite_edge_fixed_and_respects_library_minimum() {

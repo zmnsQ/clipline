@@ -11,6 +11,8 @@ use std::time::Duration;
 mod crop;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod safari;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "macos")]
@@ -27,6 +29,26 @@ pub(super) struct Pages {
     open: Vec<Page>,
 }
 impl Pages {
+    /// Move the native hosts, never recreate the browser or reload an
+    /// unrelated URL. Positions are absolute egui points on the new display.
+    pub(crate) fn recenter(&mut self, work: Rect, occupied: &mut Vec<Rect>) {
+        if !work.is_finite() || work.width() < BAR.x || work.height() < HEADER + BAR.y {
+            return;
+        }
+        for (index, page) in self.open.iter_mut().enumerate() {
+            page.recenter(work, index);
+            if let Some(region) = page.region.filter(|_| page.pinned()) {
+                let size = region.size() * page.shown[0];
+                let clip = Rect::from_min_size(page.anchor - vec2(size.x * 0.5, size.y), size);
+                let bar = Rect::from_center_size(page.anchor + vec2(0., BAR.y * 0.5 + 3.), BAR);
+                let r = clip.union(bar);
+                page.anchor += crate::workspace::recovery_slot(work, r, occupied).min - r.min;
+            } else {
+                page.preview = crate::workspace::recovery_slot(work, page.preview, occupied);
+            }
+        }
+    }
+
     pub(super) fn request(&mut self, id: u64) {
         self.requested = Some(id);
     }
@@ -71,6 +93,7 @@ struct Page {
     browser: Option<Browser>,
     failure: Option<String>,
     focus: bool,
+    reposition: bool,
     work: Rect,
     preview: Rect,
     region: Option<Rect>,
@@ -127,6 +150,7 @@ impl Page {
             browser: None,
             failure: None,
             focus: true,
+            reposition: false,
             work,
             preview: constrain(Rect::from_center_size(origin, size), work),
             region: None,
@@ -141,6 +165,40 @@ impl Page {
 
     fn source(&self) -> Vec2 {
         self.preview.size() - vec2(0., HEADER)
+    }
+
+    fn recenter(&mut self, work: Rect, index: usize) {
+        self.work = work;
+        self.move_start = None;
+        self.reposition = true;
+        let center = work.center() + Vec2::splat((index % 5) as f32 * 18.);
+        let size = self
+            .preview
+            .size()
+            .min(work.size() - vec2(0., BAR.y + 4. - HEADER));
+        self.preview = constrain(Rect::from_center_size(center, size), work);
+        // Moving to a smaller display may shrink the layout viewport. Keep
+        // the selected dimensions whenever possible and drop stale drags.
+        let source = self.source();
+        let fit = |r: Rect| {
+            constrain(
+                Rect::from_min_size(r.min, r.size().min(source)),
+                Rect::from_min_size(Pos2::ZERO, source),
+            )
+        };
+        if let Some(editor) = &mut self.choose {
+            *editor = crop::Selection::new(source, Some(fit(editor.region)));
+        }
+        if let Some(region) = self.region {
+            let region = fit(region);
+            self.region = Some(region);
+            let max = self.zoom_limits()[1];
+            self.zoom = self.zoom.min(max);
+            self.shown[0] = self.shown[0].min(max);
+            let visible = region.size() * self.shown[0];
+            self.anchor = center + vec2(0., (visible.y - BAR.y - 3.) * 0.5);
+            self.fit_anchor(visible);
+        }
     }
     fn pinned(&self) -> bool {
         self.region.is_some() && self.choose.is_none()
@@ -225,7 +283,12 @@ impl Page {
                 end = true;
                 return;
             }
-            if let Some(pos) = pos {
+            if self.reposition {
+                // The builder may still contain the requested position after
+                // a native monitor change. Re-issue it once unconditionally.
+                ctx.send_viewport_cmd(View::Minimized(false));
+                ctx.send_viewport_cmd(View::OuterPosition(surface.min));
+            } else if let Some(pos) = pos {
                 origin = pos;
             }
             if std::mem::take(&mut self.focus) {
@@ -291,6 +354,7 @@ impl Page {
         } else if pinned {
             end = self.controls(root);
         }
+        self.reposition = false;
         !end
     }
 
@@ -426,6 +490,9 @@ impl Page {
             .with_active(false)
             .with_transparent(true);
         root.show_viewport_immediate(id, view, |ctx, _| {
+            if self.reposition {
+                ctx.send_viewport_cmd(View::OuterPosition(bar.min));
+            }
             let mut close = ctx.input(|i| i.viewport().close_requested());
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                 let p = ui.painter();
@@ -559,6 +626,54 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recenter_moves_the_clip_and_its_controls_without_replacing_the_page() {
+        let from = rect(-1440., 27., 1440., 827.);
+        let work = rect(0., 25., 1280., 754.);
+        let mut pin = Page::new(1, "https://www.bilibili.com/", from, 0);
+        let region = rect(100., 76., 211., 148.);
+        pin.commit(region);
+        pin.move_start = Some((from.center(), pin.anchor));
+        pin.zoom = 1.4;
+        pin.opacity = 72.;
+        pin.shown = [pin.zoom, pin.opacity];
+        let mut editor = Page::new(2, "https://example.org/", from, 1);
+        editor.choose = Some(crop::Selection::new(editor.source(), Some(region)));
+        let mut pages = Pages {
+            open: vec![pin, editor],
+            ..Default::default()
+        };
+        pages.recenter(work, &mut Vec::new());
+        let pin = &pages.open[0];
+        let size = region.size() * pin.zoom;
+        let clip = Rect::from_min_size(pin.anchor - vec2(size.x / 2., size.y), size);
+        let bar = Rect::from_center_size(pin.anchor + vec2(0., BAR.y * 0.5 + 3.), BAR);
+        assert!(pin.reposition && pin.move_start.is_none());
+        assert!(work.contains_rect(clip) && work.contains_rect(bar));
+        assert!(clip.union(bar).center().distance(work.center()) < 0.01);
+        assert_eq!(pin.region, Some(region));
+        assert_eq!(pin.shown, [1.4, 72.]);
+        assert!(
+            pages
+                .open
+                .iter()
+                .all(|page| work.contains_rect(page.preview))
+        );
+        assert_eq!(pages.open[1].choose.as_ref().unwrap().region, region);
+    }
+
+    #[test]
+    fn recenter_on_smaller_monitor_keeps_the_full_selection_reachable() {
+        let mut page = Page::new(1, "https://example.org/", rect(0., 25., 1920., 1000.), 0);
+        page.commit(Rect::from_min_size(Pos2::ZERO, page.source()));
+        let work = rect(-1024., -680., 1024., 680.);
+        page.recenter(work, 4);
+        assert!(work.contains_rect(page.preview));
+        let region = page.region.unwrap();
+        assert!(Rect::from_min_size(Pos2::ZERO, page.source()).contains_rect(region));
+        assert!(page.anchor.y + BAR.y + 3. <= work.bottom());
+    }
+
     #[test]
     fn pinned_web_layout_preserves_document_coordinates_across_zoom() {
         let region = rect(147.5, 118., 211., 109.);

@@ -49,6 +49,34 @@ impl Display {
         Some(reply.value32()?.collect())
     }
 
+    fn work_for(&self, frame: Rect) -> Option<Rect> {
+        let (conn, root) = (&self.conn, self.root);
+        let usable = self.usable();
+        let monitor = conn
+            .randr_get_monitors(root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .into_iter()
+            .flat_map(|reply| reply.monitors)
+            .map(|m| {
+                Rect::from_min_size(
+                    pos2(m.x.into(), m.y.into()),
+                    vec2(m.width.into(), m.height.into()),
+                )
+            })
+            .max_by_key(|r| {
+                let overlap = r.intersect(frame).size().max(egui::Vec2::ZERO);
+                (overlap.x * overlap.y) as u64
+            })
+            .or(usable)?;
+        Some(
+            usable
+                .map(|r| r.intersect(monitor))
+                .filter(Rect::is_positive)
+                .unwrap_or(monitor),
+        )
+    }
+
     fn usable(&self) -> Option<Rect> {
         let desk = self
             .property(b"_NET_CURRENT_DESKTOP", 0, 1)
@@ -96,31 +124,35 @@ pub fn work_area(handle: RawWindowHandle) -> Option<Rect> {
             pos2(origin.dst_x.into(), origin.dst_y.into()),
             vec2(size.width.into(), size.height.into()),
         );
-        let usable = display.usable();
-        let monitor = conn
-            .randr_get_monitors(root, true)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .into_iter()
-            .flat_map(|reply| reply.monitors)
-            .map(|m| {
-                Rect::from_min_size(
-                    pos2(m.x.into(), m.y.into()),
-                    vec2(m.width.into(), m.height.into()),
-                )
-            })
-            .max_by_key(|r| {
-                let overlap = r.intersect(frame).size().max(egui::Vec2::ZERO);
-                (overlap.x * overlap.y) as u64
-            })
-            .or(usable)?;
-        Some(
-            usable
-                .map(|r| r.intersect(monitor))
-                .filter(Rect::is_positive)
-                .unwrap_or(monitor),
-        )
+        display.work_for(frame)
     })
+}
+
+pub(super) fn reference_work(cursor: Pos2) -> Option<Rect> {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    // A fresh query on every pointer move would make several X11 round
+    // trips. Refresh on display changes or after a short cache interval.
+    thread_local! {
+        static RECENT: Cell<Option<(Instant, Rect)>> = const { Cell::new(None) };
+    }
+    let cursor = cursor.round();
+    if let Some((stamp, area)) = RECENT.get()
+        && stamp.elapsed() < Duration::from_secs(1)
+        && area.contains(cursor)
+        && cursor.x < area.right()
+        && cursor.y < area.bottom()
+    {
+        return Some(area);
+    }
+    let area = DISPLAY.with(|d| {
+        d.as_ref()?
+            .work_for(Rect::from_min_size(cursor, vec2(1., 1.)))
+    })?;
+    RECENT.set(Some((Instant::now(), area)));
+    Some(area)
 }
 
 pub(super) fn drag_pointer() -> Option<(Pos2, bool)> {

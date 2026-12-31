@@ -84,6 +84,7 @@ pub(super) struct Desk {
     pet_window: Option<desktop::Companion>,
     pet_hover: bool,
     pet_height: f32,
+    dock_height: f32,
     stage: motion::Stage,
     page: usize,
     folded: bool,
@@ -174,7 +175,25 @@ impl Desk {
 
     fn pet_center(&self, normalized: Option<[f32; 2]>) -> Pos2 {
         let size = self.area.map_or(vec2(1340., HEIGHT), |r| r.size());
-        self.allow_room(size, home_position(size, normalized))
+        self.home(size, normalized)
+    }
+
+    // The work area still governs the line and popovers. Only the pet can
+    // travel behind the Dock. Accessory rows never change a saved anchor.
+    fn pet_space(&self, work: Vec2) -> Vec2 {
+        work + vec2(0., self.dock_height)
+    }
+
+    fn pet_area(&self, ctx: &Context) -> Rect {
+        let work = self.work_rect(ctx);
+        Rect::from_min_size(work.min, self.pet_space(work.size()))
+    }
+
+    fn home(&self, work: Vec2, saved: Option<[f32; 2]>) -> Pos2 {
+        match saved {
+            Some(point) => position(self.pet_space(work), point),
+            None => self.allow_room(work, work.to_pos2()),
+        }
     }
     fn allow_room(&self, size: Vec2, p: Pos2) -> Pos2 {
         let side = if self.system_arc {
@@ -198,22 +217,27 @@ impl Desk {
     }
     fn fit(&mut self, ctx: &Context, frame: &eframe::Frame, pet: Option<[f32; 2]>) {
         let work = desktop::work_area(frame, ctx);
+        #[cfg(target_os = "macos")]
+        {
+            self.dock_height = desktop::dock_height(frame, ctx);
+        }
+        let extent = self.pet_space(work.size()).y;
         let height =
             if self.editing || self.grab.is_some() || self.aim || self.destination.is_some() {
-                work.height() - 1.
+                extent - 1.
             } else {
-                let home = self.allow_room(work.size(), home_position(work.size(), pet));
+                let home = self.home(work.size(), pet);
                 (self.life.travel_bottom(home) + self.bottom_margin().max(142.))
                     .max(if self.picker { PICKER_SPACE } else { 0. })
                     .ceil()
                     .max(if self.visits.falling() {
-                        perch::floor(work.height(), home.y) + 148.
+                        perch::floor(extent, home.y) + 148.
                     } else if self.visits.extended() {
                         HEIGHT * self.line.scale() + 169.
                     } else {
                         HEIGHT * self.line.scale()
                     })
-                    .min(work.height() - 1.)
+                    .min(extent - 1.)
             };
         // The extra viewport follows the same work-area origin. The line
         // needs no full-height buffer just because the pet moved downstairs.
@@ -439,6 +463,21 @@ impl Desk {
             ctx.send_viewport_cmd(View::Focus);
             ctx.request_repaint();
         }
+    }
+
+    pub(super) fn reset_position(&mut self, now: f64) {
+        self.grab = None;
+        self.pet_press = None;
+        self.toolbar = companion::Toolbar::default();
+        self.visits = perch::Visits::default();
+        self.life.rest(self.pet_center(None), now);
+        self.aim = false;
+        self.play = None;
+        self.destination = None;
+        self.check_at = 0.;
+        // Re-apply the line frame too, e.g. after unplugging a display.
+        self.surface_height = 0.;
+        self.greeting = Some(now);
     }
 
     pub(super) fn work_rect(&self, ctx: &Context) -> Rect {
@@ -994,19 +1033,16 @@ impl App {
     }
 }
 
-// Store a point inside the available travel range. Switching displays or
-// changing DPI keeps the pet and every control within reach.
+// Bound only the resting body. The user may let indicators cross the edge.
+const PET_EDGE: Vec2 = vec2(60., 66.);
 fn travel(size: Vec2) -> Vec2 {
-    (size - vec2(216., 248.)).max(Vec2::splat(1.))
-}
-fn home_position(size: Vec2, saved: Option<[f32; 2]>) -> Pos2 {
-    position(size, saved.unwrap_or([1., 1.]))
+    (size - 2. * PET_EDGE).max(Vec2::splat(1.))
 }
 fn position(size: Vec2, normalized: [f32; 2]) -> Pos2 {
-    pos2(108., 122.) + Vec2::from(normalized).clamp(Vec2::ZERO, Vec2::splat(1.)) * travel(size)
+    PET_EDGE.to_pos2() + Vec2::from(normalized).clamp(Vec2::ZERO, Vec2::splat(1.)) * travel(size)
 }
 fn normalize(size: Vec2, at: Pos2) -> [f32; 2] {
-    ((at - pos2(108., 122.)) / travel(size))
+    ((at - PET_EDGE.to_pos2()) / travel(size))
         .clamp(Vec2::ZERO, Vec2::splat(1.))
         .into()
 }
@@ -1064,9 +1100,34 @@ mod tests {
             assert_eq!(desk.pet_center(None), size.to_pos2() - vec2(108., 126.));
             assert_eq!(
                 desk.pet_center(Some([1., 0.])),
-                pos2(size.x - 108., companion::headroom(false))
+                pos2(size.x - PET_EDGE.x, PET_EDGE.y)
             );
         }
+    }
+
+    #[test]
+    fn manual_placement_ignores_dock_and_optional_accessories() {
+        let work = vec2(1440., 820.);
+        let mut desk = Desk {
+            area: Some(Rect::from_min_size(pos2(-1440., 24.), work)),
+            dock_height: 80.,
+            system_arc: true,
+            number_rows: true,
+            media_space: true,
+            ..Default::default()
+        };
+        desk.devices.extra = 91.;
+        let saved = normalize(desk.pet_space(work), pos2(1500., 900.));
+        let at = pos2(1380., 834.);
+        assert!(desk.pet_center(None).y <= work.y - 315.);
+        assert_eq!(desk.pet_center(Some(saved)), at);
+        assert_eq!(perch::floor(900., at.y), at.y);
+        desk.number_rows = false;
+        desk.devices.extra = 0.;
+        desk.media_space = false;
+        desk.system_arc = false;
+        assert_eq!(desk.pet_center(Some(saved)), at);
+        assert_eq!(desk.pet_center(None), pos2(1332., 694.));
     }
 
     #[test]
@@ -1074,11 +1135,11 @@ mod tests {
         for size in [vec2(1440., 900.), vec2(850., 600.), vec2(3840., 2160.)] {
             for point in [pos2(-500., -200.), pos2(9999., 9999.), pos2(520., 335.)] {
                 let p = position(size, normalize(size, point));
-                assert!(p.x >= 108. && p.x <= size.x - 108.);
-                assert!(p.y >= 122. && p.y <= size.y - 126.);
+                assert!(p.x >= PET_EDGE.x && p.x <= size.x - PET_EDGE.x);
+                assert!(p.y >= PET_EDGE.y && p.y <= size.y - PET_EDGE.y);
                 assert!(p.distance(position(size, normalize(size, p))) < 0.01);
             }
-            assert_eq!(position(size, [1., 1.]), size.to_pos2() - vec2(108., 126.));
+            assert_eq!(position(size, [1., 1.]), size.to_pos2() - PET_EDGE);
         }
     }
     #[test]

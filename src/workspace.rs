@@ -3,6 +3,8 @@
 use super::*;
 use egui::{Id, Rect, ViewportBuilder, ViewportId, WindowLevel, vec2};
 
+pub(crate) const LIBRARY_TITLE: &str = "Clipline 晾剪 · 主窗口";
+
 pub(super) struct Tools {
     pub desktop: bool,
     pub selected: Option<u64>,
@@ -92,6 +94,9 @@ pub(super) struct Windows {
     focus: bool,
     search: bool,
     bounds: Option<Rect>,
+    recover_library: Option<Rect>,
+    #[cfg(windows)]
+    corners: platform::desktop::LibraryCorners,
     mounted: bool,
     pub(super) capture: Option<bool>,
     shot_on_desktop: bool,
@@ -134,6 +139,33 @@ pub(super) fn editor_bounds(work: Rect) -> Rect {
     Rect::from_center_size(work.center() + vec2(0., offset), size)
 }
 
+/// Only used on explicit recovery. Try the preferred location and then the
+/// sides and corners, so a recovered pin won't hide a note's drag handle.
+pub(super) fn recovery_slot(work: Rect, preferred: Rect, occupied: &mut Vec<Rect>) -> Rect {
+    let mut best = preferred;
+    let mut overlap = f32::INFINITY;
+    let margin = egui::Vec2::splat(14.);
+    let lo = (work.min + margin).min((work.max - preferred.size()).max(work.min));
+    let hi = (work.max - margin - preferred.size()).max(lo);
+    for y in [preferred.top(), lo.y, hi.y] {
+        for x in [preferred.left(), hi.x, lo.x] {
+            let r = Rect::from_min_size(egui::pos2(x, y), preferred.size());
+            let covered: f32 = occupied
+                .iter()
+                .map(|other| other.expand(10.).intersect(r))
+                .filter(|area| area.is_positive())
+                .map(|area| area.area())
+                .sum();
+            if covered < overlap {
+                best = r;
+                overlap = covered;
+            }
+        }
+    }
+    occupied.push(best);
+    best
+}
+
 impl App {
     #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn system_menu(
@@ -145,6 +177,11 @@ impl App {
         use platform::Action::*;
         match action {
             Show => self.open_library(ctx, false),
+            Recover => {
+                // The tray remains reachable even if the library itself is lost.
+                self.open_library(ctx, false);
+                self.recover_desktop(ctx, frame, true);
+            }
             Summon => {
                 self.summon_line(ctx);
                 // The system menu is also the recovery route when neither
@@ -178,6 +215,28 @@ impl App {
                 }
                 ctx.send_viewport_cmd(View::Close);
             }
+        }
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    pub(super) fn recover_desktop(
+        &mut self,
+        ctx: &Context,
+        frame: &eframe::Frame,
+        from_tray: bool,
+    ) {
+        let work = platform::desktop::window_drag(ctx)
+            .and_then(|(point, _)| platform::desktop::work_at(ctx, point))
+            .unwrap_or_else(|| platform::desktop::work_area(frame, ctx));
+        if from_tray {
+            self.windows.recover_library = Some(work);
+        }
+        let mut occupied = self.pins.recenter(ctx, work);
+        self.web.recenter(work, &mut occupied);
+        self.stickies.recenter(work, &mut occupied);
+        if self.store.data.pet_position.is_none() || self.change(|s| s.pet_position = None) {
+            self.desk.reset_position(self.clock);
+            self.message("桌面内容已复位");
         }
         ctx.request_repaint_of(ViewportId::ROOT);
     }
@@ -403,6 +462,10 @@ impl App {
         let library_open = !active || self.windows.present_library();
         #[cfg(target_os = "macos")]
         let library_open = library_open && !self.windows.hidden;
+        #[cfg(windows)]
+        if active && (!library_open || !self.windows.mounted) {
+            self.windows.corners = Default::default();
+        }
         self.trim_previews(library_open);
         self.desk
             .sync(ctx, frame, &self.store.data, self.windows.desktop.busy());
@@ -479,7 +542,7 @@ impl App {
             .min
             .clamp(work.min, (work.max - size - vec2(0., 34.)).max(work.min));
         let mut window = ViewportBuilder::default()
-            .with_title("Clipline 晾剪 · 主窗口")
+            .with_title(LIBRARY_TITLE)
             .with_decorations(false)
             .with_titlebar_shown(false)
             .with_transparent(true)
@@ -532,6 +595,10 @@ impl App {
     }
 
     fn library_surface(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        #[cfg(windows)]
+        self.windows
+            .corners
+            .update(ctx, frame, board::titlebar::radius(ctx));
         #[cfg(target_os = "macos")]
         if let Some(at) = self.windows.retry_focus {
             if ctx.input(|i| i.focused) {
@@ -556,6 +623,20 @@ impl App {
                 self.show_latest();
                 ctx.memory_mut(|m| m.request_focus(Id::new("search")));
             }
+        }
+        if let Some(work) = self.windows.recover_library.take()
+            && !ctx.input(|i| {
+                i.viewport().maximized == Some(true) || i.viewport().fullscreen == Some(true)
+            })
+        {
+            let size = ctx
+                .screen_rect()
+                .size()
+                .min(work.size())
+                .max(vec2(850., 600.));
+            let target = Rect::from_center_size(work.center(), size);
+            ctx.send_viewport_cmd(View::InnerSize(size));
+            ctx.send_viewport_cmd(View::OuterPosition(target.min.max(work.min)));
         }
         self.outbound(ctx, frame);
         if self.tools.editor.is_some() {
@@ -594,6 +675,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_avoids_hiding_notes_behind_pins_and_controls() {
+        let work = Rect::from_min_size(egui::pos2(-1440., 26.), vec2(1440., 874.));
+        let pin = Rect::from_center_size(work.center(), vec2(438., 274.));
+        let mut used = vec![pin];
+        let note = Rect::from_center_size(work.center() + vec2(170., 52.), vec2(326., 309.));
+        for _ in 0..2 {
+            let slot = recovery_slot(work, note, &mut used);
+            assert!(work.contains_rect(slot));
+            assert!(used[..used.len() - 1].iter().all(|r| !slot.intersects(*r)));
+        }
+    }
+
     #[test]
     fn capture_keeps_an_open_library_visible_without_opening_a_closed_one() {
         let mut windows = Windows::default();

@@ -614,6 +614,7 @@ impl App {
                         index: 0,
                     },
                     name: &offer.name,
+                    folder: offer.folder,
                     photo: None,
                     shot: false,
                     developing: offer.image,
@@ -626,6 +627,7 @@ impl App {
                         delivery::Paper {
                             target,
                             name: &file.name,
+                            folder: file.is_folder(),
                             photo: self.thumbs.get(&target.id),
                             shot: file.kind == Kind::Shot,
                             developing: false,

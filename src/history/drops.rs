@@ -57,7 +57,7 @@ impl Batch {
     pub fn new(files: Vec<egui::DroppedFile>) -> Self {
         let mut seen = HashSet::new();
         let mut sources = vec![];
-        for file in files.into_iter().take(200) {
+        for file in files.into_iter().take(Library::LIMIT) {
             let name = file
                 .path
                 .as_deref()
@@ -66,24 +66,29 @@ impl Batch {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            if let Some(bytes) = file.bytes {
+            let reference = file
+                .path
+                .as_deref()
+                .and_then(Path::to_str)
+                .and_then(local_reference);
+            // A folder can have an image-like extension or a preview
+            // supplied by Finder. Keep the folder itself in both cases.
+            if let Some(bytes) = file.bytes
+                && !matches!(reference, Some((_, true)))
+            {
                 // A provider may remove its temporary path immediately after
                 // the drop. Its supplied data takes precedence over that URL.
                 sources.push(Source::Bytes(name, bytes));
                 continue;
             }
-            let Some(path) = file
-                .path
-                .as_deref()
-                .and_then(Path::to_str)
-                .and_then(local_file)
-            else {
+            let Some((path, folder)) = reference else {
                 continue;
             };
             if !seen.insert(path.to_owned()) {
                 continue;
             }
-            if supported(path)
+            if !folder
+                && supported(path)
                 && let Ok(input) = fs::File::open(path)
             {
                 sources.push(Source::Image(path.to_string_lossy().into_owned(), input));
@@ -268,19 +273,42 @@ mod tests {
             .iter()
             .map(|&id| store.data.find(id).unwrap().kind)
             .collect();
-        assert_eq!(kinds, [Kind::Image, Kind::File, Kind::Shot]);
+        assert_eq!(kinds, [Kind::Image, Kind::File, Kind::Shot, Kind::File]);
         assert_eq!(
             ids,
             store
                 .data
                 .items
                 .iter()
-                .take(3)
+                .take(4)
                 .map(|i| i.id)
                 .collect::<Vec<_>>()
         );
         assert_eq!(store.export(ids[1]).unwrap().path(), pdf);
+        assert!(store.data.find(ids[3]).unwrap().is_folder());
+        assert_eq!(store.export(ids[3]).unwrap().path(), root.path());
         assert!(store.image(ids[0], false).is_ok() && store.image(ids[2], true).is_ok());
+    }
+
+    #[test]
+    fn directory_with_picture_extension_and_preview_remains_one_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("素材.png");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("child.txt"), b"untouched").unwrap();
+        let mut preview = at(&folder);
+        preview.bytes = Some(Arc::from(
+            include_bytes!("../../assets/samples/chart.png").as_slice(),
+        ));
+        let db = root.path().join("store");
+        let mut store = Store::open(db.clone()).unwrap();
+        let batch = Batch::new(vec![preview, at(&folder)]);
+        let ids = store.accept_drop(batch.prepare(&db).unwrap()).unwrap();
+        assert_eq!(ids.len(), 1);
+        let item = store.data.find(ids[0]).unwrap();
+        assert!(item.is_folder());
+        assert_eq!(store.export(item.id).unwrap().path(), folder);
+        assert!(store.paths(item.id).iter().all(|p| !p.exists()));
     }
 
     #[test]

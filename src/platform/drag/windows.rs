@@ -64,8 +64,8 @@ impl Source {
         let RawWindowHandle::Win32(window) = handle else {
             return Err("无法获取拖动窗口".into());
         };
-        if !path.is_absolute() || !path.is_file() {
-            return Err("找不到原文件，请重新拖入".into());
+        if !path.is_absolute() || !path.metadata().is_ok_and(|m| m.is_file() || m.is_dir()) {
+            return Err("找不到原文件或文件夹，请重新拖入".into());
         }
         if !self.pressed() {
             done.finish(false);

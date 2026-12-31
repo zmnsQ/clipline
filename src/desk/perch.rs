@@ -8,7 +8,7 @@ mod placement;
 use placement::Placement;
 
 pub(super) fn floor(height: f32, home: f32) -> f32 {
-    home.max((height * 0.72).min(650.)).min(height - 126.)
+    home.max((height * 0.72).min(650.)).min(height - PET_EDGE.y)
 }
 
 #[derive(Default)]
@@ -744,7 +744,7 @@ impl App {
         let ready = enabled && !busy && !hover && !self.desk.editing && width >= 550.;
         let request = self.desk.visit_command(ctx, now, request, supported, ready);
         let locked = busy || self.desk.pat.is_some_and(|t| now - t < 1.32);
-        let area = self.desk.area.unwrap_or_else(|| ctx.screen_rect());
+        let area = self.desk.pet_area(ctx);
         let mut ground = home;
         let mut recall = false;
         if let Some(visit) = &mut self.desk.visits.visit {

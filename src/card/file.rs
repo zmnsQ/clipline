@@ -26,7 +26,9 @@ pub(crate) fn color(name: &str) -> Color32 {
     }
 }
 
-pub fn file_icon(p: &Painter, center: Pos2, height: f32, name: &str) {
+pub(crate) const FOLDER: Color32 = rgb(0x398bed);
+
+pub fn file_icon(p: &Painter, center: Pos2, height: f32, item: &Item) {
     document(
         p,
         Rotation {
@@ -35,12 +37,30 @@ pub fn file_icon(p: &Painter, center: Pos2, height: f32, name: &str) {
         },
         center,
         height,
-        name,
+        &item.name,
+        item.is_folder(),
     );
 }
 
-pub(crate) fn document(p: &Painter, rot: Rotation, c: Pos2, h: f32, name: &str) {
+pub(crate) fn document(p: &Painter, rot: Rotation, c: Pos2, h: f32, name: &str, folder: bool) {
     if h < 1. {
+        return;
+    }
+    if folder {
+        let paper = |x, y, w, height, radius, fill| {
+            let r = Rect::from_center_size(c + vec2(x, y) * h, vec2(w, height) * h);
+            rot.paper(p, r, radius * h, fill, Stroke::NONE);
+        };
+        // Raised tab, two inset sheets and a lip matching the card's tilt.
+        paper(0., 0.09, 1.04, 0.68, 0.10, FOLDER.gamma_multiply(0.15));
+        paper(-0.29, -0.275, 0.44, 0.27, 0.08, rgb(0x3789e5));
+        paper(0., 0.018, 1.02, 0.70, 0.09, rgb(0x3789e5));
+        paper(0., -0.075, 0.88, 0.38, 0.036, rgb(0xbdeaff));
+        paper(0., -0.006, 0.91, 0.40, 0.04, WHITE);
+        paper(0., 0.134, 1.06, 0.54, 0.083, rgb(0x479cf3));
+        paper(0., 0.10, 1.06, 0.50, 0.083, rgb(0x6abaff));
+        paper(0., 0.086, 1.06, 0.44, 0.083, rgb(0x78c9ff));
+        paper(0., 0.12, 0.27, 0.043, 0.022, white(204));
         return;
     }
     let hue = color(name);
@@ -102,7 +122,11 @@ pub(crate) fn document(p: &Painter, rot: Rotation, c: Pos2, h: f32, name: &str) 
 }
 
 pub(super) fn hang(p: &Painter, rot: Rotation, r: Rect, item: &Item, lift: f32) {
-    let hue = color(&item.name);
+    let hue = if item.is_folder() {
+        FOLDER
+    } else {
+        color(&item.name)
+    };
     let cap = rect(
         r.left() + 9.,
         r.top() + 9.,
@@ -112,7 +136,14 @@ pub(super) fn hang(p: &Painter, rot: Rotation, r: Rect, item: &Item, lift: f32) 
     rot.paper(p, cap, 6., mix(WHITE, hue, 0.105), Stroke::NONE);
     let h = (cap.height() * 0.68).clamp(38., 88.);
     let c = cap.center() + vec2(0., 3. - 2. * lift);
-    document(p, rot, c, h * (1. + 0.035 * lift), &item.name);
+    document(
+        p,
+        rot,
+        c,
+        h * (1. + 0.035 * lift),
+        &item.name,
+        item.is_folder(),
+    );
     let face = bold((r.width() / 16.8).clamp(13., 16.));
     let name = item.name.replace(char::is_control, " ");
     let title = short(p, &name, face.clone(), r.width() - 32.);

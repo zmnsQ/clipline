@@ -177,14 +177,15 @@ impl ReturnFlight {
         let mut p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("saved-photo")));
         let fade = 1. - motion::smooth(t * 1.42);
         let screen = ctx.screen_rect();
-        p.rect_filled(screen, 0, super::CANVAS.gamma_multiply(fade));
+        let radius = super::titlebar::radius(ctx);
+        p.rect_filled(screen, radius, super::CANVAS.gamma_multiply(fade));
         for (y, h) in [(screen.top() + 32., 64.), (screen.bottom() - 22., 44.)] {
             p.rect_filled(
                 Rect::from_center_size(
                     egui::pos2(screen.center().x, y),
                     egui::vec2(screen.width(), h),
                 ),
-                0,
+                super::titlebar::band(radius, y < screen.center().y),
                 Color32::WHITE.gamma_multiply(fade),
             );
         }

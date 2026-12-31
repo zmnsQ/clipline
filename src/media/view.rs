@@ -224,6 +224,9 @@ impl Playback {
             return false;
         }
         let r = place(ui.max_rect(), pet, bottom).translate(vec2(0., 4. * (1. - self.reveal)));
+        if !r.intersects(ui.clip_rect()) {
+            return false;
+        }
         let mut p = ui.painter().clone();
         p.multiply_opacity(self.reveal);
         rounded_hits(hits, r, HEIGHT / 2., ui.ctx().pixels_per_point());
@@ -332,6 +335,75 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playing_without_artwork_reaches_the_separately_pinned_pet_and_pause_clears_it() {
+        let ctx = Context::default();
+        crate::art::init(&ctx);
+        motion::set_enabled(&ctx, false);
+        let (send, events) = std::sync::mpsc::sync_channel(1);
+        let (stop, _rx) = std::sync::mpsc::channel();
+        let mut playback = Playback {
+            enabled: true,
+            worker: Some(crate::media::Worker {
+                events,
+                _stop: stop,
+            }),
+            ..Default::default()
+        };
+        // The root only covers the line. The pet and the capsule below the
+        // two quota readings belong to a taller, independently pinned window.
+        let screen = rect(0., 0., 1440., 899.);
+        let viewport_id = ViewportId::from_hash_of("clipline-companion");
+        for title in [Some("Safari"), None, Some("哔哩哔哩")] {
+            send.send(title.map(|label| {
+                crate::media::output::Source {
+                    label,
+                    pid: 241,
+                    foreground: true,
+                }
+                .track()
+                .prepare()
+            }))
+            .unwrap();
+            let root = RawInput {
+                screen_rect: Some(rect(0., 0., 1440., 250.)),
+                ..Default::default()
+            };
+            let _ = ctx.run(root, |ctx| playback.sync(ctx, true));
+            let mut input = RawInput {
+                viewport_id,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.viewports.entry(viewport_id).or_default();
+            let mut hits = Vec::new();
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    playback.capsule(ui, pos2(1315., 676.), 224., Style::Bars, &mut hits, true);
+                });
+            });
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(name) = title {
+                assert_eq!(labels, [name, "正在播放"]);
+                assert!(!hits.is_empty());
+                assert!(
+                    hits.iter()
+                        .all(|r| screen.contains_rect(*r) && r.top() >= 848.)
+                );
+            } else {
+                assert!(labels.is_empty() && hits.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn screen_edges_and_both_quota_layouts_leave_room_for_the_capsule() {
         let screen = rect(0., 0., 1440., 900.);

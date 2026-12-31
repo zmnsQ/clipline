@@ -395,7 +395,7 @@ impl App {
         hover: bool,
     ) -> Pos2 {
         let now = self.clock;
-        let ped = self.desk.area.unwrap_or_else(|| ctx.screen_rect());
+        let ped = self.desk.pet_area(ctx);
         let enabled = motion::enabled(ctx) && !self.store.data.pet_still;
         if !enabled || self.desk.grab.is_some() {
             self.desk.life = Life::default();
@@ -770,10 +770,10 @@ mod tests {
                             })
                             .at;
                         assert!(
-                            at.x >= 107.99
-                                && at.y >= 121.99
-                                && at.x <= size.x - 107.99
-                                && at.y <= size.y - 125.99
+                            at.x >= PET_EDGE.x - 0.01
+                                && at.y >= PET_EDGE.y - 0.01
+                                && at.x <= size.x - PET_EDGE.x + 0.01
+                                && at.y <= size.y - PET_EDGE.y + 0.01
                         );
                     }
                 }

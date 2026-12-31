@@ -7,9 +7,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        ClientToScreen, CreateRectRgn, DeleteObject, ExtCreateRegion, GetMonitorInfoW, HRGN,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RDH_RECTANGLES, RGNDATAHEADER,
-        ScreenToClient, SetWindowRgn,
+        ClientToScreen, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ExtCreateRegion,
+        GetMonitorInfoW, HMONITOR, HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow, RDH_RECTANGLES, RGNDATAHEADER, ScreenToClient, SetWindowRgn,
     },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -83,13 +83,26 @@ pub(super) fn background(handle: RawWindowHandle, active: bool) {
 }
 
 pub fn work_area(handle: RawWindowHandle) -> Option<Rect> {
+    // SAFETY: eframe owns this window.
+    monitor_work(unsafe { MonitorFromWindow(hwnd(handle)?, MONITOR_DEFAULTTONEAREST) })
+}
+
+pub(super) fn reference_work(cursor: Pos2) -> Option<Rect> {
+    let point = POINT {
+        x: cursor.x.round() as i32,
+        y: cursor.y.round() as i32,
+    };
+    // SAFETY: the signed point is passed by value in virtual-screen pixels.
+    monitor_work(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_work(monitor: HMONITOR) -> Option<Rect> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    // SAFETY: eframe owns a live window and info is fully allocated.
+    // SAFETY: info is fully allocated and carries its size.
     unsafe {
-        let monitor = MonitorFromWindow(hwnd(handle)?, MONITOR_DEFAULTTONEAREST);
         if GetMonitorInfoW(monitor, &mut info) == 0 {
             return None;
         }
@@ -196,6 +209,66 @@ fn window_region(areas: &[PixelRect]) -> HRGN {
             header.dwSize + header.nRgnSize,
             data.as_ptr().cast(),
         )
+    }
+}
+
+// A driver may present a borderless WGL library with an opaque background.
+// Clip its real HWND on geometry changes, without reading back full frames.
+// Desktop input regions take over the root as soon as it becomes the line.
+#[derive(Default)]
+pub(crate) struct LibraryCorners {
+    applied: Option<(bool, [i32; 2], i32)>,
+}
+
+impl LibraryCorners {
+    pub(crate) fn update(&mut self, ctx: &Context, frame: &eframe::Frame, radius: u8) {
+        let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+        let px = ctx.pixels_per_point();
+        let size = ctx.screen_rect().size() * px;
+        let diameter = (2. * f32::from(radius) * px).round() as i32;
+        let shape = (
+            root,
+            [size.x.round() as i32, size.y.round() as i32],
+            diameter,
+        );
+        if self.applied == Some(shape) {
+            return;
+        }
+        let handle = if root {
+            super::handle(frame)
+        } else {
+            owned_window(crate::workspace::LIBRARY_TITLE)
+        };
+        let Some(window) = handle.and_then(hwnd) else {
+            return;
+        };
+        let mut outer = RECT::default();
+        // SAFETY: HWND belongs to this process. SetWindowRgn takes ownership
+        // only when successful. Zero radius removes the region on maximize.
+        unsafe {
+            if GetWindowRect(window, &mut outer) == 0 {
+                return;
+            }
+            let width = outer.right - outer.left;
+            let height = outer.bottom - outer.top;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+            let region = if diameter > 0 {
+                let r = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+                if r.is_null() {
+                    return;
+                }
+                r
+            } else {
+                null_mut()
+            };
+            if SetWindowRgn(window, region, 1) != 0 {
+                self.applied = Some(shape);
+            } else if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
     }
 }
 

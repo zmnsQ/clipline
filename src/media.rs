@@ -4,6 +4,8 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(test, target_os = "macos"))]
+mod output;
 mod view;
 #[cfg(windows)]
 mod windows;
@@ -81,10 +83,12 @@ impl Track {
         let title = clean(&self.title);
         let artist = clean(&self.artist);
         let source = clean(&self.source);
-        let detail = if artist.is_empty() || artist == title {
-            source
+        let (title, detail) = if title.is_empty() {
+            (source, "正在播放".into())
+        } else if artist.is_empty() || artist == title {
+            (title, source)
         } else {
-            artist
+            (title, artist)
         };
         Card {
             title,
@@ -116,7 +120,9 @@ impl Worker {
                     let next = monitor.current(key.as_deref());
                     #[cfg(target_os = "linux")]
                     let next = linux::current(key.as_deref());
-                    let next = next.filter(|item| !item.title.trim().is_empty());
+                    let next = next.filter(|item| {
+                        !item.title.trim().is_empty() || !item.source.trim().is_empty()
+                    });
                     if next.as_ref().map(|item| &item.key) != key.as_ref() {
                         key = next.as_ref().map(|item| item.key.clone());
                         if out.send(next.map(Track::prepare)).is_err() {

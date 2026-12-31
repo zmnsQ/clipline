@@ -300,6 +300,7 @@ pub(super) struct Paper<'a> {
     pub target: Target,
     pub photo: Option<&'a TextureHandle>,
     pub name: &'a str,
+    pub folder: bool,
     pub shot: bool,
     pub developing: bool,
     pub art: &'a Art,
@@ -356,7 +357,11 @@ impl Paper<'_> {
             let shown = if self.shot { contain(photo, cap) } else { cap };
             rot.photo(p, photo, shown, 3.);
         } else {
-            let hue = card::file_color(self.name);
+            let hue = if self.folder {
+                card::FOLDER
+            } else {
+                card::file_color(self.name)
+            };
             rot.paper(p, cap, 4., motion::mix(WHITE, hue, 0.105), Stroke::NONE);
             let h = lerp(cap.height() * 0.89..=cap.height() * 0.68, opening);
             card::document(
@@ -365,6 +370,7 @@ impl Paper<'_> {
                 cap.center() + vec2(0., 3. * scale * opening),
                 h,
                 self.name,
+                self.folder,
             );
         }
     }

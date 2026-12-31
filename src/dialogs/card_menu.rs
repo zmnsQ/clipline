@@ -36,12 +36,18 @@ pub(super) fn size(kind: Kind) -> Vec2 {
 }
 
 impl Choice {
-    fn appearance(self, kind: Kind, starred: bool) -> (&'static str, &'static str, Color32) {
+    fn appearance(
+        self,
+        kind: Kind,
+        starred: bool,
+        folder: bool,
+    ) -> (&'static str, &'static str, Color32) {
         match self {
             Self::Copy => (
                 "copy",
                 match kind {
                     Kind::Shot | Kind::Image => "复制图片",
+                    Kind::File if folder => "复制文件夹",
                     Kind::File => "复制文件",
                     Kind::Link => "复制链接",
                     Kind::Sticky => "复制内容",
@@ -58,6 +64,7 @@ impl Choice {
             Self::Pin => ("pin", "置顶参考图", rgb(0x159779)),
             Self::OpenLink => ("external-link", "在浏览器中打开", rgb(0x159779)),
             Self::CopyPath => ("link", "复制路径", rgb(0x7251cc)),
+            Self::Folder if folder => ("folder-open", "打开文件夹", rgb(0x159779)),
             Self::Folder => ("folder-open", "打开所在文件夹", rgb(0x159779)),
             Self::Detail => ("eye", "查看详情", rgb(0x4278aa)),
             Self::Delete if kind == Kind::File => ("trash-2", "移除记录", RED),
@@ -65,8 +72,8 @@ impl Choice {
         }
     }
 
-    fn row(self, ui: &Ui, r: Rect, kind: Kind, starred: bool) -> bool {
-        let (glyph, name, tint) = self.appearance(kind, starred);
+    fn row(self, ui: &Ui, r: Rect, kind: Kind, starred: bool, folder: bool) -> bool {
+        let (glyph, name, tint) = self.appearance(kind, starred, folder);
         let response = area(ui, glyph, r, "");
         let hot = hover(
             ui.ctx(),
@@ -106,7 +113,7 @@ impl Choice {
     }
 }
 
-fn clicked(ui: &Ui, r: Rect, kind: Kind, starred: bool) -> Option<Choice> {
+fn clicked(ui: &Ui, r: Rect, kind: Kind, starred: bool, folder: bool) -> Option<Choice> {
     let mut selected = None;
     let mut y = r.top();
     for &choice in choices(kind) {
@@ -120,7 +127,7 @@ fn clicked(ui: &Ui, r: Rect, kind: Kind, starred: bool) -> Option<Choice> {
         }
         let row = rect(r.left(), y, r.width(), ROW);
         y += ROW;
-        if choice.row(ui, row, kind, starred) {
+        if choice.row(ui, row, kind, starred, folder) {
             selected = Some(choice);
         }
     }
@@ -132,7 +139,7 @@ impl App {
         let Some(item) = self.store.data.find(id) else {
             return true;
         };
-        let Some(choice) = clicked(ui, r, item.kind, item.star) else {
+        let Some(choice) = clicked(ui, r, item.kind, item.star, item.is_folder()) else {
             return false;
         };
         match choice {
@@ -195,7 +202,7 @@ mod tests {
             for starred in [true, false] {
                 let mut icons = std::collections::HashSet::new();
                 for choice in rows {
-                    let (icon, _, _) = choice.appearance(kind, starred);
+                    let (icon, _, _) = choice.appearance(kind, starred, false);
                     assert!(icons.insert(icon));
                     assert!(
                         include_str!("../../assets/icons.txt")
@@ -231,7 +238,7 @@ mod tests {
                         |ctx| {
                             panel.show(ctx, Id::new("menu-test"), 1., false, false, |ui, size| {
                                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                                action = clicked(ui, r, kind, false);
+                                action = clicked(ui, r, kind, false, false);
                                 action.is_some()
                             });
                         },

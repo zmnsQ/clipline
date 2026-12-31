@@ -205,6 +205,11 @@ impl Browser {
         let (navigation, page) = unsafe {
             let navigation: Retained<Navigation> = msg_send![super(this), init];
             let config = WKWebViewConfiguration::new(mtm);
+            // WebKit copies its configuration on creation. Set the product
+            // before even the first request so headers and navigator agree.
+            if let Some(name) = super::safari::application_name() {
+                config.setApplicationNameForUserAgent(Some(&NSString::from_str(&name)));
+            }
             config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
             config
                 .preferences()

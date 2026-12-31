@@ -1,5 +1,8 @@
 //! Read-only playback metadata, owned by the optional media worker. No
 //! Apple Events, player launches, microphone input or artwork URL requests.
+mod core_audio;
+mod player;
+
 use super::Track;
 use block2::{DynBlock, RcBlock};
 use objc2::{
@@ -54,11 +57,14 @@ fn with_app(mut track: Track, app: &NSRunningApplication, previous: Option<&str>
     if app.isTerminated() {
         return None;
     }
-    track.source = app
+    if let Some(name) = app
         .localizedName()
         .or_else(|| app.bundleIdentifier())
         .map(|name| name.to_string())
-        .unwrap_or_default();
+        .filter(|name| !name.trim().is_empty())
+    {
+        track.source = name;
+    }
     if previous != Some(&track.key) && track.image.is_none() {
         track.image = app
             .icon()
@@ -87,8 +93,8 @@ impl Default for Monitor {
     fn default() -> Self {
         autoreleasepool(|_| {
             // Recent macOS releases can withhold system Now Playing data.
-            // In that case follow only explicit state changes published by
-            // running players. An open player alone is never a playing track.
+            // Listen for explicit player notifications independently of
+            // output activity, so richer metadata always takes precedence.
             let center = NSDistributedNotificationCenter::defaultCenter();
             let latest = Arc::new(Mutex::new(None::<Broadcast>));
             let mut observers = Vec::new();
@@ -170,23 +176,28 @@ impl Monitor {
             if let Some(track) = remote().and_then(|api| api.current(previous)) {
                 return Some(track);
             }
-            let last = self.latest.lock().ok()?.clone()?;
-            let key = format!("{}\0{}\0{}", last.bundle, last.title, last.artist);
-            let track = Track {
-                key,
-                title: last.title,
-                artist: last.artist,
-                source: String::new(),
-                image: None,
-            };
-            with_app(track, &last.app, previous)
+            self.broadcast(previous)
+                .or_else(|| player::current(previous))
         })
+    }
+
+    fn broadcast(&self, previous: Option<&str>) -> Option<Track> {
+        let last = self.latest.lock().ok()?.clone()?;
+        let key = format!("{}\0{}\0{}", last.bundle, last.title, last.artist);
+        let track = Track {
+            key,
+            title: last.title,
+            artist: last.artist,
+            source: String::new(),
+            image: None,
+        };
+        with_app(track, &last.app, previous)
     }
 }
 
 // MediaRemote is optional and has no stable SDK contract. Resolve only
 // metadata readers at runtime. Missing symbols and refused/late replies
-// simply leave the player notification path active.
+// leave player notifications and Core Audio output detection active.
 type Queue = *mut c_void;
 type Query<T> = unsafe extern "C" fn(Queue, &DynBlock<dyn Fn(T)>);
 struct Remote {
@@ -258,12 +269,18 @@ impl Remote {
             // SAFETY: the callback supplies a nullable, toll-free bridged
             // CFDictionary, valid only for the duration of this callback.
             let track = autoreleasepool(|_| {
-                unsafe { dict.as_ref() }.and_then(|d| metadata(d, pid, key.as_deref()))
+                unsafe { dict.as_ref() }.map(|d| metadata(d, pid, key.as_deref()))
             });
             let _ = tx.send(track);
         });
         unsafe { (self.info)(queue, &info) };
-        let track = rx.recv_timeout(TIMEOUT).ok()??;
+        let track = match rx.recv_timeout(TIMEOUT) {
+            // The player has explicitly reported a zero playback rate.
+            Ok(Some(None)) => return None,
+            Ok(Some(Some(track))) if !track.title.is_empty() => track,
+            _ if pid > 0 => return player::reported(pid, previous),
+            _ => return None,
+        };
         if pid > 0
             && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         {
@@ -279,7 +296,9 @@ fn metadata(d: &NSDictionary, pid: i32, previous: Option<&str>) -> Option<Track>
     {
         return None;
     }
-    let title = field(d, ns_string!("kMRMediaRemoteNowPlayingInfoTitle"))?;
+    let title = field(d, ns_string!("kMRMediaRemoteNowPlayingInfoTitle"))
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_default();
     let artist = field(d, ns_string!("kMRMediaRemoteNowPlayingInfoArtist")).unwrap_or_default();
     let album = field(d, ns_string!("kMRMediaRemoteNowPlayingInfoAlbum")).unwrap_or_default();
     let value = d.objectForKey(ns_string!("kMRMediaRemoteNowPlayingInfoArtworkData"));

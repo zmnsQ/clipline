@@ -10,7 +10,7 @@ use objc2_app_kit::{
     NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
     NSEvent, NSEventMask, NSEventType, NSView, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSURL};
+use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 use raw_window_handle::RawWindowHandle;
 use std::{
     cell::{Cell, RefCell},
@@ -136,7 +136,7 @@ impl Source {
         } else {
             root.retain()
         };
-        let url = NSURL::from_file_path(path).ok_or("无法创建文件链接")?;
+        let url = crate::platform::clipboard::macos::file_url(path).ok_or("无法创建文件链接")?;
         let filename = url.path().ok_or("文件路径无效")?;
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
         let item = NSDraggingItem::initWithPasteboardWriter(

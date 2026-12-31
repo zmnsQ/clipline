@@ -64,7 +64,12 @@ impl Source {
             RawWindowHandle::Xcb(h) => h.window.get(),
             _ => return Err("需要 X11 窗口才能拖出文件".into()),
         };
-        let url = url::Url::from_file_path(path).map_err(|_| "无法识别文件路径")?;
+        let url = if path.is_dir() {
+            url::Url::from_directory_path(path)
+        } else {
+            url::Url::from_file_path(path)
+        }
+        .map_err(|_| "无法识别文件路径")?;
         let uri = format!("{url}\r\n");
         thread::Builder::new()
             .name("clipline-xdnd".into())

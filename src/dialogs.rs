@@ -168,17 +168,19 @@ impl App {
                 alpha
             };
             let slide = (1. - alpha) * if closing { 7. } else { 11. };
+            let area = Modal::default_area(panel)
+                .fade_in(false)
+                .anchor(Align2::CENTER_CENTER, vec2(0., slide));
+            if !self.tools.desktop {
+                board::titlebar::backdrop(
+                    ctx,
+                    area.layer(),
+                    Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim),
+                );
+            }
             let popup = Modal::new(panel)
-                .area(
-                    Modal::default_area(panel)
-                        .fade_in(false)
-                        .anchor(Align2::CENTER_CENTER, vec2(0., slide)),
-                )
-                .backdrop_color(if self.tools.desktop {
-                    Color32::TRANSPARENT
-                } else {
-                    Color32::from_rgba_unmultiplied(20, 39, 65, 86).gamma_multiply(dim)
-                })
+                .area(area)
+                .backdrop_color(Color32::TRANSPARENT)
                 .frame(
                     Frame::new()
                         .fill(WHITE.gamma_multiply(alpha))
@@ -318,12 +320,19 @@ impl App {
                         .find(*id)
                         .is_some_and(|i| i.kind == Kind::File) =>
                 {
-                    "移除文件记录？"
+                    if self.store.data.find(*id).is_some_and(Item::is_folder) {
+                        "移除文件夹记录？"
+                    } else {
+                        "移除文件记录？"
+                    }
                 }
                 Remove::One(_) => "删除这条记录？",
                 Remove::All => "清空全部记录？",
             },
             Dialog::Detail(id) => match self.store.data.find(*id).map(|i| i.kind) {
+                Some(Kind::File) if self.store.data.find(*id).is_some_and(Item::is_folder) => {
+                    "文件夹详情"
+                }
                 Some(Kind::File) => "文件详情",
                 Some(Kind::Text) => "文本详情",
                 Some(Kind::Sticky) => "便利贴预览",
@@ -580,7 +589,12 @@ impl App {
                             .find(*id)
                             .is_some_and(|i| i.kind == Kind::File) =>
                     {
-                        ("只从晾剪移除这条记录，原文件仍保留在电脑上。", "移除")
+                        let note = if self.store.data.find(*id).is_some_and(Item::is_folder) {
+                            "只移除这条记录，原文件夹及其中的内容都会保留。"
+                        } else {
+                            "只从晾剪移除这条记录，原文件仍保留在电脑上。"
+                        };
+                        (note, "移除")
                     }
                     Remove::One(_) => ("删除后无法恢复。", "删除"),
                     Remove::All => (
@@ -697,7 +711,11 @@ impl App {
                 ui,
                 rect(right - 291., bottom - 40., 155., 40.),
                 "folder-open",
-                "打开所在文件夹",
+                if item.is_folder() {
+                    "打开文件夹"
+                } else {
+                    "打开所在文件夹"
+                },
                 WHITE,
             ) && let Err(message) = reveal_file(&item.text)
             {
@@ -821,7 +839,13 @@ impl App {
                 ui,
                 rect(right - copy_width, bottom - 40., copy_width, 40.),
                 "copy",
-                if file { "复制文件" } else { "复制" },
+                if item.is_folder() {
+                    "复制文件夹"
+                } else if file {
+                    "复制文件"
+                } else {
+                    "复制"
+                },
                 BLUE,
             )
         {
@@ -903,7 +927,7 @@ fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
     let p = ui.painter();
     let left = bounds.left() + 20.;
     let top = bounds.top();
-    file_icon(p, pos2(left + 31., top + 53.), 64., &item.name);
+    file_icon(p, pos2(left + 31., top + 53.), 64., item);
     let name = item.name.replace(char::is_control, " ");
     let title = short(p, &name, bold(17.), bounds.width() - 122.);
     p.text(
@@ -916,7 +940,11 @@ fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
     label(
         p,
         pos2(left + 82., top + 67.),
-        "仅记录文件位置，移动后请重新拖入。",
+        if item.is_folder() {
+            "仅记录文件夹位置，不保存其中的内容。"
+        } else {
+            "仅记录文件位置，移动后请重新拖入。"
+        },
         13.,
         SUB,
     );
@@ -926,7 +954,17 @@ fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
         Stroke::new(1_f32, EDGE),
     );
     icon(p, "folder-open", pos2(left + 8., top + 129.), 16., DIM);
-    label(p, pos2(left + 24., top + 129.), "文件路径", 13., DIM);
+    label(
+        p,
+        pos2(left + 24., top + 129.),
+        if item.is_folder() {
+            "文件夹路径"
+        } else {
+            "文件路径"
+        },
+        13.,
+        DIM,
+    );
     let path = Rect::from_min_max(pos2(left, top + 148.), bounds.max - vec2(20., 16.));
     ui.scope_builder(UiBuilder::new().max_rect(path), |ui| {
         ScrollArea::vertical()
@@ -943,7 +981,18 @@ fn file_details(ui: &mut Ui, bounds: Rect, item: &Item) {
 }
 
 fn reveal_file(path: &str) -> Result<(), &'static str> {
-    let file = history::local_file(path).ok_or("找不到原文件，请重新拖入。")?;
+    let file = history::local_file(path).ok_or("找不到原文件或文件夹，请重新拖入。")?;
+    if file.is_dir() {
+        // Ask Finder to reveal packages instead of launching an application.
+        #[cfg(target_os = "macos")]
+        if !objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .isFilePackageAtPath(&objc2_foundation::NSString::from_str(path))
+        {
+            return open::that_detached(file).map_err(|_| "无法打开文件夹。");
+        }
+        #[cfg(not(target_os = "macos"))]
+        return open::that_detached(file).map_err(|_| "无法打开文件夹。");
+    }
     // Reveal the item without asking the shell to launch the file itself.
     #[cfg(target_os = "macos")]
     let opened = std::process::Command::new("/usr/bin/open")

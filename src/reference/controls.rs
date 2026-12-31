@@ -1,12 +1,16 @@
-//! A single anchored control strip below the image. Slider gestures belong
+//! A single anchored control strip on the visible side of the image. Slider gestures belong
 //! to this viewport, including when the pointer leaves the visible strip.
 use super::*;
 
 impl Photo {
     pub(super) fn controls(&mut self, ui: &Ui, bar: Rect, alpha: f32, input: &mut Input) -> bool {
-        let mut p = ui.painter().clone();
-        p.set_opacity(alpha);
         let id = ui.ctx().viewport_id().0;
+        // At the top edge the image may grow under the stationary controls.
+        let mut p = ui
+            .painter()
+            .clone()
+            .with_layer_id(LayerId::new(Order::Foreground, id.with("pin-controls")));
+        p.set_opacity(alpha);
         let at = |x| pos2(bar.left() + x, bar.center().y);
         if !platform::desktop::clips_drawing() {
             p.add(
@@ -92,6 +96,12 @@ impl Photo {
             &mut self.zoom,
             self.limits,
         );
+        ui.interact(
+            Rect::from_center_size(at(184.), vec2(49., 36.)),
+            id.with("move-reference"),
+            Sense::drag(),
+        )
+        .on_hover_cursor(CursorIcon::Grab);
         centered(
             &p,
             at(184.),

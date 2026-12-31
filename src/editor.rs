@@ -10,6 +10,7 @@ use objects::View;
 mod transitions;
 
 use crate::{
+    board::titlebar,
     icon,
     motion::{hover, mix},
 };
@@ -508,18 +509,19 @@ impl Editor {
                 CANVAS,
             );
         } else {
+            let radius = titlebar::radius(ctx);
             if let Some(opening) = &self.opening {
                 opening.paint(ctx);
                 ui.painter()
-                    .rect_filled(full, 0, CANVAS.gamma_multiply(frame.entrance));
+                    .rect_filled(full, radius, CANVAS.gamma_multiply(frame.entrance));
                 ui.set_opacity(frame.entrance);
             } else {
-                ui.painter().rect_filled(full, 0, CANVAS);
+                ui.painter().rect_filled(full, radius, CANVAS);
             }
             for (y, h) in [(full.top() + 32., 64.), (full.bottom() - 22., 44.)] {
                 ui.painter().rect_filled(
                     Rect::from_center_size(pos2(full.center().x, y), vec2(full.width(), h)),
-                    0.,
+                    titlebar::band(radius, y < full.center().y),
                     Color::WHITE,
                 );
             }
@@ -1146,14 +1148,13 @@ fn confirm_dialog(ctx: &Context, reveal: f32, desktop: Option<Rect>) -> Request 
         .anchor(Align2::CENTER_CENTER, vec2(0., 10. * (1. - reveal)))
         .fade_in(false);
     let shade = Color::from_rgba_unmultiplied(18, 37, 65, (88. * reveal) as u8);
+    if desktop.is_none() {
+        titlebar::backdrop(ctx, area.layer(), shade);
+    }
     let modal = egui::Modal::new(id)
         .area(area)
         .frame(egui::Frame::NONE)
-        .backdrop_color(if desktop.is_some() {
-            Color::TRANSPARENT
-        } else {
-            shade
-        })
+        .backdrop_color(Color::TRANSPARENT)
         .show(ctx, |ui| {
             if let Some(bounds) = desktop {
                 ui.shrink_clip_rect(bounds);
