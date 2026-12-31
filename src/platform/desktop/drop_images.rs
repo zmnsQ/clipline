@@ -19,7 +19,7 @@ use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSOperationQueue, NSString, NSURL, ns_string,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     ptr::NonNull,
     rc::{Rc, Weak},
@@ -91,6 +91,9 @@ impl Inbox {
 pub(super) struct Target {
     id: ViewportId,
     inbox: Inbox,
+    // A synchronous Finder drop belongs to THIS viewport, not whichever
+    // viewport happens to drain the shared promise queue first.
+    direct: RefCell<Option<(egui::Pos2, Vec<DroppedFile>)>>,
     attached: Cell<bool>,
     hovering: Cell<bool>,
 }
@@ -111,6 +114,7 @@ impl Target {
                 ctx: ctx.clone(),
                 pending,
             },
+            direct: RefCell::new(None),
             attached: Cell::new(false),
             hovering: Cell::new(false),
         }
@@ -148,6 +152,11 @@ pub(super) fn incoming(ctx: &Context) -> Option<(bool, Vec<DroppedFile>)> {
     let id = ctx.viewport_id();
     let target = tracking(|t| t.drops.id == id)?;
     let hover = target.drops.hovering.get();
+    if let Some((point, files)) = target.drops.direct.borrow_mut().take() {
+        let at = point / ctx.zoom_factor();
+        ctx.data_mut(|d| d.insert_temp(super::super::release_id(id), at));
+        return Some((hover, files));
+    }
     let files = std::mem::take(&mut *target.drops.inbox.pending.lock().ok()?);
     (hover || !files.is_empty()).then_some((hover, files))
 }
@@ -187,7 +196,10 @@ extern "C-unwind" fn perform(view: &NSView, _: Sel, sender: &Info) -> Bool {
         return Bool::NO;
     };
     target.drops.hover(false);
-    Bool::new(!target.outgoing.get() && receive(&sender.draggingPasteboard(), &target.drops.inbox))
+    // Snapshot the release before image decoding: after a large HEIC
+    // conversion the pointer may have moved onto another action already.
+    let point = super::mouse(view, &target.window);
+    Bool::new(!target.outgoing.get() && receive(&sender.draggingPasteboard(), &target.drops, point))
 }
 
 fn install(view: &NSView) -> bool {
@@ -236,7 +248,8 @@ fn install(view: &NSView) -> bool {
     true
 }
 
-fn receive(board: &NSPasteboard, inbox: &Inbox) -> bool {
+fn receive(board: &NSPasteboard, target: &Target, point: egui::Pos2) -> bool {
+    let inbox = &target.inbox;
     // A provider may offer both a promised original and a low-resolution
     // raster. Prefer the promised image when there is no actual URL.
     let promised = board
@@ -251,7 +264,10 @@ fn receive(board: &NSPasteboard, inbox: &Inbox) -> bool {
     let mut files = Vec::new();
     let mut remaining = MAX_BYTES;
     if let Some(items) = board.pasteboardItems() {
-        for item in items.iter().take(MAX_FILES) {
+        if items.count() > MAX_FILES {
+            return false;
+        }
+        for item in items.iter() {
             if let Some(file) = read_item(&item, remaining) {
                 remaining -= file.bytes.as_ref().map_or(0, |b| b.len());
                 files.push(file);
@@ -261,7 +277,13 @@ fn receive(board: &NSPasteboard, inbox: &Inbox) -> bool {
     if files.is_empty() {
         promised && has_url && receive_promise(board, inbox)
     } else {
-        inbox.send(files)
+        let mut direct = target.direct.borrow_mut();
+        if direct.is_some() {
+            return false;
+        }
+        *direct = Some((point, files));
+        inbox.ctx.request_repaint_of(ViewportId::ROOT);
+        true
     }
 }
 
@@ -275,7 +297,10 @@ fn read_item(item: &NSPasteboardItem, remaining: usize) -> Option<DroppedFile> {
         .filter(|url| url.isFileURL())
         .and_then(|url| url.to_file_path());
     if remaining > 0 && path.as_deref().is_none_or(image_path) {
-        if let Some(file) = path.as_deref().and_then(|path| read_image(path, remaining)) {
+        if let Some(mut file) = path.as_deref().and_then(|path| read_image(path, remaining)) {
+            // Retain the original URL for explicit path-based actions. The
+            // native screenshot URL may vanish; keep its byte snapshot too.
+            file.path = path.clone();
             return Some(file);
         }
         for kind in images() {
@@ -436,8 +461,9 @@ mod tests {
         let path = dir.path().join("截屏 12.58.png");
         std::fs::write(&path, PNG).unwrap();
         let file = read_item(&url_item(&path), MAX_BYTES).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert!(file.path.is_none());
+        assert_eq!(file.path.as_ref(), Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!file.path.as_deref().unwrap().exists());
         assert_eq!(file.name, "截屏 12.58.png");
         assert_eq!(file.bytes.as_deref(), Some(PNG));
     }

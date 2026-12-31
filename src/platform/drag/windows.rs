@@ -111,6 +111,9 @@ impl Source {
         let _ole = Apartment;
         let data = match payload {
             Payload::File(path) => file_data(path)?,
+            Payload::Files(paths) => {
+                Interface(windows_core::Interface::into_raw(text::files(paths)))
+            }
             Payload::Text(value) => {
                 Interface(windows_core::Interface::into_raw(text::object(value)))
             }

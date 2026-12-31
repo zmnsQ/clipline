@@ -9,6 +9,9 @@ const GAP: f32 = 9.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Copy,
+    CopyGroup,
+    Locate,
+    Expand,
     Star,
     Edit,
     Mark,
@@ -43,6 +46,9 @@ impl Choice {
         folder: bool,
     ) -> (&'static str, &'static str, Color32) {
         match self {
+            Self::CopyGroup => ("copy", "复制清单项", BLUE),
+            Self::Locate => ("folder-open", "定位首项", rgb(0x159779)),
+            Self::Expand => ("eye", "展开清单", rgb(0x4278aa)),
             Self::Copy => (
                 "copy",
                 match kind {
@@ -113,7 +119,14 @@ impl Choice {
     }
 }
 
-fn clicked(ui: &Ui, r: Rect, kind: Kind, starred: bool, folder: bool) -> Option<Choice> {
+fn clicked(
+    ui: &Ui,
+    r: Rect,
+    kind: Kind,
+    starred: bool,
+    folder: bool,
+    group: bool,
+) -> Option<Choice> {
     let mut selected = None;
     let mut y = r.top();
     for &choice in choices(kind) {
@@ -127,6 +140,12 @@ fn clicked(ui: &Ui, r: Rect, kind: Kind, starred: bool, folder: bool) -> Option<
         }
         let row = rect(r.left(), y, r.width(), ROW);
         y += ROW;
+        let choice = match choice {
+            Choice::Copy if group => Choice::CopyGroup,
+            Choice::Folder if group => Choice::Locate,
+            Choice::Detail if folder => Choice::Expand,
+            _ => choice,
+        };
         if choice.row(ui, row, kind, starred, folder) {
             selected = Some(choice);
         }
@@ -139,18 +158,23 @@ impl App {
         let Some(item) = self.store.data.find(id) else {
             return true;
         };
-        let Some(choice) = clicked(ui, r, item.kind, item.star, item.is_folder()) else {
+        let Some(choice) = clicked(
+            ui,
+            r,
+            item.kind,
+            item.star,
+            item.is_folder(),
+            item.collection.is_some(),
+        ) else {
             return false;
         };
         match choice {
-            Choice::Copy => self.operate(Operation::Copy(id, None)),
+            Choice::Copy | Choice::CopyGroup => self.operate(Operation::Copy(id, None)),
             Choice::Star => self.operate(Operation::Star(id, None)),
             Choice::Edit => self.write(Some(id)),
             Choice::Mark => self.operate(Operation::Mark(id, None)),
             Choice::Pin => self.operate(Operation::Pin(id)),
-            Choice::CopyPath => self
-                .platform
-                .copy_text(&item.text, self.tools.copy_source(Some(id), None)),
+            Choice::CopyPath => self.copy_paths(id),
             Choice::OpenLink => {
                 if Kind::of(&item.text) != Kind::Link
                     || open::that_detached(item.text.trim()).is_err()
@@ -158,12 +182,8 @@ impl App {
                     self.error("无法打开链接");
                 }
             }
-            Choice::Folder => {
-                if let Err(message) = reveal_file(&item.text) {
-                    self.error(message);
-                }
-            }
-            Choice::Detail => self.operate(Operation::Detail(id)),
+            Choice::Folder | Choice::Locate => self.reveal_item(id),
+            Choice::Detail | Choice::Expand => self.operate(Operation::Detail(id)),
             Choice::Delete => self.operate(Operation::Delete(id)),
         }
         true
@@ -238,7 +258,7 @@ mod tests {
                         |ctx| {
                             panel.show(ctx, Id::new("menu-test"), 1., false, false, |ui, size| {
                                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                                action = clicked(ui, r, kind, false, false);
+                                action = clicked(ui, r, kind, false, false, false);
                                 action.is_some()
                             });
                         },

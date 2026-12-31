@@ -20,6 +20,7 @@ mod lift;
 mod metrics;
 mod perch;
 mod play;
+mod relay;
 mod screens;
 pub(crate) mod string;
 mod summon;
@@ -87,6 +88,7 @@ pub(super) struct Desk {
     separate: bool,
     pet_window: Option<desktop::Companion>,
     pet_hover: bool,
+    relay: relay::Relay,
     pet_height: f32,
     dock_height: f32,
     stage: motion::Stage,
@@ -433,6 +435,7 @@ impl Desk {
         } else if !active && let Some(prev) = self.saved.take() {
             self.realign_at = None;
             self.hit.reset(frame, ctx);
+            self.relay.close_panels();
             self.picker = false;
             self.parcel = None;
             self.area = None;
@@ -671,12 +674,19 @@ impl App {
         let w = ui.max_rect().width();
         let pet_pos = self.desk.pet_center(self.store.data.pet_position);
         let (hovering, dropped) = desktop::incoming(&ctx);
-        let pointer = if !dropped.is_empty() {
+        let pointer = if hovering || !dropped.is_empty() {
             desktop::pointer(frame, &ctx).or_else(|| ctx.input(|i| i.pointer.hover_pos()))
         } else {
             ctx.input(|i| i.pointer.hover_pos())
         };
-        self.surface_input(&ctx, dropped, pointer, pet_pos, !self.desk.separate);
+        self.surface_input(
+            &ctx,
+            dropped,
+            pointer,
+            pet_pos,
+            !self.desk.separate,
+            hovering,
+        );
         let hovering = (hovering && !self.desk.screens.split()) || self.desk.pet_hover;
         let mut hits = vec![];
         let mut op = None;
@@ -771,7 +781,8 @@ impl App {
         desk.tug
             .input(ui, line, &mut desk.line, available, 145., |pt| {
                 (!desk.separate
-                    && (desk.player.body.contains(pt)
+                    && (desk.relay.contains(pt)
+                        || desk.player.body.contains(pt)
                         || desk.toolbar.contains(pt)
                         || desk
                             .reminder

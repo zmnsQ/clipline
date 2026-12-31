@@ -62,11 +62,32 @@ impl App {
         pointer: Option<Pos2>,
         pet_pos: Pos2,
         pet_owner: bool,
+        hovering: bool,
     ) {
+        #[cfg(target_os = "macos")]
+        let pointer = {
+            let key = desktop::release_id(ctx.viewport_id());
+            ctx.data_mut(|d| d.remove_temp::<Pos2>(key)).or(pointer)
+        };
+        if pet_owner && self.relay_input(ctx, &dropped, pointer, hovering) {
+            return;
+        }
         if !self.desk.editing && !dropped.is_empty() {
             let origin = pointer
                 .filter(|v| ctx.screen_rect().contains(*v))
                 .unwrap_or(pet_pos);
+            // The snapshot may be a normalized PNG from TIFF/HEIC or a
+            // temporary screenshot. Keep normal imports byte-first.
+            #[cfg(target_os = "macos")]
+            let dropped = dropped
+                .into_iter()
+                .map(|mut file| {
+                    if file.bytes.is_some() {
+                        file.path = None;
+                    }
+                    file
+                })
+                .collect();
             self.receive_drop(ctx, dropped, origin);
         }
         // An unpinned picker may switch from the pet window to a pinned
@@ -199,16 +220,17 @@ impl App {
                     ctx.send_viewport_cmd(View::InnerSize(size));
                 }
             }
+            self.outbound(ctx, frame);
             let (drag, dropped) = desktop::incoming(ctx);
             if self.desk.pet_hover != drag {
                 self.desk.pet_hover = drag;
                 ctx.request_repaint_of(ViewportId::ROOT);
             }
-            let pointer = (!dropped.is_empty())
+            let pointer = (drag || !dropped.is_empty())
                 .then(|| self.desk.pet_window.as_ref().and_then(|w| w.pointer(ctx)))
                 .flatten()
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
-            self.surface_input(ctx, dropped, pointer, pet, true);
+            self.surface_input(ctx, dropped, pointer, pet, true, drag);
             if !self.desk.editing {
                 if self
                     .store

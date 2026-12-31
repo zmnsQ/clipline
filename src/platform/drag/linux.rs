@@ -96,6 +96,13 @@ fn encode(payload: Payload<'_>) -> Result<(String, Kind), String> {
             .map_err(|_| "无法识别文件路径")?;
             (format!("{url}\r\n"), Kind::File)
         }
+        Payload::Files(paths) => {
+            let mut list = String::new();
+            for file in paths {
+                list.push_str(&encode(Payload::File(file))?.0);
+            }
+            (list, Kind::File)
+        }
         Payload::Text(text) => (text.to_owned(), Kind::Text),
     })
 }
@@ -430,6 +437,14 @@ impl Drag {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selections_are_individual_urls_in_original_order() {
+        let list = ["/tmp/one/a b.png".into(), "/tmp/two/a#b.png".into()];
+        assert_eq!(
+            encode(Payload::Files(&list)).unwrap().0,
+            "file:///tmp/one/a%20b.png\r\nfile:///tmp/two/a%23b.png\r\n"
+        );
+    }
     #[test]
     fn xdnd_does_not_turn_a_link_into_a_uri_list_or_add_newlines_to_text() {
         let atoms = Atoms {

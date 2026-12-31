@@ -87,6 +87,11 @@ pub fn pointer(frame: &eframe::Frame, ctx: &Context) -> Option<Pos2> {
     Some(native::pointer(handle(frame)?)? / scale(ctx))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn release_id(owner: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("native-release-at", owner))
+}
+
 /// The macOS drag destination can also supply temporary files and image data
 /// that winit's legacy filename-only handler never delivers.
 pub fn incoming(ctx: &Context) -> (bool, Vec<egui::DroppedFile>) {
@@ -182,6 +187,11 @@ pub struct Companion {
 }
 
 impl Companion {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn raw_handle(&self) -> Option<RawWindowHandle> {
+        self.handle
+    }
+
     pub fn pointer(&self, ctx: &Context) -> Option<Pos2> {
         Some(native::pointer(self.handle?)? / scale(ctx))
     }

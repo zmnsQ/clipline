@@ -8,6 +8,8 @@ use egui::*;
 mod attachment;
 mod bindings;
 mod card_menu;
+mod folder;
+pub(super) use folder::FolderView;
 mod rail_opacity;
 mod rendering;
 mod screens;
@@ -65,6 +67,9 @@ impl App {
         })
     }
     pub fn dialogs(&mut self, ctx: &Context) {
+        if !matches!(self.tools.dialog, Some(Dialog::Detail(_))) {
+            self.tools.folder = None;
+        }
         let Some(mut dialog) = self.tools.dialog.take() else {
             return;
         };
@@ -321,7 +326,14 @@ impl App {
                         .find(*id)
                         .is_some_and(|i| i.kind == Kind::File) =>
                 {
-                    if self.store.data.find(*id).is_some_and(Item::is_folder) {
+                    if self
+                        .store
+                        .data
+                        .find(*id)
+                        .is_some_and(|i| i.collection.is_some())
+                    {
+                        "移除文件清单？"
+                    } else if self.store.data.find(*id).is_some_and(Item::is_folder) {
                         "移除文件夹记录？"
                     } else {
                         "移除文件记录？"
@@ -332,7 +344,16 @@ impl App {
             },
             Dialog::Detail(id) => match self.store.data.find(*id).map(|i| i.kind) {
                 Some(Kind::File) if self.store.data.find(*id).is_some_and(Item::is_folder) => {
-                    "文件夹详情"
+                    if self
+                        .store
+                        .data
+                        .find(*id)
+                        .is_some_and(|i| i.collection.is_some())
+                    {
+                        "文件清单"
+                    } else {
+                        "文件夹内容"
+                    }
                 }
                 Some(Kind::File) => "文件详情",
                 Some(Kind::Text) => "文本详情",
@@ -596,7 +617,14 @@ impl App {
                             .find(*id)
                             .is_some_and(|i| i.kind == Kind::File) =>
                     {
-                        let note = if self.store.data.find(*id).is_some_and(Item::is_folder) {
+                        let note = if self
+                            .store
+                            .data
+                            .find(*id)
+                            .is_some_and(|i| i.collection.is_some())
+                        {
+                            "只移除这张卡片，所有原件都会保留在电脑上。"
+                        } else if self.store.data.find(*id).is_some_and(Item::is_folder) {
                             "只移除这条记录，原文件夹及其中的内容都会保留。"
                         } else {
                             "只从晾剪移除这条记录，原文件仍保留在电脑上。"
@@ -661,7 +689,7 @@ impl App {
             item.age()
         };
         let sticky = item.kind == Kind::Sticky;
-        if !item.kind.image() || r.width() > 476. {
+        if !item.is_folder() && (!item.kind.image() || r.width() > 476.) {
             let offset = if sticky { 165. } else { 145. };
             label(&p, pos2(x + offset, y + 19.), &age, 13.5, DIM);
         }
@@ -702,7 +730,11 @@ impl App {
                 return true;
             }
         } else if file {
-            file_details(ui, image_area, item);
+            if item.is_folder() {
+                self.folder_details(ui, image_area, item);
+            } else {
+                file_details(ui, image_area, item);
+            }
             if button(
                 ui,
                 rect(right - 408., bottom - 40., 107., 40.),
@@ -710,23 +742,23 @@ impl App {
                 "复制路径",
                 WHITE,
             ) {
-                self.platform
-                    .copy_text(&item.text, self.tools.copy_source(Some(id), None));
+                self.copy_paths(id);
                 return true;
             }
             if button(
                 ui,
                 rect(right - 291., bottom - 40., 155., 40.),
                 "folder-open",
-                if item.is_folder() {
+                if item.collection.is_some() {
+                    "定位首项"
+                } else if item.is_folder() {
                     "打开文件夹"
                 } else {
                     "打开所在文件夹"
                 },
                 WHITE,
-            ) && let Err(message) = reveal_file(&item.text)
-            {
-                self.error(message);
+            ) {
+                self.reveal_item(id);
             }
         } else if item.kind.image() {
             // Reuse the board texture during entry. Decoding a full screenshot
@@ -846,7 +878,9 @@ impl App {
                 ui,
                 rect(right - copy_width, bottom - 40., copy_width, 40.),
                 "copy",
-                if item.is_folder() {
+                if item.collection.is_some() {
+                    "复制清单项"
+                } else if item.is_folder() {
                     "复制文件夹"
                 } else if file {
                     "复制文件"

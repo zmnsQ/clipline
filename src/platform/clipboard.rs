@@ -2,7 +2,9 @@
 //! display name and sometimes an icon. Neither is the item the user copied.
 use super::Event;
 use arboard::{Clipboard, Error};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 
 pub(super) fn read(
     clipboard: &mut Clipboard,
@@ -49,14 +51,14 @@ fn prefer_files(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn write(clipboard: &mut Clipboard, path: &Path) -> Result<(), Error> {
-    clipboard.set().file_list(&[path])
+pub(super) fn write(clipboard: &mut Clipboard, paths: &[PathBuf]) -> Result<(), Error> {
+    clipboard.set().file_list(paths)
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn write(_: &mut Clipboard, path: &Path) -> Result<(), Error> {
+pub(super) fn write(_: &mut Clipboard, paths: &[PathBuf]) -> Result<(), Error> {
     objc2::rc::autoreleasepool(|_| {
-        macos::write(&objc2_app_kit::NSPasteboard::generalPasteboard(), path)
+        macos::write(&objc2_app_kit::NSPasteboard::generalPasteboard(), paths)
     })
 }
 
@@ -129,10 +131,13 @@ pub(super) mod macos {
         Some(paths)
     }
 
-    pub(super) fn write(board: &NSPasteboard, path: &Path) -> Result<(), Error> {
-        let url = file_url(path).ok_or(Error::ConversionFailure)?;
-        let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url);
-        let objects = NSArray::from_retained_slice(&[writer]);
+    pub(super) fn write(board: &NSPasteboard, paths: &[PathBuf]) -> Result<(), Error> {
+        let writers = paths
+            .iter()
+            .map(|p| file_url(p).map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::ConversionFailure)?;
+        let objects = NSArray::from_retained_slice(&writers);
         board.clearContents();
         board
             .writeObjects(&objects)
@@ -156,8 +161,10 @@ pub(super) mod macos {
                 let reference = url.fileReferenceURL().unwrap();
                 assert_eq!(local_path(&reference).as_deref(), Some(path.as_path()));
                 let board = NSPasteboard::pasteboardWithUniqueName();
-                write(&board, &path).unwrap();
-                assert_eq!(files(&board), Some(vec![path]));
+                let files_to_copy = vec![path.clone(), path.join("图 #2.png")];
+                std::fs::write(&files_to_copy[1], b"test").unwrap();
+                write(&board, &files_to_copy).unwrap();
+                assert_eq!(files(&board), Some(files_to_copy));
                 board.clearContents();
             })
         }

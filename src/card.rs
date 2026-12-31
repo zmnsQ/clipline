@@ -19,6 +19,7 @@ pub enum Operation {
     Lift(u64),
     Star(u64, Option<Id>),
     Detail(u64),
+    EditText(u64),
     Pin(u64),
     Mark(u64, Option<Rect>),
     Delete(u64),
@@ -69,6 +70,7 @@ fn actions(ui: &Ui, rot: Rotation, tile: &Tile<'_>, r: Rect, list: bool) -> Opti
         (
             "copy",
             match entry.kind {
+                Kind::File if entry.collection.is_some() => "仅复制清单内的项目",
                 Kind::File if entry.is_folder() => "复制文件夹",
                 Kind::File => "复制文件",
                 Kind::Sticky => "复制内容",
@@ -276,9 +278,10 @@ impl Tile<'_> {
         let key = ("card-body", self.entry.id);
         let hint = match self.entry.kind {
             Kind::Sticky => return area(ui, key, r, "双击移到桌面 · 右键更多操作"),
-            Kind::Text => "双击查看详情 · 拖到输入框插入文字",
+            Kind::Text => "双击编辑文字 · 拖到输入框插入文字",
             Kind::Link => "双击预览网页 · 拖到输入框插入链接",
             Kind::Image | Kind::Shot => "双击置顶 · 右键更多操作 · 拖到聊天或文件夹",
+            Kind::File if self.entry.is_folder() => "双击展开清单 · 拖动整张卡片可批量带走",
             Kind::File => "双击查看详情 · 拖到聊天或文件夹",
         };
         ui.interact(r, ui.id().with(key), Sense::click_and_drag())
@@ -362,7 +365,9 @@ impl Tile<'_> {
         label(
             p,
             pos2(r.right() - 297., y),
-            if entry.is_folder() {
+            if entry.collection.is_some() {
+                "文件组"
+            } else if entry.is_folder() {
                 "文件夹"
             } else {
                 entry.kind.label()

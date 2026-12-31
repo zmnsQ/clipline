@@ -34,11 +34,11 @@ fn operations(context: NSDraggingContext) -> NSDragOperation {
 // Finder's native handling. Legacy names are a property list on the same
 // drag pasteboard, never a second item or a plain-text path. AppKit accepts
 // legacy type names on NSPasteboard, while NSPasteboardItem requires UTIs.
-fn add_file_list(board: &NSPasteboard, path: &NSString) {
+fn add_file_list(board: &NSPasteboard, paths: &[Retained<NSString>]) {
     let legacy = ns_string!("NSFilenamesPboardType");
-    let names = NSArray::from_slice(&[path]);
+    let names = NSArray::from_retained_slice(paths);
     // SAFETY: supply the promised property list immediately (no owner),
-    // and its only member is an NSString.
+    // and every member is an NSString.
     unsafe {
         board.addTypes_owner(&NSArray::from_slice(&[legacy]), None);
         board.setPropertyList_forType(&names, legacy);
@@ -51,7 +51,7 @@ fn text_writer(text: &str) -> Retained<ProtocolObject<dyn NSPasteboardWriting>> 
 
 struct Session {
     finish: RefCell<Option<Finish>>,
-    filename: Option<Retained<NSString>>,
+    filenames: Vec<Retained<NSString>>,
 }
 
 define_class!(
@@ -77,8 +77,8 @@ define_class!(
 
         #[unsafe(method(draggingSession:willBeginAtPoint:))]
         fn will_begin(&self, session: &NSDraggingSession, _point: NSPoint) {
-            if let Some(filename) = &self.ivars().filename {
-                add_file_list(&session.draggingPasteboard(), filename);
+            if !self.ivars().filenames.is_empty() {
+                add_file_list(&session.draggingPasteboard(), &self.ivars().filenames);
             }
         }
 
@@ -93,11 +93,11 @@ impl Delegate {
     fn new(
         mtm: MainThreadMarker,
         done: Finish,
-        filename: Option<Retained<NSString>>,
+        filenames: Vec<Retained<NSString>>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Session {
             finish: RefCell::new(Some(done)),
-            filename,
+            filenames,
         });
         // SAFETY: NSObject's designated initializer, called once after allocation.
         unsafe { msg_send![super(this), init] }
@@ -181,17 +181,39 @@ impl Source {
         } else {
             root.retain()
         };
-        let (writer, icon, filename) = match payload {
-            Payload::File(path) => {
-                let url =
-                    crate::platform::clipboard::macos::file_url(path).ok_or("无法创建文件链接")?;
-                let filename = url.path().ok_or("文件路径无效")?;
-                let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
-                (
-                    ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url),
-                    icon,
-                    Some(filename),
-                )
+        let point = view.convertPoint_fromView(event.locationInWindow(), None);
+        let mut items = Vec::new();
+        let mut filenames = Vec::new();
+        let mut add = |writer: Retained<ProtocolObject<dyn NSPasteboardWriting>>,
+                       icon: Retained<NSImage>| {
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
+            let offset = items.len().min(4) as f64 * 3.;
+            let frame = NSRect::new(
+                NSPoint::new(point.x - 24. + offset, point.y - 24. + offset),
+                NSSize::new(48., 48.),
+            );
+            // SAFETY: NSImage contents; coordinates are in the source view.
+            unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
+            items.push(item);
+        };
+        let mut file = |path: &std::path::Path| -> Result<(), String> {
+            let url =
+                crate::platform::clipboard::macos::file_url(path).ok_or("无法创建文件链接")?;
+            let filename = url.path().ok_or("文件路径无效")?;
+            let icon = NSWorkspace::sharedWorkspace().iconForFile(&filename);
+            filenames.push(filename);
+            add(
+                ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url),
+                icon,
+            );
+            Ok(())
+        };
+        match payload {
+            Payload::File(path) => file(path)?,
+            Payload::Files(paths) => {
+                for path in paths {
+                    file(path)?;
+                }
             }
             Payload::Text(text) => {
                 let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -199,23 +221,15 @@ impl Source {
                     Some(ns_string!("文本")),
                 )
                 .ok_or("无法创建文本拖放图标")?;
-                (text_writer(text), icon, None)
+                add(text_writer(text), icon);
             }
-        };
-        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), &writer);
-        let point = view.convertPoint_fromView(event.locationInWindow(), None);
-        let frame = NSRect::new(
-            NSPoint::new(point.x - 24., point.y - 24.),
-            NSSize::new(48., 48.),
-        );
-        // SAFETY: contents is an NSImage and the frame uses view coordinates.
-        unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
-        let delegate = Delegate::new(mtm, done, filename);
+        }
+        let delegate = Delegate::new(mtm, done, filenames);
         // Let the real destination below the desktop overlay receive the
         // very first drag update, even inside AppKit's nested tracking loop.
         HitTest::outgoing_drag(true);
         let _session = view.beginDraggingSessionWithItems_event_source(
-            &NSArray::from_slice(&[&*item]),
+            &NSArray::from_retained_slice(&items),
             &event,
             ProtocolObject::from_ref(&*delegate),
         );
@@ -287,7 +301,7 @@ mod tests {
             let board = NSPasteboard::pasteboardWithUniqueName();
             board.clearContents();
             assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
-            add_file_list(&board, &filename);
+            add_file_list(&board, std::slice::from_ref(&filename));
 
             let items = board.pasteboardItems().unwrap();
             assert_eq!(items.count(), 1);

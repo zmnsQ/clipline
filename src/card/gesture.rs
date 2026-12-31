@@ -97,6 +97,8 @@ pub(super) fn resolve(res: &Response, item: &Item, action: Option<Operation>) ->
             return Some(
                 if item.kind.image() || matches!(item.kind, Kind::Sticky | Kind::Link) {
                     Operation::Pin(item.id)
+                } else if item.kind == Kind::Text {
+                    Operation::EditText(item.id)
                 } else {
                     Operation::Detail(item.id)
                 },
@@ -222,6 +224,8 @@ mod tests {
                 Kind::Image | Kind::Shot | Kind::Sticky | Kind::Link
             ) {
                 assert!(matches!(result, Some(Pin(key)) if key == id));
+            } else if item.kind == Kind::Text {
+                assert!(matches!(result, Some(EditText(key)) if key == id));
             } else {
                 assert!(matches!(result, Some(Detail(key)) if key == id));
             }
@@ -381,7 +385,7 @@ mod tests {
         assert!(frame(&ctx, 0.8, vec![]).is_none());
         assert!(matches!(frame(&ctx, 1., click(SHOT)), Some(Select(1))));
         assert!(matches!(frame(&ctx, 1.1, click(TEXT)), Some(Select(2))));
-        assert!(matches!(frame(&ctx, 1.2, click(TEXT)), Some(Detail(2))));
+        assert!(matches!(frame(&ctx, 1.2, click(TEXT)), Some(EditText(2))));
         assert!(frame(&ctx, 1.6, vec![]).is_none());
     }
 

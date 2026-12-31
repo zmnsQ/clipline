@@ -117,7 +117,8 @@ enum Gesture {
 
 impl Desk {
     pub(super) fn pet_hit(&self, p: Pos2) -> bool {
-        self.player.body.contains(p)
+        self.relay.contains(p)
+            || self.player.body.contains(p)
             || self.toolbar.contains(p)
             || self.reminder.as_ref().is_some_and(|r| r.bounds.contains(p))
     }
@@ -139,7 +140,8 @@ impl Desk {
                     pressed: true,
                     ..
                 } => {
-                    self.pet_press = (!self.toolbar.contains(pos)
+                    self.pet_press = (!self.relay.contains(pos)
+                        && !self.toolbar.contains(pos)
                         && self.player.body.contains(pos))
                     .then_some((pos, button));
                 }
@@ -495,7 +497,8 @@ impl App {
                     0.
                 },
             );
-        let reminder_busy = !enabled
+        let reminder_busy = self.desk.relay.busy()
+            || !enabled
             || drag
             || hovered
             || self.desk.picker
@@ -590,7 +593,8 @@ impl App {
         if animated && let Some(reminder) = &self.desk.reminder {
             reminder.react(&mut pose, now);
         }
-        let action = if petted
+        let action = if self.desk.relay.busy()
+            || petted
             || playing
             || self.desk.aim
             || self.desk.picker
@@ -721,6 +725,13 @@ impl App {
                     hits,
                 );
             }
+        }
+        if !self.desk.picker
+            && self.desk.grab.is_none()
+            && self.relay_overlay(ui, friend, pointer, hits)
+        {
+            self.desk.toolbar = Toolbar::default();
+            return;
         }
         let speech = self.desk.speech(over_target, &self.store.data, now, active);
         let speaking = delivering || speech.as_ref().is_some_and(|(_, alpha)| *alpha > 0.001);

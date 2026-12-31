@@ -145,8 +145,33 @@ pub(super) fn hang(p: &Painter, rot: Rotation, r: Rect, item: &Item, lift: f32) 
         item.is_folder(),
     );
     let face = bold((r.width() / 16.8).clamp(13., 16.));
-    let name = item.name.replace(char::is_control, " ");
-    let title = short(p, &name, face.clone(), r.width() - 32.);
+    // Share the title width so a single long basename cannot hide the rest.
+    let title = if let Some(list) = &item.collection
+        && list.origin.is_none()
+        && list.entries.len() >= 2
+    {
+        let width = (r.width() - 32. - face.size) * 0.5;
+        list.entries
+            .iter()
+            .take(2)
+            .map(|m| {
+                short(
+                    p,
+                    &m.name().replace(char::is_control, " "),
+                    face.clone(),
+                    width,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    } else {
+        short(
+            p,
+            &item.name.replace(char::is_control, " "),
+            face.clone(),
+            r.width() - 32.,
+        )
+    };
     rot.text(
         p,
         pos2(r.left() + 16., cap.bottom() + 19.),
@@ -154,12 +179,20 @@ pub(super) fn hang(p: &Painter, rot: Rotation, r: Rect, item: &Item, lift: f32) 
         face,
         INK,
     );
-    let folder = Path::new(&item.text)
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|s| s.to_str())
-        .unwrap_or("本地文件")
-        .replace(char::is_control, " ");
+    let folder = if let Some(list) = &item.collection {
+        if list.origin.is_some() {
+            format!("已筛选 · 保留 {} 项", list.entries.len())
+        } else {
+            format!("共 {} 个文件 · 转格式", list.entries.len())
+        }
+    } else {
+        Path::new(&item.text)
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("本地文件")
+            .replace(char::is_control, " ")
+    };
     let line = pos2(r.left() + 16., cap.bottom() + 43.);
     icon(p, "folder-open", rot.at(line + vec2(7.5, 0.)), 15., DIM);
     rot.text(

@@ -525,15 +525,21 @@ impl App {
                             // Keep wide rows attached to the actual point of
                             // use, including the ellipsis on the right edge.
                             let row = r.intersect(visible);
-                            let at =
-                                if matches!(op, Some(Operation::Menu(_) | Operation::Detail(_))) {
-                                    ui.ctx().input(|i| i.pointer.interact_pos()).map(|p| p.x)
-                                } else {
-                                    self.tools
-                                        .card
-                                        .filter(|(key, _)| *key == id)
-                                        .map(|(_, old)| old.center().x)
-                                };
+                            let at = if matches!(
+                                op,
+                                Some(
+                                    Operation::Menu(_)
+                                        | Operation::Detail(_)
+                                        | Operation::EditText(_)
+                                )
+                            ) {
+                                ui.ctx().input(|i| i.pointer.interact_pos()).map(|p| p.x)
+                            } else {
+                                self.tools
+                                    .card
+                                    .filter(|(key, _)| *key == id)
+                                    .map(|(_, old)| old.center().x)
+                            };
                             if let Some(x) = at {
                                 let half = 95_f32.min(row.width() * 0.5);
                                 let x = x.clamp(

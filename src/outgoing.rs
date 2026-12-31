@@ -6,8 +6,10 @@ use crate::{
     motion,
     platform::drag,
 };
+use egui::ViewportId;
 use egui::{Context, CursorIcon, Key, PointerButton};
 use raw_window_handle::HasWindowHandle;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Default)]
@@ -20,7 +22,8 @@ pub struct Outgoing {
 }
 
 struct Session {
-    secondary: bool,
+    owner: ViewportId,
+    paths: Option<Vec<PathBuf>>,
     id: u64,
     pull: f32,
     phase: Phase,
@@ -42,13 +45,32 @@ impl Outgoing {
             Some(Phase::Native(..))
         ) {
             self.current = Some(Session {
-                secondary,
+                owner: if secondary {
+                    ViewportId::from_hash_of("clipline-library")
+                } else {
+                    ViewportId::ROOT
+                },
+                paths: None,
                 id,
                 pull: 0.,
                 phase: Phase::Lift(now),
             });
         }
     }
+    /// Snapshot a collection at drag start, never a parent folder or a zip.
+    pub fn begin_paths(&mut self, paths: Vec<PathBuf>, now: f64, owner: ViewportId) {
+        if paths.is_empty() || self.active() {
+            return;
+        }
+        self.current = Some(Session {
+            owner,
+            paths: Some(paths),
+            id: 0,
+            pull: 1.,
+            phase: Phase::Lift(now),
+        });
+    }
+
     pub fn pull(&self, id: u64) -> f32 {
         self.current
             .as_ref()
@@ -82,11 +104,18 @@ fn settle(elapsed: f32, from: f32) -> f32 {
 }
 
 impl App {
+    fn current_owner_disappeared(&self, ctx: &Context) -> bool {
+        self.outgoing.current.as_ref().is_some_and(|s| {
+            s.owner != ViewportId::ROOT && !ctx.input(|i| i.raw.viewports.contains_key(&s.owner))
+        })
+    }
     pub fn outbound(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let Ok(view) = frame.window_handle() else {
             return;
         };
         let handle = view.as_raw();
+        #[cfg(target_os = "linux")]
+        let handle = self.pet_drag_handle(ctx).unwrap_or(handle);
         let now = self.clock;
         let anim = motion::enabled(ctx);
         self.outgoing.source.prepare(handle);
@@ -94,11 +123,17 @@ impl App {
             self.outgoing.cleanup = now + self.store.clean_exports();
         }
         let secondary = ctx.viewport_id() != egui::ViewportId::ROOT;
+        // A drag may outlive its secondary viewport (e.g. a display was
+        // unplugged). The native copy already owns its payload: don't block
+        // future drags waiting for a viewport that no longer gets frames.
+        if !secondary && self.current_owner_disappeared(ctx) {
+            self.outgoing.current = None;
+        }
         if self
             .outgoing
             .current
             .as_ref()
-            .is_some_and(|s| s.secondary != secondary)
+            .is_some_and(|s| s.owner != ctx.viewport_id())
         {
             ctx.input_mut(|i| {
                 i.raw.hovered_files.clear();
@@ -143,7 +178,21 @@ impl App {
                         tx,
                         ctx: ctx.clone(),
                     };
-                    let result = self.store.drag(s.id).and_then(|payload| {
+                    let result = (|| -> Result<Option<Phase>, String> {
+                        let paths = match s.paths.take() {
+                            Some(paths) => Some(paths),
+                            None => self.store.data.collection_paths(s.id)?,
+                        };
+                        if let Some(paths) = paths {
+                            if !self.outgoing.source.pressed() {
+                                return Ok(None);
+                            }
+                            self.outgoing
+                                .source
+                                .start_files(handle, secondary, &paths, done)?;
+                            return Ok(Some(Phase::Native(None, rx)));
+                        }
+                        let payload = self.store.drag(s.id)?;
                         if !self.outgoing.source.pressed() {
                             return Ok(None);
                         }
@@ -159,7 +208,7 @@ impl App {
                             }
                         };
                         Ok(Some(Phase::Native(file, rx)))
-                    });
+                    })();
                     match result {
                         Ok(Some(native)) => {
                             ctx.stop_dragging();

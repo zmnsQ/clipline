@@ -1,4 +1,4 @@
-//! An immutable, text-only OLE source. Editors may enumerate the offered
+//! A single-format immutable OLE source for either text or files. Editors may enumerate the offered
 //! formats, probe it repeatedly, or request a second copy after the drop.
 //! OLE owns each successful HGLOBAL independently of the source's lifetime.
 use ::windows::Win32::{
@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 };
 
 #[implement(IDataObject)]
-struct TextSource(Vec<u16>);
+struct DropData(Vec<u16>, u16);
 
 pub(super) fn object(text: &str) -> IDataObject {
     let mut units = Vec::with_capacity(text.len() + 1);
@@ -33,7 +33,21 @@ pub(super) fn object(text: &str) -> IDataObject {
         units.push(unit);
     }
     units.push(0);
-    TextSource(units).into()
+    DropData(units, CF_UNICODETEXT).into()
+}
+
+// CF_HDROP = 20-byte DROPFILES header, followed by one UTF-16 path
+// per file. These need not have a common parent. No MOVE effect offered.
+pub(super) fn files(paths: &[std::path::PathBuf]) -> IDataObject {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Ole::CF_HDROP;
+    let mut units = vec![20, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+    for path in paths {
+        units.extend(path.as_os_str().encode_wide());
+        units.push(0);
+    }
+    units.push(0);
+    DropData(units, CF_HDROP).into()
 }
 
 pub(super) fn format(kind: u16) -> FORMATETC {
@@ -46,13 +60,13 @@ pub(super) fn format(kind: u16) -> FORMATETC {
     }
 }
 
-impl IDataObject_Impl for TextSource_Impl {
+impl IDataObject_Impl for DropData_Impl {
     fn QueryGetData(&self, fmt: *const FORMATETC) -> HRESULT {
         // SAFETY: OLE lends this FORMATETC for the duration of the call.
         let Some(fmt) = (unsafe { fmt.as_ref() }) else {
             return E_POINTER;
         };
-        if fmt.cfFormat == CF_UNICODETEXT
+        if fmt.cfFormat == self.1
             && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0
             && fmt.dwAspect == DVASPECT_CONTENT.0
             && fmt.lindex == -1
@@ -98,7 +112,7 @@ impl IDataObject_Impl for TextSource_Impl {
         // SAFETY: FORMATETC has the same C layout in both Windows binding
         // crates. The enumerator copies the entry and returns an owned ref.
         unsafe {
-            let format = format(CF_UNICODETEXT);
+            let format = format(self.1);
             HRESULT(SHCreateStdEnumFmtEtc(
                 1,
                 (&raw const format).cast(),
@@ -140,6 +154,33 @@ impl IDataObject_Impl for TextSource_Impl {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Ole::{CF_HDROP, ReleaseStgMedium};
+
+    #[test]
+    fn a_group_advertises_only_the_selected_paths_and_never_text() {
+        use windows_sys::Win32::UI::Shell::DragQueryFileW;
+        let paths = [r"C:\视频\片段 A.mov".into(), r"D:\字幕\片段 B.srt".into()];
+        let data = files(&paths);
+        // SAFETY: use a live medium until ReleaseStgMedium as required by OLE.
+        unsafe {
+            assert!(data.QueryGetData(&format(CF_UNICODETEXT)).is_err());
+            for _ in 0..2 {
+                let mut m = data.GetData(&format(CF_HDROP)).unwrap();
+                assert_eq!(
+                    DragQueryFileW(m.u.hGlobal.0, u32::MAX, std::ptr::null_mut(), 0),
+                    2
+                );
+                for (index, p) in paths.iter().enumerate() {
+                    let mut buf = [0u16; 256];
+                    let n = DragQueryFileW(m.u.hGlobal.0, index as u32, buf.as_mut_ptr(), 256);
+                    assert_eq!(
+                        String::from_utf16(&buf[..n as usize]).unwrap(),
+                        p.to_str().unwrap()
+                    );
+                }
+                ReleaseStgMedium((&raw mut m).cast());
+            }
+        }
+    }
 
     #[test]
     fn editors_can_enumerate_and_read_the_unicode_payload_repeatedly() {

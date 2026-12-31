@@ -735,6 +735,7 @@ impl App {
         let supported = self.desk.rope_reachable(&self.store.data);
         let busy = self.desk.grab.is_some()
             || self.desk.aim
+            || self.desk.relay.busy()
             || self.desk.incoming.busy()
             || self.desk.parcel.is_some()
             || self

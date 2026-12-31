@@ -6,9 +6,9 @@
 
 | 平台 | 选择的文件 | 打开方式 |
 | --- | --- | --- |
-| Windows 10 / 11，x64 | `Clipline-1.15.1-win32-x64.exe` | 双击运行，可改名为 `Clipline.exe`。 |
-| macOS 11 及以上，Apple 芯片 | `Clipline-1.15.1-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
-| macOS 11 及以上，Intel 芯片 | `Clipline-1.15.1-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| Windows 10 / 11，x64 | `Clipline-1.16.0-win32-x64.exe` | 双击运行，可改名为 `Clipline.exe`。 |
+| macOS 11 及以上，Apple 芯片 | `Clipline-1.16.0-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| macOS 11 及以上，Intel 芯片 | `Clipline-1.16.0-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
 
 Windows 测试包没有发布者签名，macOS 测试包使用临时签名，未经 Apple Developer ID 签名和公证。系统可能提示无法验证开发者或阻止启动。请先核实来源。如果系统策略不允许打开，可以从源码在本机编译。
 
@@ -65,9 +65,13 @@ bash scripts/package.sh all
 
 此方式使用 Rust 工具链的 `rust-lld` 链接 Mac 应用，并检查临时签名和应用标识。交叉打包后仍需在目标系统上检验启动、剪贴板权限、截图和快捷键。正式分发请使用相应平台的发布者证书，macOS 还需完成公证。
 
+### 可选的本地媒体引擎
+
+安装包不携带第三方音视频程序。静态图片转换使用 Rust 库。音视频任务先查找系统已安装的 FFmpeg / ffprobe，再按需加载 `src/media_engine.rs` 固定的工具和版本。Mac 使用单独的二进制压缩包，Windows 使用 Essentials ZIP。更换来源时须同步核对上游 SHA-256、归档长度、指定成员名、解压后长度和摘要。不要指向自动漂移的 latest 下载链接。应用不需要用户输入校验值，也不会将待转换文件发送给提供方。
+
 ### 发布更新
 
-从待发布的同一提交在云端运行打包脚本。确认 Cargo 版本、图标、签名和依赖检查通过后，将两个 Mac ZIP 和一个 Windows EXE 作为同一条 GitHub Release 的附件，标签为 `v` 加三段式版本号（如 `v1.15.1`）。不要改附件名，不将安装文件提交到源码分支。三个文件齐备后再将草稿发布为正式版，更新客户端使用 GitHub 给出的附件摘要，缺失时拒绝安装。无需 GitHub Actions。
+从待发布的同一提交在云端运行打包脚本。确认 Cargo 版本、图标、签名和依赖检查通过后，将两个 Mac ZIP 和一个 Windows EXE 作为同一条 GitHub Release 的附件，标签为 `v` 加三段式版本号（如 `v1.16.0`）。不要改附件名，不将安装文件提交到源码分支。三个文件齐备后再将草稿发布为正式版，更新客户端使用 GitHub 给出的附件摘要，缺失时拒绝安装。无需 GitHub Actions。
 
 ### 开发者手动复核（可选）
 

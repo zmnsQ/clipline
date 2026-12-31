@@ -2,10 +2,12 @@
 mod art;
 mod autostart;
 mod card;
+mod convert;
 mod editor;
 mod graphics;
 mod history;
 mod media;
+mod media_engine;
 mod motion;
 mod platform;
 mod shortcuts;
@@ -129,6 +131,7 @@ enum Remove {
 }
 struct App {
     updates: update::Updates,
+    conversion: convert::Queue,
     autostart: bool,
     toolbox: toolbox::Toolbox,
     web: web::Pages,
@@ -167,6 +170,7 @@ impl App {
         let welcome = store.data.first_launch && !store.data.immersive;
         Self {
             updates: update::Updates::default(),
+            conversion: convert::Queue::default(),
             autostart: autostart::enabled(),
             toolbox: toolbox::Toolbox::default(),
             web: web::Pages::default(),
@@ -331,6 +335,33 @@ impl App {
             }
         }
     }
+    fn start_conversion(
+        &mut self,
+        ctx: &Context,
+        paths: Vec<std::path::PathBuf>,
+        target: &'static str,
+    ) {
+        if let Err(reason) = self.conversion.start(ctx, paths, target) {
+            self.error(reason);
+        }
+    }
+
+    fn conversion_label(&self) -> Option<String> {
+        self.conversion.label()
+    }
+
+    fn finish_conversion(&mut self) {
+        if let Some((files, summary)) = self.conversion.poll() {
+            if files.is_empty() {
+                self.error(summary);
+            } else if let Err(reason) = self.record_converted(files) {
+                self.error(format!("已另存到原目录，但挂绳失败：{reason}"));
+            } else {
+                self.message(summary);
+            }
+        }
+    }
+
     fn operate(&mut self, op: Operation) {
         use Operation::*;
         match op {
@@ -390,7 +421,21 @@ impl App {
                     }
                 });
             }
-            Detail(id) => self.tools.dialog = Some(Dialog::Detail(id)),
+            EditText(id) => {
+                if self
+                    .store
+                    .data
+                    .find(id)
+                    .is_some_and(|i| i.kind == Kind::Text)
+                {
+                    self.tools.selected = Some(id);
+                    self.write(Some(id));
+                }
+            }
+            Detail(id) => {
+                self.tools.folder = self.store.data.find(id).and_then(dialogs::FolderView::open);
+                self.tools.dialog = Some(Dialog::Detail(id));
+            }
             Pin(id) if self.store.data.stickies.contains_key(&id) => {
                 self.tools.dialog = None;
                 self.stickies.open(id);
@@ -422,7 +467,13 @@ impl App {
                             self.platform.copy_text(&text, source);
                         }
                     } else if item.kind == Kind::File {
-                        self.platform.copy_file(&item.text, source);
+                        match self.store.data.collection_paths(id) {
+                            Ok(Some(paths)) => self.platform.copy_files(paths, source),
+                            Ok(None) => self
+                                .platform
+                                .copy_files(vec![item.text.clone().into()], source),
+                            Err(message) => self.error(message),
+                        }
                     } else if item.kind.image() {
                         match self.store.image(id, false) {
                             Ok(img) => self.platform.copy_image(img, source),
@@ -526,9 +577,12 @@ impl eframe::App for App {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(update::started);
         self.clock = ctx.input(|i| i.time);
-        let (quit, note) =
-            self.updates
-                .tick(ctx, self.store.data.auto_update, self.busy_for_update());
+        self.finish_conversion();
+        let (quit, note) = self.updates.tick(
+            ctx,
+            self.store.data.auto_update,
+            self.busy_for_update() || self.conversion_label().is_some(),
+        );
         if let Some(note) = note {
             self.message(note);
         }

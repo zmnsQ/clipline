@@ -9,6 +9,7 @@ pub(super) struct Tools {
     pub desktop: bool,
     pub selected: Option<u64>,
     pub dialog: Option<Dialog>,
+    pub folder: Option<dialogs::FolderView>,
     pub preview: Option<(u64, egui::TextureHandle)>,
     pub editor: Option<editor::Editor>,
     pub editor_kind: Kind,
@@ -24,6 +25,7 @@ impl Default for Tools {
             desktop: false,
             selected: None,
             dialog: None,
+            folder: None,
             preview: None,
             editor: None,
             editor_kind: Kind::Shot,
@@ -61,7 +63,7 @@ impl Tools {
             return;
         }
         let opening = matches!(action,
-            Some(Operation::Detail(key) | Operation::Menu(key) | Operation::Delete(key) | Operation::Mark(key,_)) if key == id);
+            Some(Operation::EditText(key) | Operation::Detail(key) | Operation::Menu(key) | Operation::Delete(key) | Operation::Mark(key,_)) if key == id);
         // When the cursor leaves the paper for its controls the paper settles
         // by a few points. Keep that small change from flipping a panel to the
         // other side of the screen under the cursor. Still follow scrolling.

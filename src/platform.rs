@@ -56,7 +56,7 @@ pub enum Event {
 enum Command {
     Monitor(bool),
     Text(String, CopySource),
-    File(String, CopySource),
+    Files(Vec<PathBuf>, CopySource),
     Image(RgbaImage, CopySource),
 }
 
@@ -122,8 +122,8 @@ impl Platform {
         let _ = self.commands.send(Command::Text(text.to_owned(), source));
     }
 
-    pub fn copy_file(&self, path: &str, source: CopySource) {
-        let _ = self.commands.send(Command::File(path.to_owned(), source));
+    pub fn copy_files(&self, paths: Vec<PathBuf>, source: CopySource) {
+        let _ = self.commands.send(Command::Files(paths, source));
     }
 
     pub fn copy_image(&self, image: RgbaImage, source: CopySource) {
@@ -197,15 +197,19 @@ fn clipboard_worker(commands: Receiver<Command>, output: Output) {
                 }
                 continue;
             }
-            Ok(Command::File(path, source)) => {
-                let Some(file) = crate::history::local_file(&path) else {
+            Ok(Command::Files(paths, source)) => {
+                if paths.is_empty()
+                    || paths
+                        .iter()
+                        .any(|path| path.to_str().and_then(crate::history::local_file).is_none())
+                {
                     output.send(Event::Copied(
                         source,
                         Err("找不到原文件或文件夹，请重新拖入。"),
                     ));
                     continue;
                 };
-                (source, clipboard::write(&mut clipboard, file))
+                (source, clipboard::write(&mut clipboard, &paths))
             }
             Ok(Command::Text(text, source)) => (source, clipboard.set_text(text)),
             Ok(Command::Image(image, source)) => (

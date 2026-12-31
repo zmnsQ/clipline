@@ -1,3 +1,5 @@
+mod collection;
+pub(crate) use collection::Manifest;
 pub(crate) mod drops;
 mod sticky;
 mod sweep;
@@ -92,6 +94,8 @@ pub struct Item {
     // original path (which may be on a sleeping or disconnected drive).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     folder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) collection: Option<std::sync::Arc<Manifest>>,
     pub created: u64,
     pub text: String,
     pub name: String,
@@ -156,7 +160,14 @@ impl Item {
             if self.star { "收藏" } else { "" }
         )
         .to_lowercase();
-        q.split_whitespace().all(|term| haystack.contains(term))
+        q.split_whitespace().all(|term| {
+            haystack.contains(term)
+                || self.collection.as_ref().is_some_and(|list| {
+                    list.entries
+                        .iter()
+                        .any(|m| m.name().to_lowercase().contains(term))
+                })
+        })
     }
 }
 
@@ -387,6 +398,7 @@ impl Library {
                 id,
                 kind,
                 folder: false,
+                collection: None,
                 created: now(),
                 text,
                 name,
@@ -422,15 +434,19 @@ impl Library {
         let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
             return 0;
         };
-        if let Some(index) = self
-            .items
-            .iter()
-            .position(|i| i.kind == Kind::File && Path::new(&i.text) == file)
-        {
+        if let Some(index) = self.items.iter().position(|i| {
+            i.kind == Kind::File
+                && (Path::new(&i.text) == file
+                    || (folder
+                        && i.collection.as_ref().and_then(|c| c.origin.as_deref()) == Some(file)))
+        }) {
             let mut item = self.items.remove(index);
             item.created = now();
             item.folder = folder;
-            item.text = path.to_owned();
+            // Re-dropping the folder must not silently restore excluded files.
+            if item.collection.is_none() {
+                item.text = path.to_owned();
+            }
             let id = item.id;
             self.items.insert(0, item);
             id
@@ -590,7 +606,12 @@ impl Store {
     pub fn export(&self, id: u64) -> Result<Export, String> {
         let item = self.data.find(id).ok_or("这条记录已被移除")?;
         if item.kind == Kind::File {
-            return local_file(&item.text)
+            if item.collection.is_some() {
+                return Err("请按清单拖出文件".into());
+            }
+            return local_reference(&item.text)
+                .filter(|(_, folder)| *folder == item.folder)
+                .map(|(path, _)| path)
                 .map(|p| Export::Original(p.into()))
                 .ok_or_else(|| {
                     if item.is_folder() {
