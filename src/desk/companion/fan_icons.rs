@@ -55,6 +55,8 @@ pub(crate) fn draw(p: &Painter, glyph: &str, c: Pos2, scale: f32, hot: f32, pres
             dot(-3.9, -4.8, 1.65, white(200));
         }
         "line" => summon::glyph(p, c, scale, hot - press),
+        "relay-contents" => contents(p, c, scale, hot, press),
+        "relay-empty" => empty(p, c, scale, hot, press),
         _ => {
             // A sliding rail and its direction, readable in either state.
             let direction = if glyph == "chevron-down" { 1. } else { -1. };
@@ -70,6 +72,93 @@ pub(crate) fn draw(p: &Painter, glyph: &str, c: Pos2, scale: f32, hot: f32, pres
             }
         }
     }
+}
+
+// The two sheets fan apart on hover and tuck together under the pointer.
+fn contents(p: &Painter, c: Pos2, s: f32, hot: f32, press: f32) {
+    let spread = hot * (1. - press);
+    let tilt = emath::Rot2::from_angle(-0.12 - 0.15 * spread);
+    let rear = |x, y| c + (vec2(-2.4 - 0.55 * spread, -1.7) + tilt * vec2(x, y)) * s;
+    p.add(Shape::convex_polygon(
+        vec![
+            rear(-3.8, -7.6),
+            rear(3.8, -7.6),
+            rear(5.5, -7.),
+            rear(6.2, -5.5),
+            rear(6.2, 5.8),
+            rear(4.6, 7.6),
+            rear(-3.8, 7.6),
+            rear(-5.5, 7.),
+            rear(-6.2, 5.5),
+            rear(-6.2, -5.5),
+            rear(-5.5, -7.),
+        ],
+        rgb(0x6badff),
+        Stroke::NONE,
+    ));
+    p.line_segment(
+        [rear(-4., -6.1), rear(3., -6.1)],
+        Stroke::new(1.05 * s, white(172)),
+    );
+    let at = |x, y| c + vec2(1.95 + 0.6 * spread + x, 1.4 - 0.75 * spread + y) * s;
+    for (dy, color) in [(0.8, 0x5341bf), (0., 0x7965ed)] {
+        p.rect_filled(
+            Rect::from_center_size(at(0., dy), vec2(13.5, 15.3) * s),
+            3,
+            rgb(color),
+        );
+    }
+    for (y, width, color) in [
+        (-3.5, 5., rgb(0xffdf97)),
+        (0., 8.1, WHITE),
+        (3.4, 5.5 + 1.6 * spread, WHITE),
+    ] {
+        p.rect_filled(
+            Rect::from_center_size(at(-4.05 + width / 2., y), vec2(width, 1.7) * s),
+            1,
+            color,
+        );
+    }
+}
+
+// The handle follows the lid as it hinges up from the left.
+fn empty(p: &Painter, c: Pos2, s: f32, hot: f32, press: f32) {
+    let at = |x, y| c + vec2(x, y) * s;
+    for (dy, color) in [(0.8, 0xc93e61), (0., 0xf76583)] {
+        p.add(Shape::convex_polygon(
+            vec![
+                at(-7.1, -3.8 + dy),
+                at(7.1, -3.8 + dy),
+                at(6.2, 6.1 + dy),
+                at(5.5, 7.7 + dy),
+                at(3.8, 8.3 + dy),
+                at(-3.8, 8.3 + dy),
+                at(-5.5, 7.7 + dy),
+                at(-6.2, 6.1 + dy),
+            ],
+            rgb(color),
+            Stroke::NONE,
+        ));
+    }
+    for x in [-2.25, 2.25] {
+        p.rect_filled(
+            Rect::from_center_size(at(x, 2.3), vec2(1.85, 7.1) * s),
+            1,
+            white(239),
+        );
+    }
+    let lift = hot * (1. - press);
+    let tilt = emath::Rot2::from_angle(-0.165 * lift);
+    let lid = |x: f32, y: f32| at(-6.7, -5.05 - 0.2 * lift) + tilt * vec2(x + 6.7, y) * s;
+    let bar = |a: Pos2, b: Pos2, r: f32, color| {
+        p.line_segment([a, b], Stroke::new(2. * r * s, color));
+        for end in [a, b] {
+            p.circle_filled(end, r * s, color);
+        }
+    };
+    bar(lid(-2., -2.3), lid(2., -2.3), 1.45, rgb(0xd54167));
+    bar(lid(-7.4, 0.), lid(7.4, 0.), 1.45, rgb(0xf05072));
+    bar(lid(-6.8, -0.5), lid(5.8, -0.5), 0.45, white(155));
 }
 
 // The paper straightens and the corner lifts as the cursor approaches.

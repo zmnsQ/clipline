@@ -1,7 +1,12 @@
 //! The bag stores original paths, not copies or history records. The owner
 //! viewport is the only surface that may arm or consume a drop action.
 use super::*;
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
+
+mod originals;
+mod view;
+use originals::Originals;
+use view::Satchel;
 
 const DWELL: f64 = 0.60;
 
@@ -22,20 +27,16 @@ struct Choices {
 
 impl Choices {
     fn new(pet: Pos2, screen: Rect) -> Self {
-        let row = panel(pet, screen, vec2(188., 38.));
+        let row = panel(pet, screen, vec2(144., 68.));
         Self {
-            bag: Rect::from_min_size(row.min, vec2(90., 38.)),
-            convert: Rect::from_min_max(row.max - vec2(90., 38.), row.max),
+            bag: Rect::from_min_size(row.min, Vec2::splat(68.)),
+            convert: Rect::from_min_max(row.max - Vec2::splat(68.), row.max),
             bridge: row.union(Rect::from_center_size(pet, vec2(118., 120.))),
         }
     }
 
     fn action(self, at: Pos2) -> Option<Drop> {
-        let inside = |r: Rect| {
-            let mid = r.shrink2(vec2(r.height() / 2., 0.));
-            let x = at.x.clamp(mid.left(), mid.right());
-            at.distance(pos2(x, r.center().y)) <= r.height() / 2.
-        };
+        let inside = |r: Rect| at.distance_sq(r.center()) <= (r.height() * 0.5).powi(2);
         if inside(self.bag) {
             Some(Drop::Bag)
         } else if inside(self.convert) {
@@ -71,14 +72,18 @@ struct Formats {
 
 #[derive(Default)]
 pub(super) struct Relay {
-    files: Vec<PathBuf>,
+    files: Originals,
     since: Option<f64>,
     choices: Option<Choices>,
     formats: Option<Formats>,
-    bag: Option<Rect>,
+    bag: Option<Satchel>,
     bubble: Option<Rect>,
-    clear_until: f64,
-    clear_bridge: Option<Rect>,
+    inspecting: bool,
+    opened: f64,
+    stale: Option<usize>,
+    scroll_stale: bool,
+    confirm_clear: bool,
+    received: Option<f64>,
     cancelled: bool,
     left_menu: bool,
     owner: Option<ViewportId>,
@@ -86,14 +91,35 @@ pub(super) struct Relay {
 
 impl Relay {
     pub(super) fn busy(&self) -> bool {
-        self.since.is_some() || self.formats.is_some() || !self.files.is_empty()
+        self.choosing() || self.loaded()
+    }
+
+    pub(super) fn loaded(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    pub(super) fn choosing(&self) -> bool {
+        self.since.is_some() || self.formats.is_some() || self.inspecting
+    }
+
+    pub(super) fn inspect(&mut self, ctx: &Context, confirm_clear: bool) {
+        if self.loaded() {
+            self.inspecting = true;
+            self.opened = ctx.input(|i| i.time);
+            self.stale = None;
+            self.scroll_stale = false;
+            self.confirm_clear = confirm_clear;
+            ctx.send_viewport_cmd(View::Focus);
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn on_bag(&self, p: Pos2) -> bool {
+        self.bag.is_some_and(|b| b.contains(p))
     }
 
     pub(super) fn contains(&self, p: Pos2) -> bool {
-        [self.bag, self.bubble, self.clear_bridge]
-            .into_iter()
-            .flatten()
-            .any(|r| r.contains(p))
+        self.on_bag(p) || self.bubble.is_some_and(|r| r.contains(p))
     }
 
     pub(super) fn close_panels(&mut self) {
@@ -101,8 +127,8 @@ impl Relay {
         self.owner = None;
         self.bubble = None;
         self.bag = None;
-        self.clear_bridge = None;
-        self.clear_until = 0.;
+        self.inspecting = false;
+        self.confirm_clear = false;
         self.formats = None;
     }
 
@@ -154,12 +180,6 @@ impl Relay {
         } else {
             Drop::Line
         }
-    }
-
-    fn collect(&mut self, paths: Vec<PathBuf>) {
-        let mut seen: HashSet<_> = self.files.iter().cloned().collect();
-        self.files
-            .extend(paths.into_iter().filter(|p| seen.insert(p.clone())));
     }
 
     fn clear(&mut self) {
@@ -215,6 +235,23 @@ impl App {
             relay.reset_drag();
             relay.owner = Some(ctx.viewport_id());
         }
+        if relay.inspecting
+            && ctx.input(|i| {
+                i.key_pressed(Key::Escape)
+                    || i.viewport().focused == Some(false)
+                        && i.events
+                            .iter()
+                            .any(|e| matches!(e, Event::WindowFocused(false)))
+            })
+        {
+            relay.inspecting = false;
+            relay.confirm_clear = false;
+            relay.bubble = None;
+            ctx.request_repaint();
+            if files.is_empty() {
+                return true;
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && (relay.formats.take().is_some() || relay.since.is_some() || hovering)
         {
@@ -223,9 +260,8 @@ impl App {
             ctx.request_repaint_of(ViewportId::ROOT);
             return true;
         }
-        let on_pet = pointer.is_some_and(|pt| {
-            self.desk.player.body.contains(pt) || relay.bag.is_some_and(|r| r.contains(pt))
-        });
+        let on_pet =
+            pointer.is_some_and(|pt| self.desk.player.body.contains(pt) || relay.on_bag(pt));
         if files.is_empty() {
             if hovering {
                 relay.observe(self.clock, pointer, on_pet);
@@ -252,8 +288,13 @@ impl App {
         self.desk.pat = None;
         if action == Drop::Bag {
             let previous = relay.files.len();
-            relay.collect(paths);
-            if relay.files.len() == previous {
+            if let Err(error) = relay.files.collect(paths) {
+                self.error(error);
+            } else if relay.files.len() > previous {
+                relay.confirm_clear = false;
+                relay.received = Some(self.clock);
+                ctx.request_repaint();
+            } else {
                 self.message("这些文件已在接力袋中");
             }
         } else if paths.iter().any(|p| p.is_dir()) {
@@ -289,7 +330,6 @@ impl App {
         let status = self.conversion_label();
         let relay = &mut self.desk.relay;
         relay.bubble = None;
-        relay.clear_bridge = None;
         relay.bag = None;
         relay.reveal(now, c, bounds);
         if let Some(menu) = relay.choices {
@@ -299,13 +339,14 @@ impl App {
                 (menu.bag, "接力袋", Drop::Bag),
                 (menu.convert, "转格式", Drop::Convert),
             ] {
-                pill(p, area, text, focus == Some(action));
+                let age = (now - relay.since.unwrap_or(now) - DWELL) as f32;
+                view::choice(p, area, text, action, focus == Some(action), age);
             }
             return true;
         }
         if let Some(t) = relay.since {
             let area = panel(c, bounds, vec2(158., 34.));
-            pill(p, area, "松手挂上 · 悬停更多", false);
+            pill(p, area, "松手挂上 · 悬停更多");
             let start = area.left_bottom() + vec2(19., -3.);
             let fraction = ((now - t) / DWELL).clamp(0., 1.) as f32;
             p.line_segment(
@@ -403,94 +444,62 @@ impl App {
             }
             return true;
         }
-        if !relay.files.is_empty() {
-            let bag = center(c.x + 24., c.y + 34., 54., 55.);
+        if relay.loaded() {
+            let bag = Satchel::at(c, bounds, relay.files.len());
             relay.bag = Some(bag);
-            hits.push(bag);
-            let res = ui
-                .interact(bag, ui.id().with("relay-bag"), Sense::click_and_drag())
-                .on_hover_cursor(CursorIcon::Grab);
-            let over = pointer.is_some_and(|pt| bag.contains(pt));
-            satchel(p, bag, over || res.dragged());
-            if res.drag_started_by(PointerButton::Primary) && !self.outgoing.active() {
-                self.outgoing
-                    .begin_paths(relay.files.clone(), now, ctx.viewport_id());
-                ctx.request_repaint_of(ViewportId::ROOT);
-            }
-            let bubble = panel(
-                c,
-                bounds,
-                vec2(214., if status.is_some() { 82. } else { 62. }),
+            bag.register(hits, ctx.pixels_per_point());
+            let res = ui.interact(
+                bag.bounds(),
+                ui.id().with("relay-bag"),
+                Sense::click_and_drag(),
             );
-            relay.bubble = Some(bubble);
-            hits.push(bubble);
-            shadow(p, bubble, 16);
-            p.rect_filled(bubble, 16, WHITE);
-            let title = format!("接力袋 · {} 项", relay.files.len());
-            label(p, bubble.min + vec2(12., 17.), &title, 13., INK);
-            let bridge = bag.union(bubble);
-            if over || (now < relay.clear_until && pointer.is_some_and(|pt| bridge.contains(pt))) {
-                relay.clear_until = now + 0.30;
+            let over = pointer.is_some_and(|pt| bag.contains(pt));
+            if over {
+                ctx.set_cursor_icon(CursorIcon::Grab);
             }
-            let clearing = now < relay.clear_until && !self.outgoing.active();
-            let clear = center(bubble.right() - 52., bubble.top() + 17., 94., 26.);
-            let clicked = if clearing {
-                relay.clear_bridge = Some(bridge);
-                hits.push(bridge);
-                let button = ui
-                    .interact(clear, ui.id().with("relay-clear"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                p.rect_filled(
-                    clear,
-                    13,
-                    if button.hovered() {
-                        rgb(0xffe6df)
-                    } else {
-                        rgb(0xfff4f0)
-                    },
-                );
-                centered(p, clear.center(), "清空并退出", 12., RED);
-                ctx.request_repaint_after(Duration::from_millis(90));
-                button.clicked()
-            } else {
-                centered(p, clear.center(), "拖袋子发出", 12., BLUE);
-                false
-            };
-            let names = relay
-                .files
-                .iter()
-                .take(2)
-                .filter_map(|f| f.file_name())
-                .map(|s| {
-                    short(
-                        p,
-                        &s.to_string_lossy().replace(['\n', '\r'], " "),
-                        font(12.),
-                        if relay.files.len() > 1 { 86. } else { 188. },
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("、");
-
-            label(p, bubble.min + vec2(12., 42.), &names, 12., SUB);
-            if let Some(text) = status {
-                label(
-                    p,
-                    bubble.min + vec2(12., 63.),
-                    &short(p, &text, font(12.), 188.),
-                    12.,
-                    BLUE,
-                );
-            }
-            if clicked {
-                relay.clear();
+            let age = relay.received.map_or(1., |start| (now - start) as f32);
+            bag.draw(p, relay.files.len(), over || res.dragged(), age);
+            if res.drag_started_by(PointerButton::Primary)
+                && res
+                    .ctx
+                    .input(|i| i.pointer.press_origin().is_some_and(|pt| bag.contains(pt)))
+                && !self.outgoing.active()
+            {
+                match relay.files.checked() {
+                    Ok(paths) => {
+                        relay.inspecting = false;
+                        self.outgoing.begin_paths(paths, now, ctx.viewport_id());
+                    }
+                    Err(index) => {
+                        relay.inspect(ctx, false);
+                        relay.stale = Some(index);
+                        relay.scroll_stale = true;
+                    }
+                }
                 ctx.request_repaint_of(ViewportId::ROOT);
+                return true;
             }
-            return true;
+            if res.clicked() && over {
+                if relay.inspecting {
+                    relay.inspecting = false;
+                } else {
+                    relay.inspect(ctx, false);
+                }
+            }
+            if relay.inspecting {
+                relay.contents(ui, c, bounds, hits);
+                return true;
+            }
+            if over
+                || pointer.is_some_and(|p| self.desk.player.body.contains(p))
+                || self.desk.toolbar.is_open()
+            {
+                return false;
+            }
         }
         if let Some(text) = status {
             let area = panel(c, bounds, vec2(215., 34.));
-            pill(p, area, &short(p, &text, font(13.), 188.), false);
+            pill(p, area, &short(p, &text, font(13.), 188.));
             if desktop::clips_drawing() {
                 rounded_hits(hits, area, 17., ctx.pixels_per_point());
             }
@@ -500,71 +509,10 @@ impl App {
     }
 }
 
-fn pill(p: &Painter, area: Rect, title: &str, hot: bool) {
-    shadow(p, area, 18);
-    p.rect_filled(area, 19, if hot { BLUE } else { WHITE });
-    p.rect_stroke(
-        area,
-        19,
-        Stroke::new(1.5_f32, if hot { WHITE } else { EDGE }),
-        StrokeKind::Inside,
-    );
-    let symbol = match title {
-        "接力袋" => Some("inbox"),
-        "转格式" => Some("rotate-ccw"),
-        _ => None,
-    };
-    let offset = if let Some(symbol) = symbol {
-        icon(
-            p,
-            symbol,
-            area.center() - vec2(24., 0.),
-            16.,
-            if hot { WHITE } else { BLUE },
-        );
-        vec2(10., 0.)
-    } else {
-        Vec2::ZERO
-    };
-    centered(
-        p,
-        area.center() + offset,
-        title,
-        13.,
-        if hot { WHITE } else { INK },
-    );
-}
-
-fn satchel(p: &Painter, area: Rect, hot: bool) {
-    let c = area.center() + vec2(0., 7.);
-    let canvas = center(c.x, c.y, 51., 36.);
-    shadow(p, canvas, 10);
-    let leather = rgb(0xab5829);
-    p.rect_stroke(
-        center(c.x, c.y - 18., 24., 16.),
-        7,
-        Stroke::new(4_f32, leather),
-        StrokeKind::Inside,
-    );
-    p.rect_filled(canvas, 10, leather);
-    for (offset, color) in [(-3., rgb(0xffe9a5)), (3., WHITE)] {
-        p.rect_filled(
-            center(c.x + offset, c.y - 11. + offset * 0.5, 34., 22.),
-            3,
-            color,
-        );
-    }
-    p.rect_filled(
-        canvas.translate(vec2(0., 4.)).shrink2(vec2(1., 4.)),
-        8,
-        if hot { rgb(0xffcb66) } else { GOLD },
-    );
-    p.line_segment(
-        [c - vec2(23., 8.), c + vec2(23., -8.)],
-        Stroke::new(2_f32, leather),
-    );
-    p.rect_filled(center(c.x, c.y - 4., 10., 14.), 4, leather);
-    p.circle_filled(c - vec2(0., 1.), 2.2, WHITE);
+fn pill(p: &Painter, area: Rect, title: &str) {
+    shadow(p, area, 17);
+    p.rect_filled(area, 17, WHITE);
+    centered(p, area.center(), title, 13., INK);
 }
 
 #[cfg(test)]
@@ -572,7 +520,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_releasing_in_a_visible_capsule_selects_an_action() {
+    fn only_releasing_in_a_visible_bubble_selects_an_action() {
         let screen = rect(0., 0., 1000., 620.);
         let pet = pos2(300., 345.);
         let mut state = Relay::default();
@@ -630,15 +578,15 @@ mod tests {
         std::fs::write(&a, b"photo").unwrap();
         std::fs::write(&b, b"document").unwrap();
         let mut relay = Relay::default();
-        relay.collect(vec![a.clone()]);
+        relay.files.collect(vec![a.clone()]).unwrap();
         relay.reset_drag();
         assert_eq!(relay.release(Some(pos2(11., 22.)), true), Drop::Bag);
         assert_eq!(relay.release(Some(pos2(1., 2.)), false), Drop::Line);
-        relay.collect(vec![a.clone(), b.clone()]);
-        let for_native = relay.files.clone();
+        relay.files.collect(vec![a.clone(), b.clone()]).unwrap();
+        let for_native = relay.files.checked().unwrap();
         relay.reset_drag();
-        assert_eq!(relay.files, for_native);
-        assert_eq!(relay.files, vec![a.clone(), b.clone()]);
+        assert_eq!(relay.files.checked().unwrap(), for_native);
+        assert_eq!(for_native, vec![a.clone(), b.clone()]);
         relay.clear();
         assert_eq!(relay.release(Some(pos2(11., 22.)), true), Drop::Line);
         assert_eq!(std::fs::read(a).unwrap(), b"photo");
@@ -670,7 +618,7 @@ mod tests {
             for y in [66., height / 2., height - 66.] {
                 for x in [60., 445., 830.] {
                     let pet = pos2(x, y);
-                    for size in [vec2(188., 38.), vec2(270., 141.), vec2(214., 62.)] {
+                    for size in [vec2(144., 68.), vec2(270., 141.), vec2(254., 226.)] {
                         let popup = panel(pet, screen, size);
                         assert!(screen.contains_rect(popup));
                         assert!(!popup.intersects(Rect::from_center_size(pet, 2. * PET_EDGE)));

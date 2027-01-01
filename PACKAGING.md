@@ -6,9 +6,9 @@
 
 | 平台 | 选择的文件 | 打开方式 |
 | --- | --- | --- |
-| Windows 10 / 11，x64 | `Clipline-1.16.0-win32-x64.exe` | 双击运行，可改名为 `Clipline.exe`。 |
-| macOS 11 及以上，Apple 芯片 | `Clipline-1.16.0-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
-| macOS 11 及以上，Intel 芯片 | `Clipline-1.16.0-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| Windows 10 / 11，x64 | `Clipline-1.16.1-win32-x64.exe` | 双击运行，可改名为 `Clipline.exe`。 |
+| macOS 11 及以上，Apple 芯片 | `Clipline-1.16.1-darwin-arm64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
+| macOS 11 及以上，Intel 芯片 | `Clipline-1.16.1-darwin-x64.zip` | 用访达解压，把 `Clipline.app` 拖入「应用程序」。 |
 
 Windows 测试包没有发布者签名，macOS 测试包使用临时签名，未经 Apple Developer ID 签名和公证。系统可能提示无法验证开发者或阻止启动。请先核实来源。如果系统策略不允许打开，可以从源码在本机编译。
 
@@ -71,7 +71,7 @@ bash scripts/package.sh all
 
 ### 发布更新
 
-从待发布的同一提交在云端运行打包脚本。确认 Cargo 版本、图标、签名和依赖检查通过后，将两个 Mac ZIP 和一个 Windows EXE 作为同一条 GitHub Release 的附件，标签为 `v` 加三段式版本号（如 `v1.16.0`）。不要改附件名，不将安装文件提交到源码分支。三个文件齐备后再将草稿发布为正式版，更新客户端使用 GitHub 给出的附件摘要，缺失时拒绝安装。无需 GitHub Actions。
+从待发布的同一提交在云端运行打包脚本。确认 Cargo 版本、图标、签名和依赖检查通过后，将两个 Mac ZIP 和一个 Windows EXE 作为同一条 GitHub Release 的附件，标签为 `v` 加三段式版本号（如 `v1.16.1`）。不要改附件名，不将安装文件提交到源码分支。三个文件齐备后再将草稿发布为正式版，更新客户端使用 GitHub 给出的附件摘要，缺失时拒绝安装。无需 GitHub Actions。
 
 ### 开发者手动复核（可选）
 

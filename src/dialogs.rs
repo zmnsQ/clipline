@@ -588,6 +588,9 @@ impl App {
                         if saved {
                             close = true;
                             self.show_latest();
+                            if !self.tools.desktop {
+                                self.focus_after_edit = *edit;
+                            }
                             self.message("已保存到晾衣绳")
                         }
                     }

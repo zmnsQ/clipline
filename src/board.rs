@@ -297,6 +297,12 @@ impl App {
             _ => {}
         }
         let ids: Vec<_> = items.iter().map(|i| i.id).collect();
+        // Saving can reset filters and reorder cards. Resolve the edited
+        // item by identity after sorting, before handling the next Enter.
+        if let Some(saved) = self.focus_after_edit.take() {
+            self.focus = ids.iter().position(|id| *id == saved);
+            self.follow_focus = self.focus.is_some();
+        }
         let n = ids.len();
         let top = nav + toolbar;
         let visible = rect(0., top, w, h - top - footer);

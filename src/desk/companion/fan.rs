@@ -16,6 +16,8 @@ pub(super) enum Control {
     Ball,
     Summon,
     Fold,
+    Contents,
+    Empty,
 }
 
 pub(super) const CONTROLS: [Control; 8] = [
@@ -49,6 +51,8 @@ impl Control {
             Self::Summon => ("line", "唤起绳子", Some(Shortcut::Summon), 0x19ae95),
             Self::Fold if folded => ("chevron-down", "展开绳子", None, 0x7793c3),
             Self::Fold => ("minus", "收起绳子", None, 0x7793c3),
+            Self::Contents => ("relay-contents", "查看接力袋", None, 0x7965ed),
+            Self::Empty => ("relay-empty", "清空接力袋", None, 0xf15878),
         }
     }
 }
@@ -57,6 +61,7 @@ const REACH: f32 = 94.;
 const OUTER: f32 = 148.;
 const RADIUS: f32 = 15.5;
 const STEP: f32 = 20.5;
+const LAST: f32 = (CONTROLS.len() - 1) as f32 * 0.5;
 
 // Reserve the text, its pointer and the spring overshoot even at the
 // top of the work area. The normalized user position stays unchanged.
@@ -72,6 +77,22 @@ pub(super) struct Bubble {
 }
 
 impl Bubble {
+    // Continue the arc down at each end without widening the fan. Even
+    // during the spring overshoot the default desktop margins still fit.
+    fn on_arc(origin: Pos2, extent: f32, offset: f32, progress: f32, expanded: f32) -> Self {
+        let x = (offset.clamp(-LAST, LAST) * STEP).to_radians().sin();
+        let y = -(offset * STEP).to_radians().cos();
+        let delay = offset.abs() * 0.055;
+        let t = ((progress - delay) / (1. - delay)).clamp(0., 1.);
+        let spring = (std::f32::consts::PI * t).sin() * t;
+        let reach = extent - (21. - 17. * expanded) * (1. - ease_out(t)) + 3.5 * spring;
+        Self {
+            center: origin + vec2(x, y) * reach,
+            radius: RADIUS * (0.66 + 0.34 * ease_out(t)) + spring,
+            alpha: smooth(t * 1.45),
+        }
+    }
+
     fn bounds(self) -> Rect {
         Rect::from_center_size(self.center, Vec2::splat(2. * self.radius))
     }
@@ -194,9 +215,26 @@ pub(super) struct Fan {
     origin: Pos2,
     reach: f32,
     pub(super) buttons: [Bubble; CONTROLS.len()],
+    relay: Option<[Bubble; 2]>,
 }
 
 impl Fan {
+    pub(super) fn with_relay(mut self, progress: f32, expanded: f32) -> Self {
+        self.relay = Some(
+            [-LAST - 1., LAST + 1.]
+                .map(|offset| Bubble::on_arc(self.origin, self.reach, offset, progress, expanded)),
+        );
+        self
+    }
+
+    pub(super) fn actions(self) -> impl Iterator<Item = (Bubble, Control)> {
+        self.relay
+            .map(|[left, _]| (left, Control::Contents))
+            .into_iter()
+            .chain(self.buttons.into_iter().zip(CONTROLS))
+            .chain(self.relay.map(|[_, right]| (right, Control::Empty)))
+    }
+
     // Follow the chosen bubble horizontally. Clear every other bubble
     // under a wide label (including a customized shortcut) before drawing.
     fn label_position(self, button: Bubble, size: Vec2, screen: Rect) -> Caption {
@@ -205,8 +243,8 @@ impl Fan {
             .clamp(safe.left(), (safe.right() - size.x).max(safe.left()));
         let right = left + size.x;
         let top = self
-            .buttons
-            .iter()
+            .actions()
+            .map(|(b, _)| b)
             .filter(|b| {
                 b.alpha > 0.001 && b.bounds().right() + 3. > left && b.bounds().left() - 3. < right
             })
@@ -259,22 +297,13 @@ impl Fan {
     pub(super) fn at(origin: Pos2, progress: f32, expanded: f32) -> Self {
         let extent = egui::lerp(REACH..=OUTER, expanded);
         let buttons = std::array::from_fn(|i| {
-            let offset = i as f32 - (CONTROLS.len() - 1) as f32 * 0.5;
-            let angle = (offset * STEP).to_radians();
-            let delay = offset.abs() * 0.055;
-            let t = ((progress - delay) / (1. - delay)).clamp(0., 1.);
-            let spring = (std::f32::consts::PI * t).sin() * t;
-            let reach = extent - (21. - 17. * expanded) * (1. - ease_out(t)) + 3.5 * spring;
-            Bubble {
-                center: origin + vec2(angle.sin(), -angle.cos()) * reach,
-                radius: RADIUS * (0.66 + 0.34 * ease_out(t)) + spring,
-                alpha: smooth(t * 1.45),
-            }
+            Bubble::on_arc(origin, extent, i as f32 - LAST, progress, expanded)
         });
         Self {
             origin,
             reach: extent,
             buttons,
+            relay: None,
         }
     }
 }
@@ -358,7 +387,7 @@ impl Toolbar {
                 }
             }
         }
-        for button in fan.buttons.into_iter().filter(|b| b.alpha > 0.001) {
+        for (button, _) in fan.actions().filter(|(b, _)| b.alpha > 0.001) {
             exclude(hits, &mut cuts, button.bounds(), button.rows(density));
         }
         if let Some(caption) = self.caption {
@@ -375,7 +404,7 @@ impl Toolbar {
 
     pub(in crate::desk) fn contains(&self, p: Pos2) -> bool {
         self.visible
-            .is_some_and(|fan| fan.buttons.iter().any(|b| b.contains(p)))
+            .is_some_and(|fan| fan.actions().any(|(b, _)| b.contains(p)))
     }
 
     // Only an already open fan may stay open in the space between buttons.
@@ -383,7 +412,8 @@ impl Toolbar {
     fn crossing(&self, p: Pos2) -> bool {
         self.visible.is_some_and(|fan| {
             let delta = p - fan.origin;
-            delta.y <= 6. && delta.length_sq() <= (fan.reach + RADIUS + 5.).powi(2)
+            let to_relay = fan.relay.is_some() && delta.x.abs() >= 30. && delta.y <= RADIUS + 10.;
+            (delta.y <= 6. || to_relay) && delta.length_sq() <= (fan.reach + RADIUS + 5.).powi(2)
         })
     }
 
@@ -418,19 +448,85 @@ mod tests {
             for saved in [[0., 0.], [0., 1.], [1., 0.], [1., 1.]] {
                 let c = desk.allow_room(size, position(size, saved));
                 for step in 1..=20 {
-                    let fan = Fan::at(c, step as f32 / 20., u8::from(expanded) as f32);
-                    for b in fan.buttons.into_iter().filter(|b| b.alpha > 0.001) {
+                    let progress = step as f32 / 20.;
+                    let arc = u8::from(expanded) as f32;
+                    let fan = Fan::at(c, progress, arc).with_relay(progress, arc);
+                    for (b, _) in fan.actions().filter(|(b, _)| b.alpha > 0.001) {
                         // Include a long customized key combination.
                         for width in [60., 168., 274.] {
                             let caption = fan.label_position(b, vec2(width, 28.), screen);
                             assert!(screen.shrink(5.).contains_rect(caption.body));
                             assert!(caption.arrow.y + 4. < b.bounds().top());
                             assert!((caption.arrow.x - b.center.x).abs() <= 2.);
-                            assert!(fan.buttons.iter().all(|other| {
+                            assert!(fan.actions().all(|(other, _)| {
                                 other.alpha <= 0.001 || !other.bounds().intersects(caption.body)
                             }));
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relay_extends_the_fan_without_rearranging_existing_buttons() {
+        let screen = rect(0., 0., 1440., 900.);
+        for arc in [0., 0.5, 1.] {
+            let margin = egui::lerp(108.0..=161., arc);
+            for x in [margin, screen.width() - margin] {
+                let c = pos2(x, 520.);
+                for step in 0..=100 {
+                    let progress = step as f32 / 100.;
+                    let original = Fan::at(c, progress, arc);
+                    let fan = original.with_relay(progress, arc);
+                    let actions = fan.actions().collect::<Vec<_>>();
+                    assert_eq!(original.actions().count(), 8);
+                    assert_eq!(actions.len(), 10);
+                    assert_eq!(actions[0].1, Control::Contents);
+                    assert_eq!(actions[9].1, Control::Empty);
+                    for (index, (b, control)) in original.actions().enumerate() {
+                        assert_eq!(actions[index + 1].0.center, b.center);
+                        assert_eq!(actions[index + 1].1, control);
+                    }
+                    for (end, neighbor) in [(0, 1), (9, 8)] {
+                        let b = actions[end].0;
+                        let old = actions[neighbor].0;
+                        assert!(screen.contains_rect(b.bounds()));
+                        assert!(b.center.y > old.center.y);
+                        assert!(b.center.distance(old.center) > b.radius + old.radius);
+                        assert!(b.alpha <= old.alpha + 1e-5);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn relay_slow_approach_keeps_buttons_open_but_only_circles_cut_the_line() {
+        let c = pos2(400., 350.);
+        for arc in [0., 1.] {
+            let fan = Fan::at(c, 1., arc).with_relay(1., arc);
+            for b in fan.relay.unwrap() {
+                let side = (b.center.x - c.x).signum();
+                let mut menu = Toolbar {
+                    visible: Some(fan),
+                    ..Default::default()
+                };
+                let gap = c + vec2(62. * side, 18.);
+                assert!(!menu.contains(gap));
+                assert!(menu.reveal(1., false, Some(gap)));
+                assert!(menu.reveal(2., false, Some(gap)));
+                assert!(menu.reveal(3., false, Some(b.center)));
+                assert!(menu.reveal(100., false, None));
+                assert_eq!(menu.parked, Some(b.center));
+                assert!(!menu.contains(b.bounds().min));
+                for density in [1., 1.25, 1.5, 2.] {
+                    let mut line = vec![b.bounds().union(Rect::from_pos(gap)).expand(2.)];
+                    let cuts = menu.exclude_buttons(&mut line, density);
+                    assert!(cuts.iter().any(|r| r.contains(b.center)));
+                    assert!(!line.iter().any(|r| r.contains(b.center)));
+                    assert!(line.iter().any(|r| r.contains(gap)));
+                    assert!(line.iter().any(|r| r.contains(b.bounds().min)));
                 }
             }
         }

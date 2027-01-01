@@ -195,7 +195,15 @@ impl Desk {
         };
         let fade = |left: f32| if animated { smooth(left / 0.18) } else { 1. };
         if over_target {
-            return Some(("松手交给我".into(), 1.));
+            return Some((
+                if self.relay.loaded() {
+                    "松手放入接力袋"
+                } else {
+                    "松手交给我"
+                }
+                .into(),
+                1.,
+            ));
         }
         if self.life.pose.expecting {
             return Some(("我来啦！".into(), 1.));
@@ -497,7 +505,7 @@ impl App {
                     0.
                 },
             );
-        let reminder_busy = self.desk.relay.busy()
+        let reminder_busy = self.desk.relay.choosing()
             || !enabled
             || drag
             || hovered
@@ -786,7 +794,8 @@ impl App {
             );
         }
         self.show_reminder(ui, friend, hits);
-        let over_body = pointer.is_some_and(|pt| self.desk.player.body.contains(pt));
+        let over_body = pointer
+            .is_some_and(|pt| self.desk.player.body.contains(pt) || self.desk.relay.on_bag(pt));
         let menu = &mut self.desk.toolbar;
         // A visible fan has its own hover lifetime. Do not depend on a
         // fresh mouse event, the pet's outline or a pending close timer.
@@ -812,7 +821,14 @@ impl App {
             u8::from(show) as f32
         };
         let arc = motion::fade(ctx, id.with("status-expand"), self.desk.system_arc, 0.24);
-        let fan = (show || progress > 0.001).then(|| fan::Fan::at(c, progress, arc));
+        let fan = (show || progress > 0.001).then(|| {
+            let fan = fan::Fan::at(c, progress, arc);
+            if self.desk.relay.loaded() && !self.desk.picker {
+                fan.with_relay(progress, arc)
+            } else {
+                fan
+            }
+        });
         menu.visible = fan;
         menu.caption = None;
         let mut caption = None;
@@ -826,7 +842,7 @@ impl App {
                 overlay.disable();
             }
             let folded = self.desk.folded;
-            for (button, control) in fan.buttons.into_iter().zip(fan::CONTROLS) {
+            for (button, control) in fan.actions() {
                 let selected = match control {
                     Control::Pet => self.desk.picker && !self.toolbox.panel,
                     Control::Tools => self.toolbox.panel || self.toolbox.active(),
@@ -858,6 +874,8 @@ impl App {
                         .is_none_or(|p| button.contains(p));
                 if clicked {
                     match control {
+                        Control::Contents => self.desk.relay.inspect(ctx, false),
+                        Control::Empty => self.desk.relay.inspect(ctx, true),
                         Control::Library => self.open_library(ctx, false),
                         Control::Capture => {
                             self.desk.picker = false;

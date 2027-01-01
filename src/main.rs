@@ -158,6 +158,7 @@ struct App {
     clock: f64,
     copied: Option<(u64, f64)>,
     focus: Option<usize>,
+    focus_after_edit: Option<u64>,
     reset_scroll: bool,
     follow_focus: bool,
 }
@@ -202,6 +203,7 @@ impl App {
             focus: None,
             reset_scroll: false,
             follow_focus: false,
+            focus_after_edit: None,
         }
     }
     fn toggle_autostart(&mut self) {
@@ -225,6 +227,7 @@ impl App {
     }
     fn reset(&mut self) {
         self.focus = None;
+        self.focus_after_edit = None;
         self.reset_scroll = true;
     }
     fn show_latest(&mut self) {
